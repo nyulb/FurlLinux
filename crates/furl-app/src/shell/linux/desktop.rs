@@ -15,6 +15,9 @@ use crate::gfx::text::TextEngine;
 use crate::gfx::theme::{Color, DARK};
 
 const OWN_TYPE: &str = "application/x-furl";
+/// Of .furl files. Not named after the type: KDE takes `application-x-generic` of the user's icon theme for whatever begins with
+/// `application-`, before it looks into hicolor, where ours is.
+const OWN_ICON: &str = "furl-archive";
 /// Of the other archives that can be opened.
 const OTHER_TYPES: &str = "application/zip;application/x-7z-compressed;application/vnd.rar;application/x-rar;application/x-tar;\
     application/x-compressed-tar;application/x-bzip-compressed-tar;application/x-bzip2-compressed-tar;\
@@ -65,7 +68,7 @@ fn files(wish: ExplorerWish, installed: bool, exe: &Path) -> Vec<(String, Option
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n  <mime-type type=\"{OWN_TYPE}\">\n    \
          <comment>Furl archive</comment>\n    <comment xml:lang=\"hu\">Furl archívum</comment>\n    \
-         <icon name=\"application-x-furl\"/>\n    <glob pattern=\"*.furl\"/>\n  </mime-type>\n</mime-info>\n"
+         <icon name=\"{OWN_ICON}\"/>\n    <glob pattern=\"*.furl\"/>\n  </mime-type>\n</mime-info>\n"
     );
     // The same entry has other commands on an archive than on everything else.
     let menu = |kinds: &str, except: &str, commands: &[super::explorer::Command]| {
@@ -123,7 +126,7 @@ fn write(base: &Path, wish: ExplorerWish, installed: bool, exe: &Path) -> std::i
 const SIZES: [u32; 8] = [16, 22, 24, 32, 48, 64, 128, 256];
 fn icons(size: u32) -> [String; 2] {
     let folder = format!("icons/hicolor/{size}x{size}");
-    [format!("{folder}/apps/{APP_ID}.png"), format!("{folder}/mimetypes/application-x-furl.png")]
+    [format!("{folder}/apps/{APP_ID}.png"), format!("{folder}/mimetypes/{OWN_ICON}.png")]
 }
 fn write_icons(base: &Path) -> std::io::Result<()> {
     let (gfx, text) = (Gfx::new(false)?, TextEngine::new()?);
