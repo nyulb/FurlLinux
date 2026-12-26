@@ -6,11 +6,17 @@
 //! user has not asked for.
 use std::fmt;
 
+#[cfg(windows)]
 pub mod installer;
+#[cfg(windows)]
 pub mod key;
+#[cfg(windows)]
 pub mod release;
+#[cfg(windows)]
 pub mod trust;
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
 pub mod updates;
+#[cfg(windows)]
 pub mod web;
 
 /// Like 1.2 or 1.2.0.3. Parts that are missing are zero.
@@ -97,7 +103,7 @@ pub trait Updates {
     fn page(&self) -> String;
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod against_a_pretended_github;
 #[cfg(test)]
 mod tests {

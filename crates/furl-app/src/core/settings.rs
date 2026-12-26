@@ -6,11 +6,10 @@ use std::time::Duration;
 
 use furl_engine::{Format, Level, find_format, format_of};
 use serde_json::{Map, Value, json};
-use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
-use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
 use crate::base::kinds::Kind;
+#[cfg(target_os = "linux")]
+pub use crate::base::linux::local_folder;
 use crate::gfx::roll::Stripe;
 use crate::shell::explorer::{OldRecord, RegistryValue};
 
@@ -105,17 +104,28 @@ impl Default for Settings {
 }
 
 /// %LOCALAPPDATA%\Furl
+#[cfg(windows)]
 pub fn local_folder() -> Option<PathBuf> {
     unsafe {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
         let folder = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None).ok()?;
         let path = folder.to_string().ok();
         CoTaskMemFree(Some(folder.0.cast()));
         Some(PathBuf::from(path?).join("Furl"))
     }
 }
+#[cfg(windows)]
 fn same_path(a: &Path, b: &Path) -> bool {
+    use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
     let wide = |p: &Path| -> Vec<u16> { p.to_string_lossy().encode_utf16().collect() };
     unsafe { CompareStringOrdinal(&wide(a), &wide(b), true) == CSTR_EQUAL }
+}
+#[cfg(target_os = "linux")]
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
 }
 
 fn text(v: &Value) -> String {
@@ -316,11 +326,12 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::paths::native;
     use furl_engine::CREATABLE_FORMATS;
 
     fn full() -> Settings {
         let recent = |i: u64| Recent {
-            path: format!("C:\\Größe {i}\\a.furl").into(),
+            path: native(format!("C:\\Größe {i}\\a.furl")).into(),
             size: 1 << 53 | i,
             packed: i,
             opened: 133_800_000_000_000_001 + i,
@@ -333,14 +344,14 @@ mod tests {
             level: Level::Fast,
             format: Format::TarZst,
             beside: false,
-            folder: "D:\\Archives".into(),
+            folder: native!("D:\\Archives").into(),
             threads: 12,
             window: WindowPlace { x: -8, y: 3, w: 1200, h: 800, maximized: true },
             columns: vec![100.0, 57.5],
             sort_column: 3,
             sort_descending: true,
             recent: (0..3).map(recent).collect(),
-            sources: vec![("D:\\a.furl".into(), vec!["C:\\Größe".into(), "C:\\b".into()])],
+            sources: vec![(native!("D:\\a.furl").into(), vec![native!("C:\\Größe").into(), native!("C:\\b").into()])],
             close_after: None,
             look_for_updates: false,
             updates_checked: u64::MAX,
@@ -400,6 +411,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_file_that_nobody_can_read_now() {
         let folder = std::env::temp_dir().join(format!("furl-unreadable-{}", std::process::id()));
@@ -420,10 +432,11 @@ mod tests {
     fn recent_archives() {
         let mut s = Settings::default();
         for i in 0..20 {
-            s.remember(Recent { path: format!("C:\\{i}.furl").into(), ..Default::default() });
+            s.remember(Recent { path: native(format!("C:\\{i}.furl")).into(), ..Default::default() });
         }
-        assert_eq!((s.recent.len(), &s.recent[0].path), (8, &PathBuf::from("C:\\19.furl")));
-        s.remember(Recent { path: "c:\\15.FURL".into(), size: 3, ..Default::default() });
+        assert_eq!((s.recent.len(), &s.recent[0].path), (8, &PathBuf::from(native!("C:\\19.furl"))));
+        let again = if cfg!(windows) { "c:\\15.FURL" } else { native!("C:\\15.furl") };
+        s.remember(Recent { path: again.into(), size: 3, ..Default::default() });
         assert_eq!((s.recent.len(), s.recent[0].size), (8, 3));
     }
 
@@ -444,6 +457,7 @@ mod tests {
         assert_eq!(Settings::load(Some(&file)), full());
         assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
         fs::remove_dir_all(&folder).unwrap();
-        assert!(Settings::default_file().unwrap().ends_with("Furl\\settings.json"));
+        let place = if cfg!(windows) { "Furl\\settings.json" } else { "furl/settings.json" };
+        assert!(Settings::default_file().unwrap().ends_with(place));
     }
 }

@@ -7,6 +7,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Registry::*;
@@ -218,6 +219,13 @@ fn personal(name: PCWSTR, otherwise: u32) -> u32 {
 /// The "app mode" colour setting.
 pub fn uses_dark() -> bool {
     personal(w!("AppsUseLightTheme"), 1) == 0
+}
+/// Whether this is not Windows but Wine, which lacks a few things that Windows has.
+pub fn is_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| unsafe {
+        GetModuleHandleW(w!("ntdll.dll")).is_ok_and(|ntdll| GetProcAddress(ntdll, s!("wine_get_version")).is_some())
+    })
 }
 /// Transparency effects, needed for Mica.
 pub fn uses_transparency() -> bool {

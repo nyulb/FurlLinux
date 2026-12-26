@@ -10,7 +10,8 @@ import argparse, os, subprocess, sys, threading, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WINDOWS = os.name == "nt"
 LINTS = [["--workspace", "--features", "furl-app/mock,furl-tests/fuzz"], ["-p", "furl-app", "--features", "extractor"]] if WINDOWS else [
-    ["-p", "furl-engine", "-p", "furl-cli", "-p", "furl-tests", "--features", "furl-tests/fuzz"]]
+    ["-p", "furl-engine", "-p", "furl-cli", "-p", "furl-tests", "--features", "furl-tests/fuzz"],
+    ["-p", "furl-app", "--features", "mock"]]
 
 
 def run(command, **env):

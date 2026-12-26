@@ -15,6 +15,7 @@ use super::text::{Align, TextEngine, TextStyle};
 use super::theme::{Color, Theme, Tok};
 use crate::base::geom::*;
 use crate::base::kinds::Kind;
+use crate::shell::platform::is_wine;
 use crate::ui::anim::Fade;
 
 pub struct Canvas<'a> {
@@ -46,11 +47,54 @@ fn rounded(r: &Rect, radius: f32) -> D2D1_ROUNDED_RECT {
     let radius = radius.min(r.w / 2.0).min(r.h / 2.0);
     D2D1_ROUNDED_RECT { rect: d2d(r), radiusX: radius, radiusY: radius }
 }
-pub fn vector(x: f32, y: f32) -> Vector2 {
+fn vector(x: f32, y: f32) -> Vector2 {
     Vector2 { x, y }
 }
 pub fn translation(dx: f32, dy: f32) -> Matrix3x2 {
     Matrix3x2 { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, m31: dx, m32: dy }
+}
+
+/// What a `Pen` has drawn.
+pub type Shape = ID2D1PathGeometry1;
+/// Draws one figure, from point to point.
+pub struct Pen(Option<(ID2D1PathGeometry1, ID2D1GeometrySink)>);
+impl Pen {
+    pub fn line(&self, to: Point) -> &Self {
+        if let Some((_, sink)) = &self.0 {
+            unsafe { sink.AddLine(vector(to.x, to.y)) };
+        }
+        self
+    }
+    /// A cubic one, by way of `a` and `b`.
+    pub fn curve(&self, a: Point, b: Point, to: Point) -> &Self {
+        if let Some((_, sink)) = &self.0 {
+            let v = |p: Point| vector(p.x, p.y);
+            unsafe { sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v(a), point2: v(b), point3: v(to) }) };
+        }
+        self
+    }
+    /// A quarter of a circle to there, clockwise.
+    pub fn corner(&self, to: Point, radius: f32) -> &Self {
+        let arc = D2D1_ARC_SEGMENT {
+            point: vector(to.x, to.y),
+            size: D2D_SIZE_F { width: radius, height: radius },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        };
+        if let Some((_, sink)) = &self.0 {
+            unsafe { sink.AddArc(&arc) };
+        }
+        self
+    }
+    pub fn end(self, closed: bool) -> Option<Shape> {
+        let (geometry, sink) = self.0?;
+        unsafe {
+            sink.EndFigure(if closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+            sink.Close().ok()?;
+        }
+        Some(geometry)
+    }
 }
 
 impl<'a> Canvas<'a> {
@@ -62,6 +106,11 @@ impl<'a> Canvas<'a> {
     }
     pub fn dc(&self) -> &ID2D1DeviceContext {
         &self.device.dc
+    }
+
+    /// All of it in one colour, whatever was there.
+    pub fn clear(&self, c: Color) {
+        unsafe { self.dc().Clear(Some(&c.d2d())) };
     }
 
     // ---- animation: anything still moving asks for one more frame
@@ -109,7 +158,7 @@ impl<'a> Canvas<'a> {
         }
         unsafe {
             if radius > 0.0 {
-                self.dc().FillRoundedRectangle(&rounded(&s, radius), self.brush(c));
+                self.fill_rounded(&s, radius, c);
             } else {
                 self.dc().FillRectangle(&d2d(&s), self.brush(c));
             }
@@ -118,7 +167,56 @@ impl<'a> Canvas<'a> {
     /// Not snapped: for things in motion.
     pub fn fill_exact(&self, r: Rect, c: Color, radius: f32) {
         if !r.is_empty() && c.a > 0.0 {
-            unsafe { self.dc().FillRoundedRectangle(&rounded(&r, radius), self.brush(c)) };
+            self.fill_rounded(&r, radius, c);
+        }
+    }
+    fn fill_rounded(&self, r: &Rect, radius: f32, c: Color) {
+        match self.polygon(r, radius, None) {
+            Some(shape) => self.path(&shape, c),
+            None => unsafe { self.dc().FillRoundedRectangle(&rounded(r, radius), self.brush(c)) },
+        }
+    }
+    /// Wine leaves round corners and circles jagged, but not the edges of polygons (see `Smooth` in device.rs), so it gets those instead.
+    /// With `line` only the outline, so wide; `r` is the middle of it. None on Windows.
+    fn polygon(&self, r: &Rect, radius: f32, line: Option<f32>) -> Option<ID2D1PathGeometry1> {
+        if !is_wine() {
+            return None;
+        }
+        let outline = |grow: f32| {
+            let r = r.inset(-grow);
+            let radius = (radius + grow).min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+            let steps = (radius * self.scale).sqrt().ceil().clamp(1.0, 12.0) as usize * 2;
+            let corners = [
+                (r.right() - radius, r.y + radius, -90.0f32),
+                (r.right() - radius, r.bottom() - radius, 0.0),
+                (r.x + radius, r.bottom() - radius, 90.0),
+                (r.x + radius, r.y + radius, 180.0),
+            ];
+            let mut points = Vec::with_capacity(4 * (steps + 1));
+            for (x, y, from) in corners {
+                for i in 0..=steps {
+                    let (sin, cos) = (from + 90.0 * i as f32 / steps as f32).to_radians().sin_cos();
+                    let p = vector(x + radius * cos, y + radius * sin);
+                    if points.last() != Some(&p) {
+                        points.push(p);
+                    }
+                }
+            }
+            points
+        };
+        let half = line.unwrap_or(0.0) / 2.0;
+        let hole = line.map(|_| outline(-half)).filter(|_| r.w.min(r.h) > 2.0 * half);
+        unsafe {
+            let shape = self.gfx.factory().CreatePathGeometry().ok()?;
+            let sink = shape.Open().ok()?;
+            sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            for points in [Some(outline(half)), hole].iter().flatten() {
+                sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&points[1..]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            sink.Close().ok()?;
+            Some(shape)
         }
     }
     /// Inside `r`, one hairline wide.
@@ -132,7 +230,10 @@ impl<'a> Canvas<'a> {
         let w = if width > 0.0 { (width * self.scale).round().max(1.0) / self.scale } else { self.hairline() };
         let s = self.snap_rect(&r).inset(w / 2.0);
         unsafe {
-            if radius > 0.0 {
+            if let Some(shape) = Some(radius).filter(|&r| r > 0.0).and_then(|r| self.polygon(&s, r - w / 2.0, Some(w)))
+            {
+                self.path(&shape, c);
+            } else if radius > 0.0 {
                 self.dc().DrawRoundedRectangle(&rounded(&s, radius - w / 2.0), self.brush(c), w, None);
             } else {
                 self.dc().DrawRectangle(&d2d(&s), self.brush(c), w, None);
@@ -166,18 +267,36 @@ impl<'a> Canvas<'a> {
         unsafe { self.dc().FillRectangle(&r, self.brush(c)) };
     }
     pub fn circle(&self, centre: Point, radius: f32, c: Color) {
+        let around = rect(centre.x - radius, centre.y - radius, 2.0 * radius, 2.0 * radius);
+        if let Some(shape) = self.polygon(&around, radius, None) {
+            return self.path(&shape, c);
+        }
         let e = D2D1_ELLIPSE { point: vector(centre.x, centre.y), radiusX: radius, radiusY: radius };
         unsafe { self.dc().FillEllipse(&e, self.brush(c)) };
     }
     pub fn ring(&self, centre: Point, radius: f32, c: Color, width: f32) {
         let r = radius - width / 2.0;
+        if let Some(shape) = self.polygon(&rect(centre.x - r, centre.y - r, 2.0 * r, 2.0 * r), r, Some(width)) {
+            return self.path(&shape, c);
+        }
         let e = D2D1_ELLIPSE { point: vector(centre.x, centre.y), radiusX: r, radiusY: r };
         unsafe { self.dc().DrawEllipse(&e, self.brush(c), width, None) };
     }
-    pub fn path(&self, g: &ID2D1PathGeometry1, c: Color) {
+    /// Starts a figure here, to be filled or only to be followed.
+    pub fn pen(&self, from: Point, filled: bool) -> Pen {
+        let begin = || unsafe {
+            let geometry = self.gfx.factory().CreatePathGeometry()?;
+            let sink = geometry.Open()?;
+            let how = if filled { D2D1_FIGURE_BEGIN_FILLED } else { D2D1_FIGURE_BEGIN_HOLLOW };
+            sink.BeginFigure(vector(from.x, from.y), how);
+            windows::core::Result::Ok((geometry, sink))
+        };
+        Pen(begin().ok())
+    }
+    pub fn path(&self, g: &Shape, c: Color) {
         unsafe { self.dc().FillGeometry(g, self.brush(c), None) };
     }
-    pub fn path_stroke(&self, g: &ID2D1PathGeometry1, c: Color, width: f32, round_start: bool, round_end: bool) {
+    pub fn path_stroke(&self, g: &Shape, c: Color, width: f32, round_start: bool, round_end: bool) {
         unsafe { self.dc().DrawGeometry(g, self.brush(c), width, self.gfx.stroke(round_start, round_end)) };
     }
     /// The soft shadow under things that float.
@@ -290,17 +409,16 @@ impl<'a> Canvas<'a> {
         self.push_layer(d2d(&bounds), None, opacity.max(0.0), D2D1_ANTIALIAS_MODE_ALIASED);
         self.scope(What::Layer)
     }
-    pub fn rounded(&self, r: Rect, radius: f32) -> Option<ID2D1RoundedRectangleGeometry> {
-        let shape = D2D1_ROUNDED_RECT { rect: d2d(&r), radiusX: radius, radiusY: radius };
-        let factory: &ID2D1Factory = self.gfx.factory();
-        unsafe { factory.CreateRoundedRectangleGeometry(&shape) }.ok()
-    }
-    /// Everything outside of the shape is cut off, with smooth edges.
+    /// Everything outside of `r` with its round corners is cut off, with smooth edges.
     #[must_use]
-    pub fn within(&self, shape: &ID2D1Geometry) -> Scope {
+    pub fn within(&self, r: Rect, radius: f32) -> Scope {
         const FAR: f32 = f32::MAX;
         let everywhere = D2D_RECT_F { left: -FAR, top: -FAR, right: FAR, bottom: FAR };
-        self.push_layer(everywhere, Some(shape), 1.0, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let shape = D2D1_ROUNDED_RECT { rect: d2d(&r), radiusX: radius, radiusY: radius };
+        let factory: &ID2D1Factory = self.gfx.factory();
+        let shape = unsafe { factory.CreateRoundedRectangleGeometry(&shape) }.and_then(|shape| shape.cast());
+        let Ok(shape) = shape else { return self.scope(What::Nothing) };
+        self.push_layer(everywhere, Some(&shape), 1.0, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         self.scope(What::Layer)
     }
     fn push_layer(&self, bounds: D2D_RECT_F, mask: Option<&ID2D1Geometry>, opacity: f32, edges: D2D1_ANTIALIAS_MODE) {
@@ -318,13 +436,13 @@ impl<'a> Canvas<'a> {
             core::mem::ManuallyDrop::drop(&mut p.geometricMask);
         }
     }
-    /// Applied before what is already there.
+    /// All that follows lies so much further to the right and further down.
     #[must_use]
-    pub fn transform(&self, m: Matrix3x2) -> Scope {
+    pub fn moved(&self, dx: f32, dy: f32) -> Scope {
         let mut saved = Matrix3x2::default();
         unsafe {
             self.dc().GetTransform(&mut saved);
-            self.dc().SetTransform(&(m * saved));
+            self.dc().SetTransform(&(translation(dx, dy) * saved));
         }
         self.scope(What::Transform(saved))
     }
@@ -355,8 +473,4 @@ impl Drop for Scope {
             }
         }
     }
-}
-/// As the base class that some calls want.
-pub fn geometry_of(g: &impl Interface) -> ID2D1Geometry {
-    g.cast().unwrap()
 }

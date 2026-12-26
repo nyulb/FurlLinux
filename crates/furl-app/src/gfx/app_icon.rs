@@ -1,5 +1,5 @@
 //! The app icon and the document icon, drawn in code at each size.
-use super::canvas::{Canvas, geometry_of};
+use super::canvas::Canvas;
 use super::roll::*;
 use super::theme::Color;
 use crate::base::geom::*;
@@ -34,8 +34,8 @@ pub fn draw_app_icon(c: &Canvas, size: f32) {
     let thickness = Roll::with(outer, turns, core, gap, 1.35).thickness().round().max(2.0);
     let roll = Roll::of_thickness(outer, thickness, core, gap, 4.0);
     let bands = [band(CREAM, if tiny { 0.20 } else { 0.17 }), band(CORAL, 0.80)];
-    if let Some(square) = c.rounded(all, radius) {
-        let _within = c.within(&geometry_of(&square));
+    {
+        let _within = c.within(all, radius);
         let bottom = (size * 0.5 + outer).round();
         let ground = point(size * 0.47, bottom - roll.thickness() / 2.0);
         roll.draw(c, ground, roll.rest(), &bands, size * 1.1, 0.0);
@@ -52,16 +52,17 @@ pub fn draw_document_icon(c: &Canvas, size: f32) {
     let (w, h) = ((size * 0.74 / 2.0).round() * 2.0 - line, (size * 0.94).round() - line);
     let fold = (size * 0.22).round();
     let (x, y, r) = ((size - w) / 2.0, ((size - h) / 2.0).floor() + line / 2.0, size * 0.05);
-    let Some(sheet) = Outline::begin(c, x + r, y) else { return };
+    let sheet = Outline::begin(c, x + r, y);
     sheet.line(x + w - fold, y).line(x + w, y + fold);
     sheet.line(x + w, y + h - r).corner(x + w - r, y + h, r);
     sheet.line(x + r, y + h).corner(x, y + h - r, r);
     sheet.line(x, y + r).corner(x + r, y, r);
-    let sheet = sheet.close();
+    let Some(sheet) = sheet.close() else { return };
     c.path(&sheet, PAPER);
-    let Some(ear) = Outline::begin(c, x + w - fold, y) else { return };
+    let ear = Outline::begin(c, x + w - fold, y);
     ear.line(x + w, y + fold).line(x + w - fold, y + fold);
-    c.path(&ear.close(), FOLD);
+    let Some(ear) = ear.close() else { return };
+    c.path(&ear, FOLD);
     c.path_stroke(&sheet, PAPER_EDGE, line, false, false);
 
     let outer = size * 0.25;

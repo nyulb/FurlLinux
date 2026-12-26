@@ -1,7 +1,7 @@
 //! The parts of the self-test that need no window: the app on its stage, with the fake engine.
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::rc::Rc;
 
 use furl_engine::{CREATABLE_FORMATS, Format, Level};
@@ -9,7 +9,9 @@ use furl_engine::{CREATABLE_FORMATS, Format, Level};
 use super::pretend_updates::PretendUpdates;
 use super::selftest::Report;
 use super::stage::{Setup, Stage};
+use crate::base::SYSTEM;
 use crate::base::geom::*;
+use crate::base::paths::native;
 use crate::core::app::Wishes;
 use crate::core::job::JobKind;
 use crate::core::settings::Settings;
@@ -40,6 +42,9 @@ pub const ALL: [(&str, fn(&Report)); 9] = [
     ("updates", updates),
     ("labels", labels),
 ];
+
+/// Somebody has typed it. Letters only have to be the right ones where that matters.
+const TYPED: &str = if cfg!(windows) { "project\\BIN\\setup.exe" } else { "Project\\bin\\setup.exe" };
 
 fn stage() -> Stage {
     Stage::new(Setup::default()).expect("a stage")
@@ -129,29 +134,29 @@ fn name_of(path: &str) -> String {
 fn command_line(r: &Report) {
     r.section("Command line");
     {
-        let s = command(&["D:\\Backups\\Harbour.furl"]);
+        let s = command(&[native!("D:\\Backups\\Harbour.furl")]);
         s.wait_for(|| s.app.view_as::<ArchiveView>().is_some() && s.app.model().is_some());
         r.check(s.app.view_as::<ArchiveView>().is_some(), "an archive opens");
     }
     {
-        let s = command(&["--create", "D:\\x\\a.txt", "D:\\x\\b.txt"]);
+        let s = command(&["--create", native!("D:\\x\\a.txt"), native!("D:\\x\\b.txt")]);
         let items = || s.app.draft_or_new().borrow().items.len();
         let named = s.app.draft_or_new().borrow().name == "x";
         r.check(
             s.app.view_as::<CreateView>().is_some() && items() == 2 && named,
             "--create fills in the New archive view",
         );
-        s.app.add_paths_late(vec!["D:\\x\\c.txt".into()]);
+        s.app.add_paths_late(vec![native!("D:\\x\\c.txt").into()]);
         r.check(items() == 3, "and takes files that arrive later");
     }
     {
-        let s = command(&["--extract-here", "D:\\Backups\\quick clean.furl"]);
+        let s = command(&["--extract-here", native!("D:\\Backups\\quick clean.furl")]);
         r.check(finished(&s).starts_with("Unfurled in"), "--extract-here extracts at once");
         s.app.view().unwrap().back();
         r.check(s.host.closed.get(), "and Done closes the window");
     }
     {
-        let s = command(&["--extract", "D:\\Backups\\quick clean.furl"]);
+        let s = command(&["--extract", native!("D:\\Backups\\quick clean.furl")]);
         s.wait_for(|| s.app.model().is_some());
         s.advance(0.3);
         r.check(
@@ -160,11 +165,11 @@ fn command_line(r: &Report) {
         );
     }
     {
-        let s = command(&["--test", "D:\\Backups\\quick.furl"]);
+        let s = command(&["--test", native!("D:\\Backups\\quick.furl")]);
         r.check(finished(&s) == "No problems found", "--test tests");
     }
     {
-        let s = command(&["--test", "D:\\Backups\\missing.furl"]);
+        let s = command(&["--test", native!("D:\\Backups\\missing.furl")]);
         s.wait_for(|| s.app.ui.modal());
         r.check(s.app.ui.modal() && !s.host.closed.get(), "a missing file is reported");
         s.key(key::ESCAPE);
@@ -177,7 +182,7 @@ fn small_window(r: &Report) {
     r.section("Small window");
     let least = |s: &Stage| s.app.small_size();
     {
-        let s = command(&["--extract-here", "D:\\Backups\\quick clean.furl"]);
+        let s = command(&["--extract-here", native!("D:\\Backups\\quick clean.furl")]);
         let size = least(&s);
         s.resize(size);
         r.check(
@@ -200,35 +205,35 @@ fn small_window(r: &Report) {
         s
     };
     {
-        let s = with(Some(0), "D:\\Backups\\quick clean.furl");
+        let s = with(Some(0), native!("D:\\Backups\\quick clean.furl"));
         s.advance(0.3);
         r.check(s.host.closed.get(), "at once, if somebody wants that");
-        let s = with(Some(3), "D:\\Backups\\quick clean.furl");
+        let s = with(Some(3), native!("D:\\Backups\\quick clean.furl"));
         s.advance(2.8);
         let early = s.host.closed.get();
         s.advance(0.4);
         r.check(!early && s.host.closed.get(), "or later");
-        let s = with(None, "D:\\Backups\\quick clean.furl");
+        let s = with(None, native!("D:\\Backups\\quick clean.furl"));
         s.advance(60.0);
         r.check(!s.host.closed.get(), "or never");
         s.click("done");
         r.check(s.host.closed.get(), "but for the button");
     }
     {
-        let s = with(Some(1), "D:\\Backups\\quick clean.furl");
+        let s = with(Some(1), native!("D:\\Backups\\quick clean.furl"));
         s.advance(0.3);
         s.hover_at(point(200.0, 100.0));
         s.advance(0.1);
         s.hover_at(point(210.0, 104.0));
         s.advance(5.0);
         r.check(!s.host.closed.get(), "a mouse that moves over it keeps it open");
-        let s = with(Some(1), "D:\\Backups\\quick clean torn.furl");
+        let s = with(Some(1), native!("D:\\Backups\\quick clean torn.furl"));
         s.advance(5.0);
         r.check(
             !s.host.closed.get() && job_view(&s).unwrap().headline() == "Not everything was extracted",
             "what went wrong stays until somebody has seen it",
         );
-        let s = with(Some(1), "D:\\Backups\\quick damaged clean.furl");
+        let s = with(Some(1), native!("D:\\Backups\\quick damaged clean.furl"));
         s.advance(5.0);
         r.check(!s.host.closed.get(), "files that were left out as well");
         let before = size(JobView::SMALL.w, JobView::SMALL.h);
@@ -240,14 +245,14 @@ fn small_window(r: &Report) {
         let list = view.children().into_iter().find(|w| w.role() == Role::List && w.visible()).unwrap();
         r.check(list.rect().h >= 32.0 && !list.item(0).name.is_empty(), "in a list that everybody can read");
         r.check(view.label().contains("skipped"), "and the screen reader says so");
-        let s = with(Some(1), "D:\\Backups\\quick clean.furl");
+        let s = with(Some(1), native!("D:\\Backups\\quick clean.furl"));
         s.advance(0.5);
         s.key(key::TAB);
         s.advance(3.0);
         r.check(!s.host.closed.get(), "it stays for somebody who uses the keyboard");
     }
     {
-        let s = command(&["D:\\Backups\\Harbour.furl"]);
+        let s = command(&[native!("D:\\Backups\\Harbour.furl")]);
         s.wait_for(|| s.app.view_as::<ArchiveView>().is_some() && s.app.model().is_some());
         let view = s.app.view_as::<ArchiveView>().unwrap();
         // from one place to another whose name is shorter, by letters that take several bytes
@@ -276,7 +281,7 @@ fn small_window(r: &Report) {
     }
     {
         // a rubber band that begins before the archive has been read
-        let s = command(&["D:\\Backups\\huge.furl"]);
+        let s = command(&[native!("D:\\Backups\\huge.furl")]);
         for _ in 0..400 {
             if s.app.view_as::<ArchiveView>().is_some() {
                 break;
@@ -297,7 +302,7 @@ fn small_window(r: &Report) {
     {
         // "Furl into an archive..." asks for more, and that must not be lost
         let start = |name: &str| {
-            let s = command(&["--create", "S:\\x\\Harbour"]);
+            let s = command(&["--create", native!("S:\\x\\Harbour")]);
             {
                 let draft = s.app.draft_or_new();
                 let mut draft = draft.borrow_mut();
@@ -326,10 +331,13 @@ fn small_window(r: &Report) {
         r.check(summary.ends_with("it is called quick clean taken (2).furl"), "another file keeps its name");
         let recent = s.app.settings.borrow().recent[0].path.clone();
         r.check(recent.ends_with("quick clean taken (2).furl"), "and the archive is found under its own");
-        r.check(!s.app.add_paths_late(vec!["S:\\x\\late.txt".into()]), "files that come too late are not taken");
+        r.check(
+            !s.app.add_paths_late(vec![native!("S:\\x\\late.txt").into()]),
+            "files that come too late are not taken",
+        );
     }
     {
-        let s = command(&["--extract-here", "D:\\Backups\\locked.furl"]);
+        let s = command(&["--extract-here", native!("D:\\Backups\\locked.furl")]);
         let before = least(&s);
         s.wait_for(|| s.app.ui.modal());
         let asked = least(&s);
@@ -345,11 +353,11 @@ fn small_window(r: &Report) {
         s.app.cancel_job();
         s.wait_for(|| s.host.closed.get());
         r.check(s.host.closed.get(), "a cancelled job closes it");
-        let s = command(&["--extract-here", "D:\\Backups\\locked.furl"]);
+        let s = command(&["--extract-here", native!("D:\\Backups\\locked.furl")]);
         s.wait_for(|| s.app.ui.modal());
         escape(&s);
         r.check(s.host.closed.get(), "without the password there is nothing to do");
-        let s = command(&["--test", "D:\\Backups\\huge.furl"]);
+        let s = command(&["--test", native!("D:\\Backups\\huge.furl")]);
         s.click("cancel");
         r.check(s.host.closed.get(), "it can be cancelled while the archive is still being opened");
     }
@@ -384,7 +392,7 @@ fn small_window(r: &Report) {
         let s = command(&["--create-here", &path("quick clean.txt")]);
         {
             let mut settings = s.app.settings.borrow_mut();
-            (settings.beside, settings.folder) = (false, "D:\\Backups".into());
+            (settings.beside, settings.folder) = (false, native!("D:\\Backups").into());
         }
         s.advance(0.6);
         let work = s.app.last_work.borrow().clone();
@@ -445,16 +453,19 @@ fn self_extracting(r: &Report) {
         r.check(!s.app.working() && has_focus(&s, "folder"), "a folder that is none is pointed at");
         s.click("browse");
         r.check(
-            s.host.asked_for_folder.get() == 1 && text_of(&s, "folder") == "D:\\Backups",
+            s.host.asked_for_folder.get() == 1 && text_of(&s, "folder") == native!("D:\\Backups"),
             "another one can be chosen",
         );
         s.click("unfurl");
         s.advance(0.3);
-        r.check(s.app.working() && s.app.last_work.borrow().destination == Path::new("D:\\Backups"), "and is used");
+        r.check(
+            s.app.working() && s.app.last_work.borrow().destination == Path::new(native!("D:\\Backups")),
+            "and is used",
+        );
         s.click("cancel");
         s.wait_for(|| page(&s).is_some());
         r.check(page(&s).is_some() && !s.host.closed.get(), "after cancelling one can choose again");
-        r.check(text_of(&s, "folder") == "D:\\Backups", "from where one was");
+        r.check(text_of(&s, "folder") == native!("D:\\Backups"), "from where one was");
         s.click("cancel");
         r.check(s.host.closed.get() && !s.app.went_well(), "or give up");
     }
@@ -467,10 +478,13 @@ fn self_extracting(r: &Report) {
         r.check(page(&s).is_some(), "with a way back");
     }
     {
-        let wishes = Wishes { folder: Some("D:\\x".into()), at_once: true, ..Default::default() };
+        let wishes = Wishes { folder: Some(native!("D:\\x").into()), at_once: true, ..Default::default() };
         let s = start("quick.furl.exe", wishes);
         s.advance(0.1);
-        r.check(s.app.working() && s.app.last_work.borrow().destination == Path::new("D:\\x"), "-y begins at once");
+        r.check(
+            s.app.working() && s.app.last_work.borrow().destination == Path::new(native!("D:\\x")),
+            "-y begins at once",
+        );
         s.wait_for(|| job_view(&s).is_some_and(|v| v.finished()) || s.app.ui.modal());
         r.check(!s.app.ui.modal(), "asks nothing");
         // three files are said to be left out
@@ -556,10 +570,10 @@ fn self_extracting(r: &Report) {
         );
         r.check(shows(&s, "open-after") && shows(&s, "find") && enabled(&s, "protect"), "and there is more to choose");
         s.host.picks.set(true);
-        *s.host.pick.borrow_mut() = "..\\other.exe".into();
+        *s.host.pick.borrow_mut() = format!("..{MAIN_SEPARATOR}other.exe");
         s.click("find");
         r.check(text_of(&s, "open-after").is_empty(), "nothing that is not in there");
-        *s.host.pick.borrow_mut() = "bin\\setup.exe".into();
+        *s.host.pick.borrow_mut() = format!("bin{MAIN_SEPARATOR}setup.exe");
         s.click("find");
         r.check(text_of(&s, "open-after") == "Project/bin/setup.exe", "a file of it is found");
         s.find("open-after").unwrap().as_a::<TextField>().unwrap().set_text("nothing.exe");
@@ -572,14 +586,12 @@ fn self_extracting(r: &Report) {
             draft.borrow().target() == folder.join("Setup 2.exe") && draft.borrow().unpacks_itself(),
             "a whole name that somebody types stays as it is",
         );
-        draft.borrow_mut().open_after = "project\\BIN\\setup.exe".into();
+        draft.borrow_mut().open_after = TYPED.into();
         create_view(&s).create();
         s.advance(0.1);
         let work = s.app.last_work.borrow().clone();
         r.check(
-            s.app.working()
-                && work.options.format == Some(Format::SelfExtracting)
-                && work.options.open_after == "project\\BIN\\setup.exe",
+            s.app.working() && work.options.format == Some(Format::SelfExtracting) && work.options.open_after == TYPED,
             "and it goes to the engine",
         );
         r.check(s.app.settings.borrow().format == Format::Furl, "but the next archive is an ordinary one again");
@@ -592,7 +604,7 @@ fn self_extracting(r: &Report) {
         s.app.show_home();
         for name in ["Harbour.furl.exe", "Harbour.exe"] {
             s.app.show_home();
-            s.app.drop_files(vec![Path::new("D:\\Backups").join(name)]);
+            s.app.drop_files(vec![Path::new(native!("D:\\Backups")).join(name)]);
             s.wait_for(|| s.app.model().is_some());
             let format = s.app.model().map(|m| m.info().format);
             r.check(
@@ -601,7 +613,7 @@ fn self_extracting(r: &Report) {
             );
         }
         s.app.show_home();
-        s.app.drop_files(vec!["D:\\Backups\\program.exe".into()]);
+        s.app.drop_files(vec![native!("D:\\Backups\\program.exe").into()]);
         s.advance(0.3);
         r.check(s.app.view_as::<CreateView>().is_some(), "any other program goes into a new one");
     }
@@ -619,7 +631,7 @@ fn formats(r: &Report) {
     let s = stage();
     let begin = || {
         s.app.show_create(Vec::new());
-        create_view(&s).add_ready("D:\\x\\Harbour", true, Default::default());
+        create_view(&s).add_ready(native!("D:\\x\\Harbour"), true, Default::default());
         s.app.draft_or_new().borrow_mut().folder = temp.clone();
         s.advance(0.3);
     };
@@ -811,10 +823,10 @@ fn formats(r: &Report) {
         target()
     };
     r.check(
-        suggested("D:\\x\\photos.tar.gz", false) == "photos.7z"
-            && suggested("D:\\x\\Site.zip", true) == "Site.7z"
-            && suggested("D:\\x\\Letter.txt", false) == "Letter.7z"
-            && suggested("D:\\x\\v1.2", true) == "v1.2.7z",
+        suggested(native!("D:\\x\\photos.tar.gz"), false) == "photos.7z"
+            && suggested(native!("D:\\x\\Site.zip"), true) == "Site.7z"
+            && suggested(native!("D:\\x\\Letter.txt"), false) == "Letter.7z"
+            && suggested(native!("D:\\x\\v1.2"), true) == "v1.2.7z",
         "a suggested name never chooses the kind",
     );
 
@@ -867,16 +879,16 @@ fn versions(r: &Report) {
         s.advance(0.4);
     };
 
-    open(&s, "D:\\Backups\\Harbour.zip");
+    open(&s, native!("D:\\Backups\\Harbour.zip"));
     r.check(!shows(&s, "versions"), "archives of other kinds have none");
-    open(&s, "D:\\Backups\\Harbour.furl");
+    open(&s, native!("D:\\Backups\\Harbour.furl"));
     sheet();
     r.check(
         shows(&s, "versions-sheet") && s.app.ui.find("version-list").is_none() && enabled(&s, "new-version"),
         "an archive without versions offers to begin with them",
     );
     escape(&s);
-    let path = "D:\\Backups\\quick clean versions.furl";
+    let path = native!("D:\\Backups\\quick clean versions.furl");
     open(&s, path);
     r.check(facts().contains(", 14 versions packed to "), "one that keeps them says how many");
     s.focus("versions");
@@ -901,7 +913,7 @@ fn versions(r: &Report) {
         "Enter opens it, and the page says which one it is",
     );
     let why = "Only the latest version can be changed";
-    let notes = || vec![PathBuf::from("D:\\x\\a.txt")];
+    let notes = || vec![PathBuf::from(native!("D:\\x\\a.txt"))];
     said.borrow_mut().clear();
     r.check(
         !enabled(&s, "add")
@@ -913,7 +925,7 @@ fn versions(r: &Report) {
     s.app.add_to_archive(notes(), None);
     s.app.delete_from_archive(vec!["docs".into()]);
     r.check(!s.app.working(), "nor deleted in there, also not in another way");
-    s.app.extract_into(Vec::new(), String::new(), "D:\\x".into(), "it".into());
+    s.app.extract_into(Vec::new(), String::new(), native!("D:\\x").into(), "it".into());
     r.check(finished(&s).starts_with("Unfurled in"), "but it can be extracted");
     s.click("done");
     s.advance(0.4);
@@ -997,7 +1009,7 @@ fn versions(r: &Report) {
     );
 
     // Another one
-    s.app.settings.borrow_mut().remember_sources(Path::new(path), vec!["S:\\x\\Harbour".into()]);
+    s.app.settings.borrow_mut().remember_sources(Path::new(path), vec![native!("S:\\x\\Harbour").into()]);
     sheet();
     s.click("new-version");
     s.advance(0.4);
@@ -1007,7 +1019,7 @@ fn versions(r: &Report) {
         "a new version has the name and the place of its archive",
     );
     let items = s.app.draft_or_new().borrow().items.iter().map(|i| i.path.clone()).collect::<Vec<_>>();
-    r.check(items == [PathBuf::from("S:\\x\\Harbour")], "what goes in is what went in the last time");
+    r.check(items == [PathBuf::from(native!("S:\\x\\Harbour"))], "what goes in is what went in the last time");
     escape(&s);
     settle(14);
     r.check(s.app.view_as::<ArchiveView>().is_some() && s.app.draft.borrow().is_none(), "Escape leaves it at that");
@@ -1053,7 +1065,7 @@ fn versions(r: &Report) {
     let begin = |name: &str| {
         s.app.show_home();
         s.app.show_create(Vec::new());
-        create_view(&s).add_ready("D:\\x\\Harbour", true, Default::default());
+        create_view(&s).add_ready(native!("D:\\x\\Harbour"), true, Default::default());
         let draft = s.app.draft_or_new();
         {
             let mut d = draft.borrow_mut();
@@ -1095,7 +1107,7 @@ fn versions(r: &Report) {
     r.check(job_view(&s).unwrap().summary().contains(" became "), "and told like any new archive");
     let new = temp.join("quick clean new.furl");
     let sources = s.app.settings.borrow().sources_of(&new).map(<[_]>::to_vec);
-    r.check(sources == Some(vec!["D:\\x\\Harbour".into()]), "what went in is remembered for the next one");
+    r.check(sources == Some(vec![native!("D:\\x\\Harbour").into()]), "what went in is remembered for the next one");
     s.click("open");
     s.wait_for(|| s.app.ui.modal());
     s.type_in("Slack water");
@@ -1157,21 +1169,21 @@ fn other_archives(r: &Report) {
     let facts = || s.app.view().unwrap().value();
     let tooltip = |tag: &str| s.find(tag).unwrap().tooltip();
     let selected = || archive(&s).list().selected_count();
-    let notes = || vec![PathBuf::from("D:\\x\\a.txt")];
+    let notes = || vec![PathBuf::from(native!("D:\\x\\a.txt"))];
 
-    open(&s, "D:\\Backups\\Harbour.furl");
+    open(&s, native!("D:\\Backups\\Harbour.furl"));
     r.check(facts().starts_with("2,615 files, "), "the header does not mention what is normal");
-    open(&s, "D:\\Backups\\Harbour.zip");
+    open(&s, native!("D:\\Backups\\Harbour.zip"));
     r.check(
         facts().starts_with("ZIP: 2,615 files, ") && enabled(&s, "add") && tooltip("add").is_empty(),
         "but says what kind another one is, which can be changed all the same",
     );
-    open(&s, "D:\\Backups\\Harbour.tar.gz");
+    open(&s, native!("D:\\Backups\\Harbour.tar.gz"));
     unfurl_menu(&s);
     r.check(
         item_enabled(&s, "Unfurl to...")
             && item_enabled(&s, "Unfurl here")
-            && item_enabled(&s, "Unfurl to \"Harbour\\\""),
+            && item_enabled(&s, &format!("Unfurl to \"Harbour{MAIN_SEPARATOR}\"")),
         "it can be unfurled, and the folder for that loses both extensions",
     );
     escape(&s);
@@ -1188,7 +1200,7 @@ fn other_archives(r: &Report) {
     s.key(key::ESCAPE);
 
     // Only to be read
-    open(&s, "D:\\Backups\\Harbour.rar");
+    open(&s, native!("D:\\Backups\\Harbour.rar"));
     let why = "RAR 5 archives can only be read";
     r.check(
         facts().starts_with("RAR 5: 2,615 files, ")
@@ -1234,7 +1246,7 @@ fn other_archives(r: &Report) {
     let attached = || s.app.model().is_some_and(|m| m.archive().is_some());
     r.check(!s.app.working() && attached(), "and nothing gets in or out by another way");
     // After a change, until the file has been read again
-    open(&s, "D:\\Backups\\Harbour.tar.gz");
+    open(&s, native!("D:\\Backups\\Harbour.tar.gz"));
     let old = s.app.model().unwrap().detached();
     *s.app.session.borrow().as_ref().unwrap().model.borrow_mut() = Some(old);
     s.app.show_archive();
@@ -1259,12 +1271,12 @@ fn other_archives(r: &Report) {
         enabled(&s, "extract") && enabled(&s, "add") && *said.borrow() == "Added a.txt",
         "and everything once the new ones are",
     );
-    open(&s, "D:\\Backups\\links.tar.gz");
+    open(&s, native!("D:\\Backups\\links.tar.gz"));
     r.check(
         tooltip("add") == "This TAR.GZ archive can only be read" && !enabled(&s, "add"),
         "a single archive that cannot be changed does not speak for its kind",
     );
-    open(&s, "D:\\Backups\\empty.rar");
+    open(&s, native!("D:\\Backups\\empty.rar"));
     r.check(facts() == "RAR 5: no files", "an empty one does not ask for files");
 
     // Testing: only checksums can tell that the contents are right.
@@ -1279,24 +1291,24 @@ fn other_archives(r: &Report) {
         label
     };
     r.check(
-        verdict("D:\\Backups\\quick.rar").starts_with("No problems found. 2,615 files checked in "),
+        verdict(native!("D:\\Backups\\quick.rar")).starts_with("No problems found. 2,615 files checked in "),
         "an archive with checksums is checked",
     );
     let warning = "This archive has no checksums, so damage inside a file would not show.";
     r.check(
-        verdict("D:\\Backups\\quick.tar").starts_with("Everything could be read. 2,615 files read in ")
-            && verdict("D:\\Backups\\quick.iso").ends_with(warning),
+        verdict(native!("D:\\Backups\\quick.tar")).starts_with("Everything could be read. 2,615 files read in ")
+            && verdict(native!("D:\\Backups\\quick.iso")).ends_with(warning),
         "one without is read, and that is what it says",
     );
     r.check(
-        verdict("D:\\Backups\\quick damaged.zip").starts_with("This archive is damaged. "),
+        verdict(native!("D:\\Backups\\quick damaged.zip")).starts_with("This archive is damaged. "),
         "a damaged one is called that",
     );
 
     // Extracting from a damaged one: there is something, but it may not be everything.
     let unfurl = |path: &str| {
         open(&s, path);
-        s.app.extract_into(Vec::new(), String::new(), "D:\\Nowhere\\Harbour".into(), name_of(path));
+        s.app.extract_into(Vec::new(), String::new(), native!("D:\\Nowhere\\Harbour").into(), name_of(path));
         let view = job_view(&s).unwrap();
         let plain = view.label() == format!("Extracting {}", name_of(path));
         r.check(plain, "a screen reader hears plain words while it runs");
@@ -1304,7 +1316,7 @@ fn other_archives(r: &Report) {
         s.advance(0.3);
         view
     };
-    let torn = unfurl("D:\\Backups\\quick clean torn.zip");
+    let torn = unfurl(native!("D:\\Backups\\quick clean torn.zip"));
     r.check(
         torn.headline() == "Not everything was extracted"
             && torn.label().ends_with("What could be read is in Harbour, but something may be missing.")
@@ -1315,7 +1327,7 @@ fn other_archives(r: &Report) {
     s.click("done");
     s.advance(0.3);
     r.check(s.app.view_as::<ArchiveView>().is_some() && !enabled(&s, "add"), "and leads back to it");
-    let sound = unfurl("D:\\Backups\\quick clean.zip");
+    let sound = unfurl(native!("D:\\Backups\\quick clean.zip"));
     r.check(
         sound.headline().starts_with("Unfurled in ")
             && sound.label().starts_with("Done in ")
@@ -1324,7 +1336,7 @@ fn other_archives(r: &Report) {
     );
     s.click("done");
     s.advance(0.3);
-    open(&s, "D:\\Backups\\damaged.zip");
+    open(&s, native!("D:\\Backups\\damaged.zip"));
     archive(&s).browse("assets/audio/music", true);
     let model = s.app.model().unwrap();
     let bad = archive(&s).list().rows().into_iter().find(|&id| model.name(id) == "04 Fog signal.flac");
@@ -1352,14 +1364,14 @@ fn other_archives(r: &Report) {
     };
     let of_furl = ["Format: Furl, version 1, ", "Level: Balanced", "Created: ", "Duplicates: ", "How it was packed"];
     r.check(
-        info_has("D:\\Backups\\Harbour.furl", &of_furl, &[])
+        info_has(native!("D:\\Backups\\Harbour.furl"), &of_furl, &[])
             && info_has(
-                "D:\\Backups\\Harbour.rar",
+                native!("D:\\Backups\\Harbour.rar"),
                 &["Format: RAR 5, can only be read"],
                 &["Level: ", "Created: ", "Duplicates: ", "version", "How it was packed"],
             )
             && info_has(
-                "D:\\Backups\\Harbour.zip",
+                native!("D:\\Backups\\Harbour.zip"),
                 &["Format: ZIP", "Comment: ", "How it was packed"],
                 &["can only be read", "Level: "],
             ),
@@ -1367,7 +1379,7 @@ fn other_archives(r: &Report) {
     );
 
     // Errors and passwords
-    open(&s, "D:\\Backups\\strange.rar");
+    open(&s, native!("D:\\Backups\\strange.rar"));
     let dialog = top(&s).unwrap();
     r.check(
         dialog.label() == "strange.rar could not be opened"
@@ -1375,7 +1387,7 @@ fn other_archives(r: &Report) {
         "something that nobody can read is explained",
     );
     s.key(key::ESCAPE);
-    s.app.open_archive(Path::new("D:\\Backups\\locked.zip"));
+    s.app.open_archive(Path::new(native!("D:\\Backups\\locked.zip")));
     s.wait_for(|| s.app.ui.modal());
     s.type_in("furl");
     s.key(key::ENTER);
@@ -1383,14 +1395,14 @@ fn other_archives(r: &Report) {
     s.advance(0.3);
     r.check(facts().ends_with(", protected"), "a ZIP archive with a password opens with it");
 
-    for path in ["D:\\x\\a.txt", "D:\\x\\b.zip"] {
+    for path in [native!("D:\\x\\a.txt"), native!("D:\\x\\b.zip")] {
         s.app.show_home();
-        s.app.drop_files(vec![path.into(), "D:\\x\\c.zip".into()]);
+        s.app.drop_files(vec![path.into(), native!("D:\\x\\c.zip").into()]);
         let both = s.app.view_as::<CreateView>().is_some() && s.app.draft_or_new().borrow().items.len() == 2;
         r.check(both, format!("{} and an archive go into a new one", name_of(path)));
     }
     s.app.show_home();
-    s.app.drop_files(vec!["D:\\x\\Harbour.tar.xz".into()]);
+    s.app.drop_files(vec![native!("D:\\x\\Harbour.tar.xz").into()]);
     s.wait_for(|| s.app.model().is_some());
     r.check(
         s.app.model().is_some_and(|m| m.info().format == Format::TarXz),
@@ -1437,10 +1449,10 @@ fn labels(r: &Report) {
         s.app.show_home();
         look();
         s.app.show_create(Vec::new());
-        create_view(&s).add_ready("D:\\x\\Harbour", true, Default::default());
+        create_view(&s).add_ready(native!("D:\\x\\Harbour"), true, Default::default());
         {
             let draft = s.app.draft_or_new();
-            draft.borrow_mut().folder = "C:\\".into();
+            draft.borrow_mut().folder = if cfg!(windows) { "C:\\" } else { "/" }.into();
             draft.borrow_mut().name_typed = true;
         }
         for name in ["quick clean", "quick clean.tar.bz2"] {
@@ -1453,7 +1465,7 @@ fn labels(r: &Report) {
         look();
         s.key(key::ESCAPE);
         job(&|| create_view(&s).create());
-        for path in ["D:\\Backups\\quick clean.zip", "D:\\Backups\\quick clean torn.zip"] {
+        for path in [native!("D:\\Backups\\quick clean.zip"), native!("D:\\Backups\\quick clean torn.zip")] {
             open(&s, path);
             look();
             s.focus("files");
@@ -1461,7 +1473,7 @@ fn labels(r: &Report) {
             unfurl_menu(&s);
             look();
             s.key(key::ESCAPE);
-            job(&|| s.app.extract_into(Vec::new(), String::new(), "D:\\Nowhere".into(), "x".into()));
+            job(&|| s.app.extract_into(Vec::new(), String::new(), native!("D:\\Nowhere").into(), "x".into()));
         }
         s.app.show_home();
         s.app.show_settings();
@@ -1494,7 +1506,7 @@ fn labels(r: &Report) {
             "Furl files",
             "Furl",
             "Unfurl",
-            "Unfurl 16 selected to \"quick clean\\\"",
+            &format!("Unfurl 16 selected to \"quick clean{MAIN_SEPARATOR}\""),
             "Show in folder",
             "TAR.BZ2",
             "Check for updates",
@@ -1613,7 +1625,9 @@ fn explorer_switches(r: &Report) {
         registry.0.borrow_mut().refuse_after = Some(3);
         s.click("explorer-menu");
         r.check(
-            !is_on(&s, "explorer-menu") && unchanged() && *said.borrow() == "Windows did not allow that change.",
+            !is_on(&s, "explorer-menu")
+                && unchanged()
+                && *said.borrow() == format!("{SYSTEM} did not allow that change."),
             "a refusal is reported and turns the switch back",
         );
         registry.0.borrow_mut().refuse_after = None;
@@ -1910,11 +1924,11 @@ fn updates(r: &Report) {
         let s = stage();
         s.updates.tell(PretendUpdates::news());
         s.app.show_create(Vec::new());
-        create_view(&s).add_ready("D:\\x\\Harbour", true, Default::default());
+        create_view(&s).add_ready(native!("D:\\x\\Harbour"), true, Default::default());
         {
             let draft = s.app.draft_or_new();
             let mut d = draft.borrow_mut();
-            d.folder = "C:\\".into();
+            d.folder = if cfg!(windows) { "C:\\" } else { "/" }.into();
             d.name = "Harbour clean".into();
             d.name_typed = true;
         }

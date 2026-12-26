@@ -15,6 +15,7 @@ use super::pretend_updates::PretendUpdates;
 use super::say;
 use super::stage::{Setup, Stage};
 use crate::base::geom::*;
+use crate::base::paths::native;
 use crate::ui::list::List;
 use crate::ui::widget::*;
 use crate::update::Stage as Step;
@@ -136,7 +137,7 @@ const KEYS: [u16; 27] = [
 ];
 
 fn archive(dice: &mut Dice) -> PathBuf {
-    format!("D:\\Backups\\{}", dice.pick(&ARCHIVES)).into()
+    native(format!("D:\\Backups\\{}", dice.pick(&ARCHIVES))).into()
 }
 fn mods(dice: &mut Dice) -> Mods {
     Mods { ctrl: dice.percent(20), shift: dice.percent(20), alt: dice.percent(8) }
@@ -277,10 +278,10 @@ fn act(dice: &mut Dice, s: &Stage) {
         76 => app.show_home(),
         77 | 78 => {
             note("a new archive".into());
-            let files = vec!["S:\\x\\Größe 😀.txt".into(), "S:\\x\\b".into()];
+            let files = vec![native!("S:\\x\\Größe 😀.txt").into(), native!("S:\\x\\b").into()];
             app.show_create(if dice.percent(50) { files } else { Vec::new() });
             if let Some(v) = app.view_as::<CreateView>() {
-                v.add_ready(format!("S:\\x\\{}", dice.pick(&TEXTS)), dice.percent(50), Default::default());
+                v.add_ready(native(format!("S:\\x\\{}", dice.pick(&TEXTS))), dice.percent(50), Default::default());
                 app.draft_or_new().borrow_mut().folder = std::env::temp_dir();
             }
         }
@@ -301,7 +302,7 @@ fn act(dice: &mut Dice, s: &Stage) {
             }
         }
         86 | 87 => {
-            let some = |d: &mut Dice| if d.percent(40) { archive(d) } else { "S:\\x\\ä.txt".into() };
+            let some = |d: &mut Dice| if d.percent(40) { archive(d) } else { native!("S:\\x\\ä.txt").into() };
             let files: Vec<PathBuf> = (0..=dice.below(3)).map(|_| some(dice)).collect();
             note(format!("drag {files:?} over it"));
             app.drag_over(files.clone());
@@ -363,12 +364,12 @@ fn meanwhile(dice: &mut Dice, s: &Stage, dragging: bool) {
             2 => s.draw(),
             3 => app.updates_changed(),
             4 => app.system_theme(dice.percent(50), false),
-            5 => _ = app.add_paths_late(vec!["S:\\x\\late.txt".into()]),
+            5 => _ = app.add_paths_late(vec![native!("S:\\x\\late.txt").into()]),
             6 => app.ui.window_active(dice.percent(50)),
             7 if dragging => {
-                app.drag_over(vec!["S:\\x\\own.txt".into()]);
+                app.drag_over(vec![native!("S:\\x\\own.txt").into()]);
                 app.drag_move(somewhere(dice, s));
-                if dice.percent(50) { app.drag_leave() } else { app.drop_files(vec!["S:\\x\\own.txt".into()]) }
+                if dice.percent(50) { app.drag_leave() } else { app.drop_files(vec![native!("S:\\x\\own.txt").into()]) }
             }
             _ => s.resize(size(dice.between(700.0, 1500.0), dice.between(500.0, 900.0))),
         }
@@ -399,7 +400,7 @@ fn one(seed: u64) -> std::thread::Result<()> {
         "",
         "",
         "",
-        "D:\\Backups\\Harbour.furl",
+        native!("D:\\Backups\\Harbour.furl"),
         "--create",
         "--extract-here",
         "--test",

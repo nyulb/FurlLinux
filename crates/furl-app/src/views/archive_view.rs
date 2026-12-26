@@ -1,6 +1,6 @@
 //! Inside an archive: what it is at the top, what can be done with it, where we are, and the files.
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{MAIN_SEPARATOR, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
@@ -596,7 +596,7 @@ impl ArchiveView {
                 .shortcut("Ctrl+E"),
             MenuItem::new(format!("{lead} here"), Icon::FolderOpen, into(beside.clone()))
                 .help("Extract to the folder of the archive"),
-            MenuItem::new(format!("{lead} to \"{name}\\\""), Icon::FolderAdd, into(beside.join(&name)))
+            MenuItem::new(format!("{lead} to \"{name}{MAIN_SEPARATOR}\""), Icon::FolderAdd, into(beside.join(&name)))
                 .help("Extract to a new folder beside the archive"),
         ]
     }

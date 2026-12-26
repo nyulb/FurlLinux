@@ -2,8 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Furl is an archive format (`.furl`), an engine for it in Rust, a command line tool (`furl.exe`, and `furl` for Linux) and a Windows app
-(`FurlApp.exe`). Aims: smaller than 7-Zip -mx9, quicker than zstd in both directions, on many-core x86-64 machines (AVX2 and
+Furl is an archive format (`.furl`), an engine for it in Rust, a command line tool (`furl.exe`, and `furl` for Linux) and an app for Windows
+(`FurlApp.exe`) and Linux (`FurlApp`). Aims: smaller than 7-Zip -mx9, quicker than zstd in both directions, on many-core x86-64 machines (AVX2 and
 BMI2 are required). It opens and makes archives of other kinds as well. `docs/FORMAT.md` describes the format, `docs/DESIGN.md`
 the look and behaviour of the app, `docs/RESEARCH.md` what was tried and what it gave, `docs/ROADMAP.md` what is being done and what was decided. Up to version 1.1.1 it
 was written in C++.
@@ -16,6 +16,7 @@ Visual Studio.
 ```
 .\build.ps1 -ProgramsOnly        target\release\FurlApp.exe, furl.exe and Furl.sfx; takes minutes, because all code is optimised as one
 .\build.ps1                      what people get, in dist\: folder, ZIP file and installer (Inno Setup 6)
+./install-linux.sh               the app and the tool for the Linux it runs on, built and installed for the user; --build-only, --uninstall
 ./build-linux.sh                 the tool for Linux, in dist\: furl-<version>-linux-x64.tar.gz; in Git Bash or on any Linux, with nothing but Rust.
                                  build.ps1 calls it, so .\build.ps1 makes it as well
 .\release.ps1 [-Publish]         the whole release, see below
@@ -46,8 +47,8 @@ the public interface), `versions` (archives that keep them), `images` (of drives
 damaged) and `inside` (pool, memory, mapped files). `FURL_TESTS=long` makes them thorough, `FURL_SEED=5` gives them other
 contents, `FURL_WITHOUT_7ZIP=1` leaves everything to the library of Windows.
 
-**Linux.** Engine, tool, tests and fuzzer build there as well, the app does not: `cargo test --profile quick -p furl-engine -p furl-cli -p furl-tests`,
-`cargo fuzz --quick`, and clippy with the same three packages. That needs `gcc`, and for the archives of others `libarchive13t64` and `7zip` (so they are
+**Linux.** Everything builds there as well: `cargo test --profile quick -p furl-engine -p furl-cli -p furl-tests`,
+`cargo fuzz --quick`, and clippy with the same three packages; the app by itself, `-p furl-app --features mock`, with the same `--shot`, `--selftest` (without the tests of the real window) and `--monkey`. That needs `gcc`, and for the archives of others `libarchive13t64` and `7zip` (so they are
 called in Ubuntu 24.04). In WSL copy the sources to its own disk first (`rsync -a --delete --exclude /target /mnt/... ~/furl/`): the disks of Windows are slow
 there and never mapped, and `target\` of Windows stays as it is. On Windows
 `cargo check -p furl-engine -p furl-cli -p furl-tests --features furl-tests/fuzz --all-targets --target x86_64-unknown-linux-gnu` tells within seconds whether it still
@@ -176,6 +177,11 @@ sides (`Io`, in `exe` `Port`), or at least their models, so that they cannot dri
 pictures. All of this lives in one thread; calls of the engine have threads of their own (`core/job.rs`, `worker.rs`) and report to it.
 `shell/` is what concerns Windows: Explorer, drag and drop, screen readers, moving away from an old copy. `dev/mock_engine.rs`
 replaces the engine with the feature `mock`. A mistake inside leaves a line in `%LOCALAPPDATA%\Furl\crash.log`.
+
+**The app on Linux.** What Windows and Linux do differently has the same names in both: beside `gfx/device.rs`, `canvas.rs`, `text.rs` and `shell/window.rs`, `platform.rs`, `processes.rs` stand those of Linux in a folder
+`linux`, and `#[path]` chooses. `gfx/linux` draws everything itself, on the processor (zeno for shapes, cosmic-text for text) into the buffers of a window that `shell/linux/wayland.rs` has from the compositor. The
+shadow and the round corners are part of that picture. `wayland.rs` knows only the protocol and leaves `Event`s; `window.rs` takes one at a time, with nothing borrowed. `platform.rs` is what goes over D-Bus,
+`desktop.rs` the files below `~/.local/share` that Explorer has in the registry. `linux/make_icons.py` draws the icons, because those of Windows may not be used elsewhere.
 
 **Benchmarks.** The README always shows current ones. Whoever changes size, speed or memory measures again with `bench/compare.py` and brings `README.md` and
 `docs/BENCHMARKS.md` up to date in the same change, with the version that was measured. `--json docs/benchmarks.json` writes the numbers down, and `python bench/chart.py` draws the chart of the README from them

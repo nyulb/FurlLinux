@@ -18,16 +18,20 @@ pub mod shot;
 pub mod stage;
 #[cfg(feature = "mock")]
 mod staged_tests;
+#[cfg(windows)]
 mod window_tests;
 
 use std::io::Write;
 
-use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-
 /// To the console or pipe we were started from.
 pub fn say(line: &str) {
-    thread_local!(static READY: () = _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) });
-    READY.with(|()| {});
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+
+        thread_local!(static READY: () = _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) });
+        READY.with(|()| {});
+    }
     _ = writeln!(std::io::stdout(), "{line}");
 }
 
@@ -37,6 +41,7 @@ pub fn run(verb: &str, arguments: &[String]) -> Option<i32> {
         "--shot" => Some(shot::run(arguments)),
         "--write-icons" => Some(shot::write_icons(arguments)),
         "--selftest" => Some(selftest::run(arguments)),
+        #[cfg(windows)]
         "--photo" => Some(selftest::photo(arguments)),
         #[cfg(feature = "mock")]
         "--monkey" => Some(monkey::run(arguments)),

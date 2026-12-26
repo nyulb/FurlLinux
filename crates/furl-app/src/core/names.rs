@@ -5,31 +5,37 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use furl_engine::extension_length;
-use windows::Win32::Foundation::LPARAM;
-use windows::Win32::Globalization::*;
+
+#[cfg(target_os = "linux")]
+use crate::base::linux::plain_letters;
 
 const UNITS: usize = 0x10000;
+#[cfg(windows)]
+fn plain_letters() -> Vec<u16> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Globalization::*;
+
+    let mut table: Vec<u16> = (0..=0xffff).collect();
+    for part in [1..0xD800, 0xE000..UNITS] {
+        let plain = table[part.clone()].to_vec();
+        let to = Some(&mut table[part]);
+        let zero = LPARAM(0);
+        unsafe { LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, &plain, to, None, None, zero) };
+    }
+    // Letters with accents in the Latin, Greek and Cyrillic blocks lose them.
+    for i in (0xC0..0x530).chain(0x1E00..0x2000) {
+        let mut parts = [0; 8];
+        let n = unsafe { FoldStringW(MAP_COMPOSITE, &[table[i]], Some(&mut parts)) };
+        if n > 1 && (0x300..0x370).contains(&parts[1]) {
+            table[i] = parts[0];
+        }
+    }
+    table
+}
 /// One look into a table per character instead of a call into the system for each comparison.
 fn table() -> &'static [u16; UNITS] {
     static TABLE: OnceLock<Box<[u16; UNITS]>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table: Vec<u16> = (0..=0xffff).collect();
-        for part in [1..0xD800, 0xE000..UNITS] {
-            let plain = table[part.clone()].to_vec();
-            let to = Some(&mut table[part]);
-            let zero = LPARAM(0);
-            unsafe { LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, &plain, to, None, None, zero) };
-        }
-        // Letters with accents in the Latin, Greek and Cyrillic blocks lose them.
-        for i in (0xC0..0x530).chain(0x1E00..0x2000) {
-            let mut parts = [0; 8];
-            let n = unsafe { FoldStringW(MAP_COMPOSITE, &[table[i]], Some(&mut parts)) };
-            if n > 1 && (0x300..0x370).contains(&parts[1]) {
-                table[i] = parts[0];
-            }
-        }
-        table.into_boxed_slice().try_into().unwrap()
-    })
+    TABLE.get_or_init(|| plain_letters().into_boxed_slice().try_into().unwrap())
 }
 /// Lower case without accents.
 pub fn fold(c: char) -> char {

@@ -1,11 +1,9 @@
 //! Looks at files and folders on disk before they go into an archive: how many, how big, what kind.
 use std::fs::{self, DirEntry, Metadata};
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use furl_engine::StopToken;
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 
 use super::archive_model::{MOST_STRIPES, StripeBuilder};
 use crate::base::kinds::{KindTotals, kind_of};
@@ -36,8 +34,30 @@ impl ScanTotals {
     }
 }
 
+#[cfg(windows)]
+use on_windows::{is_folder, leads_elsewhere};
+#[cfg(windows)]
+mod on_windows {
+    use std::fs::Metadata;
+    use std::os::windows::fs::MetadataExt;
+
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
+
+    pub fn is_folder(m: &Metadata) -> bool {
+        m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+    }
+    pub fn leads_elsewhere(m: &Metadata) -> bool {
+        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    }
+}
+#[cfg(target_os = "linux")]
 fn is_folder(m: &Metadata) -> bool {
-    m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+    m.is_dir()
+}
+/// Links to folders are no folders themselves on Linux.
+#[cfg(target_os = "linux")]
+fn leads_elsewhere(_: &Metadata) -> bool {
+    false
 }
 /// What lies directly in a folder. That comes with the names, so nothing else has to be asked for.
 fn inside(folder: &Path) -> impl Iterator<Item = (DirEntry, Metadata)> {
@@ -53,7 +73,7 @@ pub fn scan(source: &Path, stop: &StopToken, news: &dyn Fn(&ScanTotals)) -> Scan
     let (mut totals, mut stripes) = (ScanTotals::default(), StripeBuilder::default());
     let Ok(root) = fs::metadata(source) else { return totals };
     if !is_folder(&root) {
-        totals.count(&mut stripes, &name_of(source), root.file_size());
+        totals.count(&mut stripes, &name_of(source), root.len());
         totals.stripes = stripes.finish(MOST_STRIPES);
         return totals;
     }
@@ -66,8 +86,8 @@ pub fn scan(source: &Path, stop: &StopToken, news: &dyn Fn(&ScanTotals)) -> Scan
                 break;
             }
             if !is_folder(&m) {
-                totals.count(&mut stripes, &e.file_name().to_string_lossy(), m.file_size());
-            } else if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+                totals.count(&mut stripes, &e.file_name().to_string_lossy(), m.len());
+            } else if !leads_elsewhere(&m) {
                 // Junctions and links could lead in circles or out of the folder.
                 totals.folders += 1;
                 open.push(e.path());
@@ -99,7 +119,7 @@ pub fn glance(paths: &[PathBuf]) -> Vec<Stripe> {
         for (e, m) in inside(path).take(budget) {
             budget -= 1;
             if !is_folder(&m) {
-                stripes.add(kind_of(&e.file_name().to_string_lossy()), m.file_size() + 4096);
+                stripes.add(kind_of(&e.file_name().to_string_lossy()), m.len() + 4096);
             }
         }
     }

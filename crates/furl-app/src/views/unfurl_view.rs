@@ -1,12 +1,10 @@
 //! What an archive that unpacks itself shows when somebody starts it: what is in it and where it goes.
 use std::cell::Cell;
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use furl_engine::Entry;
-use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
 use super::View;
 use super::job_view::JobView;
@@ -37,6 +35,7 @@ pub fn suggested_folder(archive: &Path, model: &ArchiveModel) -> PathBuf {
     place_for(archive, model.children(ROOT).len() > 1)
 }
 /// The same without a model.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn suggested_folder_of(archive: &Path, entries: &[Entry]) -> PathBuf {
     let first = |e: &Entry| e.path.split('/').next().unwrap_or("").to_string();
     let mut names = entries.iter().map(first);
@@ -49,7 +48,13 @@ fn place_for(archive: &Path, several: bool) -> PathBuf {
     let place = if can_write(beside) { beside.to_path_buf() } else { documents() };
     if several { place.join(folder_name(&name_of(archive))) } else { place }
 }
+#[cfg(target_os = "linux")]
+use crate::base::linux::can_write;
+#[cfg(windows)]
 fn can_write(folder: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+
     let probe = folder.join(format!("furl-{}.tmp", std::process::id()));
     let mut how = std::fs::OpenOptions::new();
     how.write(true).create_new(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0).open(probe).is_ok()

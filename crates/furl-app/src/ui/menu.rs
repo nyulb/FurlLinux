@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::ui::{Overlay, OverlayKind, OverlayState, Ui};
 use super::widget::*;
 use crate::base::geom::*;
-use crate::gfx::canvas::{Canvas, translation};
+use crate::gfx::canvas::Canvas;
 use crate::gfx::icons::Icon;
 use crate::gfx::text::Type;
 use crate::gfx::theme::Tok;
@@ -181,7 +181,7 @@ impl Widget for Menu {
     fn paint(&self, c: &Canvas) {
         use Tok::*;
         let (shown, card, dark) = (self.overlay.shown(c), self.card.get(), c.theme.dark);
-        let _slide = c.transform(translation(0.0, if self.overlay.closing() { 0.0 } else { (shown - 1.0) * 6.0 }));
+        let _slide = c.moved(0.0, if self.overlay.closing() { 0.0 } else { (shown - 1.0) * 6.0 });
         let _fade = c.layer(shown, card.inset(-48.0));
         c.shadow(card, 10.0, 26.0, 8.0, if dark { 0.55 } else { 0.20 });
         c.fill(card, c[if dark { Surface2 } else { Surface1 }], 10.0);

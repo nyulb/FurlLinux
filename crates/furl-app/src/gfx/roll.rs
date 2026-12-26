@@ -2,11 +2,7 @@
 //! much of it is wound up.
 use std::f32::consts::PI;
 
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
-use windows_numerics::Vector2;
-
-use super::canvas::{Canvas, translation, vector};
+use super::canvas::{Canvas, Pen, Shape};
 use super::theme::{Color, Theme, Tok};
 use crate::base::geom::*;
 use crate::base::kinds::Kind;
@@ -43,38 +39,23 @@ pub fn brand_bands(theme: &Theme) -> Vec<Band> {
 }
 
 /// Collects one stretch of ribbon as cubic curves given positions and tangents.
-struct Curve(Option<(ID2D1PathGeometry1, ID2D1GeometrySink)>);
+struct Curve(Pen);
 impl Curve {
-    fn begin(c: &Canvas, p: Vector2) -> Self {
-        let geometry = unsafe { c.gfx.factory().CreatePathGeometry() };
-        let curve = Self(geometry.and_then(|g| unsafe { g.Open() }.map(|sink| (g, sink))).ok());
-        if let Some((_, sink)) = &curve.0 {
-            unsafe { sink.BeginFigure(p, D2D1_FIGURE_BEGIN_HOLLOW) };
-        }
-        curve
+    fn begin(c: &Canvas, p: Point) -> Self {
+        Self(c.pen(p, false))
     }
     /// From the current point; `t0` and `t1` are derivatives over the whole step.
-    fn hermite(&self, p0: Vector2, t0: Vector2, p1: Vector2, t1: Vector2) {
-        let Some((_, sink)) = &self.0 else { return };
-        let segment = D2D1_BEZIER_SEGMENT {
-            point1: vector(p0.x + t0.x / 3.0, p0.y + t0.y / 3.0),
-            point2: vector(p1.x - t1.x / 3.0, p1.y - t1.y / 3.0),
-            point3: p1,
-        };
-        unsafe { sink.AddBezier(&segment) };
+    fn hermite(&self, p0: Point, t0: Point, p1: Point, t1: Point) {
+        let (a, b) = (point(p0.x + t0.x / 3.0, p0.y + t0.y / 3.0), point(p1.x - t1.x / 3.0, p1.y - t1.y / 3.0));
+        self.0.curve(a, b, p1);
     }
-    fn end(self) -> Option<ID2D1PathGeometry1> {
-        let (geometry, sink) = self.0?;
-        unsafe {
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            _ = sink.Close();
-        }
-        Some(geometry)
+    fn end(self) -> Option<Shape> {
+        self.0.end(false)
     }
 }
 
 struct Piece {
-    curve: Option<ID2D1PathGeometry1>,
+    curve: Option<Shape>,
     color: Color,
     first: bool,
     last: bool,
@@ -90,7 +71,7 @@ fn paint(c: &Canvas, pieces: &[Piece], thickness: f32) {
     };
     pieces.iter().for_each(|p| stroke(p, c.theme.under(p.color), thickness));
     let shade = thickness * UNDERSIDE;
-    let _up = c.transform(translation(0.0, -shade / 2.0));
+    let _up = c.moved(0.0, -shade / 2.0);
     pieces.iter().for_each(|p| stroke(p, p.color, thickness - shade));
 }
 
@@ -203,23 +184,23 @@ impl Roll {
         // The ribbon leaves the spiral where its tangent is level, a hair to the right of the lowest point.
         let contact = outer.atan2(k);
         let lift = x_at(wound);
-        let centre = vector(lift - outer * contact.cos(), y_at(lift, wound) - outer * contact.sin());
+        let centre = point(lift - outer * contact.cos(), y_at(lift, wound) - outer * contact.sin());
 
         let at = |th: f32| {
             let (r, phi) = (self.core + k * th, contact + (end - th));
-            vector(centre.x + r * phi.cos(), centre.y + r * phi.sin())
+            point(centre.x + r * phi.cos(), centre.y + r * phi.sin())
         };
         let tangent = |th: f32, step: f32| {
             let (r, phi) = (self.core + k * th, contact + (end - th));
-            vector((k * phi.cos() + r * phi.sin()) * step, (k * phi.sin() - r * phi.cos()) * step)
+            point((k * phi.cos() + r * phi.sin()) * step, (k * phi.sin() - r * phi.cos()) * step)
         };
         let flat = |s: f32| {
             let x = x_at(s);
-            vector(x, y_at(x, s))
+            point(x, y_at(x, s))
         };
         let slope = |s: f32, step: f32| {
             let (p, q) = (flat(s - 0.5), flat(s + 0.5));
-            vector((q.x - p.x) * step, (q.y - p.y) * step)
+            point((q.x - p.x) * step, (q.y - p.y) * step)
         };
 
         let mut pieces = Vec::new();
@@ -335,14 +316,14 @@ pub fn draw_ribbon(c: &Canvas, x0: f32, x1: f32, y: f32, thickness: f32, wave: &
         if !last {
             b = (b + 0.7).min(width);
         }
-        let curve = Curve::begin(c, vector(x0 + a, height(x0 + a)));
+        let curve = Curve::begin(c, point(x0 + a, height(x0 + a)));
         let steps = ((b - a) / 36.0).ceil().max(1.0) as i32;
         let step = (b - a) / steps as f32;
         for i in 0..steps {
             let s0 = x0 + a + step * i as f32;
             let s1 = s0 + step;
-            let (t0, t1) = (vector(step, slope(s0) * step), vector(step, slope(s1) * step));
-            curve.hermite(vector(s0, height(s0)), t0, vector(s1, height(s1)), t1);
+            let (t0, t1) = (point(step, slope(s0) * step), point(step, slope(s1) * step));
+            curve.hermite(point(s0, height(s0)), t0, point(s1, height(s1)), t1);
         }
         pieces.push(Piece { curve: curve.end(), color, first, last });
     });
@@ -350,35 +331,21 @@ pub fn draw_ribbon(c: &Canvas, x0: f32, x1: f32, y: f32, thickness: f32, wave: &
 }
 
 /// Closed figures out of straight lines and round corners, for the icons.
-pub struct Outline(ID2D1PathGeometry1, ID2D1GeometrySink);
+pub struct Outline(Pen);
 impl Outline {
-    pub fn begin(c: &Canvas, x: f32, y: f32) -> Option<Self> {
-        let geometry = unsafe { c.gfx.factory().CreatePathGeometry() }.ok()?;
-        let sink = unsafe { geometry.Open() }.ok()?;
-        unsafe { sink.BeginFigure(vector(x, y), D2D1_FIGURE_BEGIN_FILLED) };
-        Some(Self(geometry, sink))
+    pub fn begin(c: &Canvas, x: f32, y: f32) -> Self {
+        Self(c.pen(point(x, y), true))
     }
     pub fn line(&self, x: f32, y: f32) -> &Self {
-        unsafe { self.1.AddLine(vector(x, y)) };
+        self.0.line(point(x, y));
         self
     }
     /// A quarter of a circle to there, clockwise.
     pub fn corner(&self, x: f32, y: f32, radius: f32) -> &Self {
-        let arc = D2D1_ARC_SEGMENT {
-            point: vector(x, y),
-            size: D2D_SIZE_F { width: radius, height: radius },
-            rotationAngle: 0.0,
-            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-            arcSize: D2D1_ARC_SIZE_SMALL,
-        };
-        unsafe { self.1.AddArc(&arc) };
+        self.0.corner(point(x, y), radius);
         self
     }
-    pub fn close(self) -> ID2D1PathGeometry1 {
-        unsafe {
-            self.1.EndFigure(D2D1_FIGURE_END_CLOSED);
-            _ = self.1.Close();
-        }
-        self.0
+    pub fn close(self) -> Option<Shape> {
+        self.0.end(true)
     }
 }

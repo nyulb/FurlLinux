@@ -6,12 +6,10 @@
 use std::path::{Path, PathBuf};
 
 use furl_engine::{ARCHIVE_EXTENSIONS, EXTENSION};
-use windows::Win32::Foundation::ERROR_SUCCESS;
-use windows::Win32::System::Registry::*;
-use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
-use windows::core::HSTRING;
 
 use super::processes::same_place;
+#[cfg(windows)]
+pub use real::{Software, notify};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
@@ -76,64 +74,6 @@ pub trait RegistryStore {
     /// Deletes the key if nothing is left in it.
     fn prune(&mut self, key: &str);
 }
-/// The real one.
-pub struct Software {
-    root: HKEY,
-    /// "Software", or another key in which tests try things out.
-    below: String,
-}
-impl Software {
-    pub fn of_user() -> Self {
-        Self { root: HKEY_CURRENT_USER, below: "Software".into() }
-    }
-    pub fn of_everybody() -> Self {
-        Self { root: HKEY_LOCAL_MACHINE, below: "Software".into() }
-    }
-    pub fn below(self, key: Option<&str>) -> Self {
-        Self { below: key.map_or(self.below, Into::into), ..self }
-    }
-    fn full(&self, key: &str) -> HSTRING {
-        HSTRING::from(format!("{}\\{key}", self.below))
-    }
-    fn open(&self, key: &str) -> Option<HKEY> {
-        let mut handle = HKEY::default();
-        let opened = unsafe { RegOpenKeyExW(self.root, &self.full(key), None, KEY_READ, &mut handle) };
-        (opened == ERROR_SUCCESS).then_some(handle)
-    }
-}
-impl RegistryStore for Software {
-    fn exists(&self, key: &str) -> bool {
-        let handle = self.open(key);
-        if let Some(handle) = handle {
-            _ = unsafe { RegCloseKey(handle) };
-        }
-        handle.is_some()
-    }
-    fn read(&self, key: &str, name: &str) -> Option<String> {
-        super::platform::registry_text(self.root, &self.full(key), name)
-    }
-    fn write(&mut self, v: &RegistryValue) -> bool {
-        let data: Vec<u16> = v.data.encode_utf16().chain([0]).collect();
-        let (key, name, size) = (self.full(&v.key), HSTRING::from(&v.name), data.len() as u32 * 2);
-        unsafe { RegSetKeyValueW(self.root, &key, &name, REG_SZ.0, Some(data.as_ptr().cast()), size) == ERROR_SUCCESS }
-    }
-    fn erase(&mut self, key: &str, name: &str) {
-        _ = unsafe { RegDeleteKeyValueW(self.root, &self.full(key), &HSTRING::from(name)) };
-    }
-    fn prune(&mut self, key: &str) {
-        let Some(handle) = self.open(key) else { return };
-        let (mut keys, mut values) = (1, 1);
-        unsafe {
-            let (some, more) = (Some(&raw mut keys), Some(&raw mut values));
-            _ = RegQueryInfoKeyW(handle, None, None, None, some, None, None, more, None, None, None, None);
-            _ = RegCloseKey(handle);
-            if keys == 0 && values == 0 {
-                _ = RegDeleteKeyExW(self.root, &self.full(key), 0, None);
-            }
-        }
-    }
-}
-
 // The names under which Windows knows .furl files, and archives of other kinds that are opened with Furl.
 const PROGRAM: &str = "Furl.Archive";
 const OTHER_PROGRAM: &str = "Furl.OtherArchive";
@@ -147,11 +87,11 @@ fn other_extensions() -> impl Iterator<Item = &'static str> {
 /// extension on an archive, and not that of all files as well. So it needs everything that can be done with the file.
 const ENTRY: &str = "Furl";
 /// Name, text, argument, and whether it takes any number of files. Windows sorts by the names.
-type Command = (&'static str, &'static str, &'static str, bool);
-const EXTRACT: [Command; 2] =
+pub type Command = (&'static str, &'static str, &'static str, bool);
+pub const EXTRACT: [Command; 2] =
     [("1Extract", "Unfurl here", "--extract-here", false), ("2ExtractTo", "Unfurl to...", "--extract", false)];
-const TEST: [Command; 1] = [("3Test", "Test archive", "--test", false)];
-const CREATE: [Command; 2] =
+pub const TEST: [Command; 1] = [("3Test", "Test archive", "--test", false)];
+pub const CREATE: [Command; 2] =
     [("4Create", "Furl here", "--create-here", true), ("5CreateTo", "Furl into an archive...", "--create", true)];
 
 /// What a part writes for a program at `exe`.
@@ -404,9 +344,79 @@ pub fn take_over(store: &mut dyn RegistryStore, records: &mut [OldRecord; 4]) ->
     wish
 }
 
-/// Tells Explorer to look again.
-pub fn notify() {
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+#[cfg(windows)]
+mod real {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::*;
+    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+    use windows::core::HSTRING;
+
+    use super::*;
+    use crate::shell::platform::registry_text;
+
+    /// The real one.
+    pub struct Software {
+        root: HKEY,
+        /// "Software", or another key in which tests try things out.
+        below: String,
+    }
+    impl Software {
+        pub fn of_user() -> Self {
+            Self { root: HKEY_CURRENT_USER, below: "Software".into() }
+        }
+        pub fn of_everybody() -> Self {
+            Self { root: HKEY_LOCAL_MACHINE, below: "Software".into() }
+        }
+        pub fn below(self, key: Option<&str>) -> Self {
+            Self { below: key.map_or(self.below, Into::into), ..self }
+        }
+        fn full(&self, key: &str) -> HSTRING {
+            HSTRING::from(format!("{}\\{key}", self.below))
+        }
+        fn open(&self, key: &str) -> Option<HKEY> {
+            let mut handle = HKEY::default();
+            let opened = unsafe { RegOpenKeyExW(self.root, &self.full(key), None, KEY_READ, &mut handle) };
+            (opened == ERROR_SUCCESS).then_some(handle)
+        }
+    }
+    impl RegistryStore for Software {
+        fn exists(&self, key: &str) -> bool {
+            let handle = self.open(key);
+            if let Some(handle) = handle {
+                _ = unsafe { RegCloseKey(handle) };
+            }
+            handle.is_some()
+        }
+        fn read(&self, key: &str, name: &str) -> Option<String> {
+            registry_text(self.root, &self.full(key), name)
+        }
+        fn write(&mut self, v: &RegistryValue) -> bool {
+            let data: Vec<u16> = v.data.encode_utf16().chain([0]).collect();
+            let (key, name, size) = (self.full(&v.key), HSTRING::from(&v.name), data.len() as u32 * 2);
+            unsafe {
+                RegSetKeyValueW(self.root, &key, &name, REG_SZ.0, Some(data.as_ptr().cast()), size) == ERROR_SUCCESS
+            }
+        }
+        fn erase(&mut self, key: &str, name: &str) {
+            _ = unsafe { RegDeleteKeyValueW(self.root, &self.full(key), &HSTRING::from(name)) };
+        }
+        fn prune(&mut self, key: &str) {
+            let Some(handle) = self.open(key) else { return };
+            let (mut keys, mut values) = (1, 1);
+            unsafe {
+                let (some, more) = (Some(&raw mut keys), Some(&raw mut values));
+                _ = RegQueryInfoKeyW(handle, None, None, None, some, None, None, more, None, None, None, None);
+                _ = RegCloseKey(handle);
+                if keys == 0 && values == 0 {
+                    _ = RegDeleteKeyExW(self.root, &self.full(key), 0, None);
+                }
+            }
+        }
+    }
+    /// Tells Explorer to look again.
+    pub fn notify() {
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    }
 }
 
 /// Where archives are offered to be opened with Furl in the settings of Windows. Only there somebody can say that they always
@@ -607,6 +617,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)] // it needs a program that is there
     #[test]
     fn whose_records() {
         let command = |exe: &str| RegistryValue {

@@ -5,9 +5,9 @@ use std::rc::{Rc, Weak};
 
 use furl_engine::{Conflict, Errc, Error, Format, MethodShare};
 
-use crate::base::format;
 use crate::base::geom::*;
 use crate::base::kinds::kind_of;
+use crate::base::{SYSTEM, format};
 use crate::core::archive_model::ArchiveModel;
 use crate::core::job::JobQuestion;
 use crate::core::names::visible_name;
@@ -344,7 +344,7 @@ pub fn error_details(e: &Error) -> String {
     if e.os_code != 0 {
         let words = std::io::Error::from_raw_os_error(e.os_code as i32).to_string();
         let words = words.split(" (os error").next().unwrap_or("").trim_end();
-        out += &format!("\nWindows error {}: {words}", e.os_code);
+        out += &format!("\n{SYSTEM} error {}: {words}", e.os_code);
     }
     out
 }

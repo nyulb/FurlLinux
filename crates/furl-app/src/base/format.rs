@@ -1,14 +1,9 @@
 //! Numbers, sizes, times and dates the way the app shows them. Separators follow the user's locale.
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows::Win32::Globalization::*;
-use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
-use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx};
-use windows::core::{PCWSTR, w};
-
-/// The locale of the user.
-const USER: PCWSTR = PCWSTR::null();
+#[cfg(target_os = "linux")]
+use super::linux as system;
+pub use system::now;
 
 struct Separators {
     thousand: String,
@@ -17,16 +12,9 @@ struct Separators {
 fn separators() -> &'static Separators {
     static SEPARATORS: OnceLock<Separators> = OnceLock::new();
     SEPARATORS.get_or_init(|| {
-        let ask = |what, otherwise: &str| {
-            let mut buffer = [0; 8];
-            let n = unsafe { GetLocaleInfoEx(USER, what, Some(&mut buffer)) };
-            if n > 0 { until_zero(&buffer) } else { otherwise.into() }
-        };
-        Separators { thousand: ask(LOCALE_STHOUSAND, ","), decimal: ask(LOCALE_SDECIMAL, ".") }
+        let (thousand, decimal) = system::separators();
+        Separators { thousand, decimal }
     })
-}
-fn until_zero(s: &[u16]) -> String {
-    String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())])
 }
 
 fn fixed(value: f64, decimals: usize) -> String {
@@ -42,32 +30,6 @@ fn scale_bytes(mut bytes: f64) -> (f64, &'static str) {
         i += 1;
     }
     (bytes, UNITS[i])
-}
-
-pub fn from_filetime(t: u64) -> FILETIME {
-    FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 }
-}
-pub fn to_filetime(t: &FILETIME) -> u64 {
-    u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)
-}
-fn local_time(filetime: u64) -> SYSTEMTIME {
-    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
-    unsafe {
-        _ = FileTimeToSystemTime(&from_filetime(filetime), &mut utc);
-        _ = SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local);
-    }
-    local
-}
-fn date_text(time: &SYSTEMTIME, flags: ENUM_DATE_FORMATS_FLAGS, pattern: PCWSTR) -> String {
-    let mut buffer = [0; 80];
-    unsafe { GetDateFormatEx(USER, flags, Some(time), pattern, Some(&mut buffer), PCWSTR::null()) };
-    until_zero(&buffer)
-}
-fn day_number(time: &SYSTEMTIME) -> i64 {
-    let midnight = SYSTEMTIME { wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0, ..*time };
-    let mut t = FILETIME::default();
-    _ = unsafe { SystemTimeToFileTime(&midnight, &mut t) };
-    (to_filetime(&t) / 864_000_000_000) as i64
 }
 
 /// 4,498
@@ -127,22 +89,18 @@ pub fn date(filetime: u64) -> String {
     if filetime == 0 {
         return String::new();
     }
-    let t = local_time(filetime);
-    let mut time = [0; 80];
-    unsafe { GetTimeFormatEx(USER, TIME_NOSECONDS, Some(&t), PCWSTR::null(), Some(&mut time)) };
-    format!("{} {}", date_text(&t, DATE_SHORTDATE, PCWSTR::null()), until_zero(&time))
+    format!("{} {}", system::short_date(filetime), system::short_time(filetime))
 }
 /// Today, Yesterday, Tuesday, 3/12/2026
 pub fn day(filetime: u64) -> String {
     if filetime == 0 {
         return String::new();
     }
-    let t = local_time(filetime);
-    match day_number(&local_time(now())) - day_number(&t) {
+    match system::day_number(now()) - system::day_number(filetime) {
         0 => "Today".into(),
         1 => "Yesterday".into(),
-        2..7 => date_text(&t, ENUM_DATE_FORMATS_FLAGS(0), w!("dddd")),
-        _ => date_text(&t, DATE_SHORTDATE, PCWSTR::null()),
+        2..7 => system::weekday(filetime),
+        _ => system::short_date(filetime),
     }
 }
 /// 3 files
@@ -166,9 +124,73 @@ pub fn saved_text(size: u64, packed: u64) -> String {
     }
 }
 
-/// FILETIME
-pub fn now() -> u64 {
-    to_filetime(&unsafe { GetSystemTimeAsFileTime() })
+#[cfg(windows)]
+mod system {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Globalization::*;
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx};
+    use windows::core::{PCWSTR, w};
+
+    /// The locale of the user.
+    const USER: PCWSTR = PCWSTR::null();
+
+    /// Between thousands, and before decimals.
+    pub fn separators() -> (String, String) {
+        let ask = |what, otherwise: &str| {
+            let mut buffer = [0; 8];
+            let n = unsafe { GetLocaleInfoEx(USER, what, Some(&mut buffer)) };
+            if n > 0 { until_zero(&buffer) } else { otherwise.into() }
+        };
+        (ask(LOCALE_STHOUSAND, ","), ask(LOCALE_SDECIMAL, "."))
+    }
+    fn until_zero(s: &[u16]) -> String {
+        String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())])
+    }
+    fn from_filetime(t: u64) -> FILETIME {
+        FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 }
+    }
+    fn to_filetime(t: &FILETIME) -> u64 {
+        u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)
+    }
+    fn local_time(filetime: u64) -> SYSTEMTIME {
+        let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+        unsafe {
+            _ = FileTimeToSystemTime(&from_filetime(filetime), &mut utc);
+            _ = SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local);
+        }
+        local
+    }
+    fn date_text(filetime: u64, flags: ENUM_DATE_FORMATS_FLAGS, pattern: PCWSTR) -> String {
+        let mut buffer = [0; 80];
+        let time = local_time(filetime);
+        unsafe { GetDateFormatEx(USER, flags, Some(&time), pattern, Some(&mut buffer), PCWSTR::null()) };
+        until_zero(&buffer)
+    }
+    pub fn short_date(filetime: u64) -> String {
+        date_text(filetime, DATE_SHORTDATE, PCWSTR::null())
+    }
+    /// Without seconds.
+    pub fn short_time(filetime: u64) -> String {
+        let (t, mut time) = (local_time(filetime), [0; 80]);
+        unsafe { GetTimeFormatEx(USER, TIME_NOSECONDS, Some(&t), PCWSTR::null(), Some(&mut time)) };
+        until_zero(&time)
+    }
+    pub fn weekday(filetime: u64) -> String {
+        date_text(filetime, ENUM_DATE_FORMATS_FLAGS(0), w!("dddd"))
+    }
+    /// The same all day long, and one more for the next.
+    pub fn day_number(filetime: u64) -> i64 {
+        let time = local_time(filetime);
+        let midnight = SYSTEMTIME { wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0, ..time };
+        let mut t = FILETIME::default();
+        _ = unsafe { SystemTimeToFileTime(&midnight, &mut t) };
+        (to_filetime(&t) / 864_000_000_000) as i64
+    }
+    /// FILETIME
+    pub fn now() -> u64 {
+        to_filetime(&unsafe { GetSystemTimeAsFileTime() })
+    }
 }
 
 #[cfg(test)]

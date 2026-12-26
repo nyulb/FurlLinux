@@ -39,6 +39,13 @@ const PAGE_WIDTH: f32 = 1320.0;
 
 // ---- what goes in
 
+/// Archives that unpack themselves are programs for Windows. What they begin with comes with Furl for Windows, and elsewhere only if
+/// somebody has put it beside this program.
+fn makes_programs() -> bool {
+    let there = || std::env::current_exe().is_ok_and(|own| own.with_file_name("Furl.sfx").is_file());
+    cfg!(any(windows, feature = "mock")) || there()
+}
+
 struct InputList {
     me: Weak<InputList>,
     base: Base,
@@ -580,11 +587,12 @@ impl CreateForm {
     }
     fn open_formats(&self) {
         let now = self.draft.borrow().kind().format;
-        let entries = CREATABLE_FORMATS.iter().map(|f| {
+        let offered = || CREATABLE_FORMATS.iter().filter(|f| f.format != Format::SelfExtracting || makes_programs());
+        let entries = offered().map(|f| {
             let (icon, chosen) = (if f.format == now { Icon::Check } else { Icon::None }, f.format);
             MenuItem::new(f.name, icon, when(&self.me, move |form: &Self| form.choose(chosen))).note(f.about)
         });
-        let start = CREATABLE_FORMATS.iter().position(|f| f.format == now).unwrap_or(0);
+        let start = offered().position(|f| f.format == now).unwrap_or(0);
         // Under the field, in line with its right end.
         let (field, button) = (self.name.rect(), self.format.rect());
         let under = rect(button.x, field.y, field.right() - button.x, field.h);
@@ -665,8 +673,9 @@ impl CreateForm {
         if d.name.is_empty() {
             return point_at(&self.name, "Give the archive a name.");
         }
-        if d.name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
-            return point_at(&self.name, "A name cannot contain \\ / : * ? \" < > |");
+        if d.name.contains(NOT_IN_NAMES) {
+            let all: String = NOT_IN_NAMES.iter().map(|c| format!(" {c}")).collect();
+            return point_at(&self.name, &format!("A name cannot contain{all}"));
         }
         if !d.folder.as_os_str().is_empty() && !d.folder.is_absolute() {
             return point_at(&self.folder, "That is not a folder on this PC.");
@@ -764,6 +773,9 @@ impl Widget for CreateForm {
 }
 
 // ---- the page
+
+/// In the name of an archive.
+const NOT_IN_NAMES: &[char] = if cfg!(windows) { &['\\', '/', ':', '*', '?', '"', '<', '>', '|'] } else { &['/'] };
 
 #[derive(Clone, Copy, Default)]
 struct Places {

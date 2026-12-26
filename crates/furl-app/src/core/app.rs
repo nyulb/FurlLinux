@@ -3,8 +3,6 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
@@ -20,8 +18,10 @@ use super::names::{bare_name, compare_names};
 use super::scan::name_of;
 use super::settings::{Recent, Settings, ThemeChoice};
 use super::worker::LatestWorker;
-use crate::base::format;
 use crate::base::geom::*;
+#[cfg(target_os = "linux")]
+use crate::base::linux::last_written;
+use crate::base::{SYSTEM, format};
 use crate::gfx::canvas::Canvas;
 use crate::gfx::icons::Icon;
 use crate::gfx::roll::Stripe;
@@ -156,6 +156,21 @@ impl Widget for Shield {
     fn paint(&self, c: &Canvas) {
         self.overlay.shown(c);
     }
+}
+
+#[cfg(windows)]
+fn last_written(m: &std::fs::Metadata) -> u64 {
+    std::os::windows::fs::MetadataExt::last_write_time(m)
+}
+#[cfg(windows)]
+fn without_quotes(a: &OsString) -> OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    OsString::from_wide(&a.encode_wide().filter(|&c| c != u16::from(b'"')).collect::<Vec<u16>>())
+}
+/// Quotes are ordinary letters in the names of files here.
+#[cfg(target_os = "linux")]
+fn without_quotes(a: &OsString) -> OsString {
+    a.clone()
 }
 
 pub struct App {
@@ -901,7 +916,7 @@ impl App {
     /// Only what has just been unpacked: something else may have been there under that name, and have been kept.
     fn open_unpacked(&self) -> bool {
         let Some((file, size, modified)) = self.open_after.take() else { return false };
-        let is_it = std::fs::metadata(&file).is_ok_and(|m| m.len() == size && m.last_write_time() == modified);
+        let is_it = std::fs::metadata(&file).is_ok_and(|m| m.len() == size && last_written(&m) == modified);
         is_it && self.host().open_file(&file)
     }
     pub fn extract_into(&self, which: Vec<u32>, strip_prefix: String, destination: PathBuf, what: String) {
@@ -1093,7 +1108,7 @@ impl App {
             // Files from an archive that came from the internet are treated as from the internet themselves.
             set_web_mark(&file, &web_mark(&from));
             if !app.host().open_file(&file) {
-                app.ui.toast(format!("Windows has nothing to open {} with.", name_of(&file)), Icon::Warning);
+                app.ui.toast(format!("{SYSTEM} has nothing to open {} with.", name_of(&file)), Icon::Warning);
             }
         };
         self.start(JobPlan {
@@ -1362,8 +1377,7 @@ impl App {
         }
         let paths = arguments.iter().skip(usize::from(!verb.is_empty()));
         // Explorer passes a bare drive as D:" because of the closing quote after the backslash.
-        let plain = |a: &OsString| a.encode_wide().filter(|&c| c != u16::from(b'"')).collect::<Vec<u16>>();
-        let paths = paths.map(|a| OsString::from_wide(&plain(a))).filter(|a| !a.is_empty());
+        let paths = paths.map(without_quotes).filter(|a| !a.is_empty());
         let paths: Vec<PathBuf> = paths.map(|a| std::path::absolute(&a).unwrap_or(a.into())).collect();
         if paths.is_empty() {
             return self.show_home();

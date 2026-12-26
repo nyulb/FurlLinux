@@ -7,7 +7,7 @@ use super::anim::{Fade, HOVER, MENU, Moves, RISE, VIEW};
 use super::host::Host;
 use super::widget::*;
 use crate::base::geom::*;
-use crate::gfx::canvas::{Canvas, translation};
+use crate::gfx::canvas::Canvas;
 use crate::gfx::icons::Icon;
 use crate::gfx::text::{TextEngine, Type};
 use crate::gfx::theme::Tok;
@@ -325,6 +325,7 @@ impl Ui {
     pub fn size(&self) -> Size {
         self.size.get()
     }
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn scale(&self) -> f32 {
         self.scale.get()
     }
@@ -379,7 +380,7 @@ impl Ui {
         if let Some(view) = self.view() {
             let shown = c.follow(&self.view_in);
             if shown < 1.0 {
-                let _rising = c.transform(translation(0.0, (1.0 - shown) * RISE));
+                let _rising = c.moved(0.0, (1.0 - shown) * RISE);
                 let _fading = c.layer(shown, all.inset(-20.0));
                 view.paint(c);
             } else {

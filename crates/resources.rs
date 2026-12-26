@@ -6,11 +6,6 @@ fn main() {
     let of = |name: &str| env::var(name).unwrap();
     let is_app = of("CARGO_PKG_NAME") == "furl-app";
     if of("CARGO_CFG_TARGET_OS") != "windows" {
-        if is_app {
-            println!(
-                "cargo::error=The app is for Windows only. Name the others: -p furl-engine -p furl-cli -p furl-tests"
-            );
-        }
         return; // programs have nothing of that kind there
     }
     let here = PathBuf::from(of("CARGO_MANIFEST_DIR"));
@@ -25,6 +20,10 @@ fn main() {
     println!("cargo:rerun-if-changed={}", icon.display());
     println!("cargo:rerun-if-changed={}", file_icon.display());
     println!("cargo:rerun-if-changed={}", manifest.display());
+
+    // The linker of MinGW, with which Furl is built on Linux, knows nothing of manifests: there it is a resource like any other.
+    let is_msvc = of("CARGO_CFG_TARGET_ENV") == "msvc";
+    let own_manifest = if is_msvc { String::new() } else { format!("1 24 \"{}\"", slashes(&manifest)) };
 
     let version = of("CARGO_PKG_VERSION");
     let (file, about) = match () {
@@ -42,6 +41,7 @@ fn main() {
 LANGUAGE 9, 1
 1 ICON "{icon}"
 {file_icon}
+{own_manifest}
 1 VERSIONINFO
 FILEVERSION {numbers}
 PRODUCTVERSION {numbers}
@@ -73,6 +73,10 @@ END
     let rc = PathBuf::from(of("OUT_DIR")).join("furl.rc");
     fs::write(&rc, script).unwrap();
     embed_resource::compile(&rc, embed_resource::NONE).manifest_required().unwrap();
+    if !is_msvc {
+        // Nor can it delay libraries, so a `Furl.sfx` for others has to come from the tools of Visual Studio.
+        return;
+    }
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());
     println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO"); // it says so itself

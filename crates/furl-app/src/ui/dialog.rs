@@ -7,7 +7,7 @@ use super::controls::{Button, Look};
 use super::ui::{Overlay, OverlayKind, OverlayState};
 use super::widget::*;
 use crate::base::geom::*;
-use crate::gfx::canvas::{Canvas, translation};
+use crate::gfx::canvas::Canvas;
 use crate::gfx::icons::Icon;
 use crate::gfx::text::Type;
 use crate::gfx::theme::{Color, Tok};
@@ -217,7 +217,7 @@ impl Widget for Dialog {
     fn paint(&self, c: &Canvas) {
         let (shown, card, dark) = (self.overlay.shown(c), self.card(), c.theme.dark);
         c.fill(self.rect(), Color::black(if dark { 0.50 } else { 0.32 } * shown), 0.0);
-        let _rise = c.transform(translation(0.0, if self.overlay.closing() { 0.0 } else { (1.0 - shown) * RISE }));
+        let _rise = c.moved(0.0, if self.overlay.closing() { 0.0 } else { (1.0 - shown) * RISE });
         let _fade = c.layer(shown, card.inset(-70.0));
         c.shadow(card, 10.0, 44.0, 14.0, if dark { 0.60 } else { 0.24 });
         c.fill(card, c[if dark { Tok::Surface1 } else { Tok::Bg }], 10.0);

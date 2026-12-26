@@ -9,78 +9,8 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::{BOOL, PCWSTR, Result, w};
 
 use super::icons::Icon;
+pub use super::style::{Align, TextStyle, Type};
 use crate::base::geom::{Size, size};
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Type {
-    /// 56 light: the percentage of a running job.
-    Huge,
-    /// 28 semibold: view titles.
-    Title,
-    /// 18 semibold
-    Heading,
-    /// 14
-    Body,
-    BodyStrong,
-    /// 13: list rows and buttons.
-    Row,
-    RowStrong,
-    /// 12
-    Caption,
-    CaptionStrong,
-}
-const TYPES: usize = Type::CaptionStrong as usize + 1;
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Align {
-    Start,
-    Centre,
-    End,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct TextStyle {
-    pub kind: Type,
-    pub align: Align,
-    pub wrap: bool,
-    /// Digits of equal width, for numbers that change or line up.
-    pub tabular: bool,
-    /// Cut off without an ellipsis (text fields).
-    pub clip: bool,
-}
-impl From<Type> for TextStyle {
-    fn from(kind: Type) -> Self {
-        Self { kind, align: Align::Start, wrap: false, tabular: false, clip: false }
-    }
-}
-impl Type {
-    pub fn aligned(self, align: Align) -> TextStyle {
-        TextStyle { align, ..self.into() }
-    }
-    pub fn centre(self) -> TextStyle {
-        self.aligned(Align::Centre)
-    }
-    pub fn end(self) -> TextStyle {
-        self.aligned(Align::End)
-    }
-    pub fn wrapped(self) -> TextStyle {
-        TextStyle { wrap: true, ..self.into() }
-    }
-    pub fn tabular(self) -> TextStyle {
-        TextStyle { tabular: true, ..self.into() }
-    }
-    pub fn clipped(self) -> TextStyle {
-        TextStyle { clip: true, ..self.into() }
-    }
-}
-impl TextStyle {
-    pub fn tabular(self) -> TextStyle {
-        TextStyle { tabular: true, ..self }
-    }
-    pub fn wrapped(self) -> TextStyle {
-        TextStyle { wrap: true, ..self }
-    }
-}
 
 struct Face {
     family: PCWSTR,
@@ -88,7 +18,7 @@ struct Face {
     weight: DWRITE_FONT_WEIGHT,
     size: f32,
 }
-const RAMP: [Face; TYPES] = {
+const RAMP: [Face; Type::COUNT] = {
     const DISPLAY: PCWSTR = w!("Segoe UI Variable Display");
     const TEXT: PCWSTR = w!("Segoe UI Variable Text");
     const SMALL: PCWSTR = w!("Segoe UI Variable Small");
@@ -123,6 +53,42 @@ pub struct Shaped {
     pub baseline: f32,
     text: String,
     used: Cell<u64>,
+}
+
+impl Shaped {
+    /// Where the character at this place (in UTF-16 units) begins.
+    pub fn x_of(&self, index: usize) -> f32 {
+        let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+        // Wine's DirectWrite crashes when it is asked about a place in no text
+        if let Some(layout) = self.layout.as_ref().filter(|_| !self.text.is_empty()) {
+            _ = unsafe { layout.HitTestTextPosition(index as u32, false, &mut x, &mut y, &mut m) };
+        }
+        x
+    }
+    /// The gap between two characters that is next to `x`, in UTF-16 units.
+    pub fn hit(&self, x: f32) -> usize {
+        let Some(layout) = self.layout.as_ref().filter(|_| !self.text.is_empty()) else { return 0 };
+        let (mut trailing, mut inside, mut m) = (BOOL(0), BOOL(0), DWRITE_HIT_TEST_METRICS::default());
+        _ = unsafe { layout.HitTestPoint(x, self.height / 2.0, &mut trailing, &mut inside, &mut m) };
+        (m.textPosition + if trailing.as_bool() { m.length } else { 0 }) as usize
+    }
+    /// What belongs together: how many UTF-16 units and how wide. None if that is not known.
+    pub fn clusters(&self) -> Option<Vec<(usize, f32)>> {
+        let layout = self.layout.as_ref()?;
+        let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); self.text.encode_utf16().count()];
+        let mut count = 0;
+        unsafe { layout.GetClusterMetrics(Some(&mut clusters), &mut count) }.ok()?;
+        clusters.truncate(count as usize);
+        Some(clusters.iter().map(|c| (usize::from(c.length), c.width)).collect())
+    }
+    /// Left edge and width of all that these UTF-16 units cover.
+    pub fn stretches(&self, at: usize, length: usize) -> Vec<(f32, f32)> {
+        let (mut hits, mut count) = ([DWRITE_HIT_TEST_METRICS::default(); 4], 0);
+        let Some(layout) = &self.layout else { return Vec::new() };
+        let asked = unsafe { layout.HitTestTextRange(at as u32, length as u32, 0.0, 0.0, Some(&mut hits), &mut count) };
+        let known = if asked.is_ok() { count as usize } else { 0 };
+        hits[..known].iter().map(|hit| (hit.left, hit.width)).collect()
+    }
 }
 
 /// One icon glyph in an em box.
@@ -272,38 +238,6 @@ impl TextEngine {
     }
     pub fn measure(&self, text: &str, style: impl Into<TextStyle>) -> Size {
         self.measure_in(text, style, UNLIMITED)
-    }
-
-    /// Shortens the middle so that the start and the end (the file name) both stay readable.
-    pub fn fit_middle(&self, text: &str, kind: Type, width: f32) -> String {
-        let shaped = self.shape(text, kind.clipped(), UNLIMITED);
-        let wide = utf16(text);
-        let Some(layout) = shaped.layout.as_ref().filter(|_| shaped.width > width && wide.len() >= 5) else {
-            return text.into();
-        };
-        let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); wide.len()];
-        let mut count = 0;
-        if unsafe { layout.GetClusterMetrics(Some(&mut clusters), &mut count) }.is_err() {
-            return text.into();
-        }
-        clusters.truncate(count as usize);
-        let room = width - self.measure("\u{2026}", kind.clipped()).w;
-        // The end matters more than the start: it holds the file name and extension.
-        let tail_room = room * 0.6;
-        let (mut used, mut tail, mut tail_chars) = (0.0, clusters.len(), 0);
-        while tail > 0 && used + clusters[tail - 1].width <= tail_room {
-            tail -= 1;
-            used += clusters[tail].width;
-            tail_chars += usize::from(clusters[tail].length);
-        }
-        let (mut head, mut head_chars) = (0, 0);
-        while head < tail && used + clusters[head].width <= room {
-            used += clusters[head].width;
-            head_chars += usize::from(clusters[head].length);
-            head += 1;
-        }
-        let part = |s: &[u16]| String::from_utf16_lossy(s);
-        part(&wide[..head_chars]) + "\u{2026}" + &part(&wide[wide.len() - tail_chars..])
     }
 
     pub fn icon(&self, icon: Icon) -> Option<IconGlyph> {

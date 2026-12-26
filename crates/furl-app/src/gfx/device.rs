@@ -12,7 +12,10 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
-use windows::core::{Interface, Result};
+use windows::core::Interface;
+pub use windows::core::Result;
+
+use crate::shell::platform::is_wine;
 
 const PIXELS: D2D1_PIXEL_FORMAT =
     D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
@@ -124,15 +127,54 @@ struct Surface {
     swap: IDXGISwapChain2,
     /// Signalled when the compositor has taken the last frame.
     taken: HANDLE,
-    // the window shows it as long as these live
-    _composition: (IDCompositionDevice, IDCompositionTarget, IDCompositionVisual),
+    // the window shows it as long as these live; none in Wine
+    composition: Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)>,
+    /// What is drawn to instead of the swap chain's own buffer, see `Smooth`.
+    smooth: Option<Smooth>,
     size: (u32, u32),
     generation: u32,
     target: Option<ID2D1Bitmap1>,
 }
 impl Drop for Surface {
     fn drop(&mut self) {
-        _ = unsafe { CloseHandle(self.taken) };
+        if !self.taken.is_invalid() {
+            _ = unsafe { CloseHandle(self.taken) };
+        }
+    }
+}
+/// Wine's Direct2D draws shapes without smooth edges. It does draw to textures with several samples per pixel, though, which the real one
+/// refuses, and then Direct3D smooths them.
+struct Smooth {
+    texture: ID3D11Texture2D,
+    context: ID3D11DeviceContext,
+}
+impl Smooth {
+    fn new(d3d: &ID3D11Device, (width, height): (u32, u32)) -> Result<Self> {
+        const FORMAT: DXGI_FORMAT = PIXELS.format;
+        unsafe {
+            let enough = |&n: &u32| d3d.CheckMultisampleQualityLevels(FORMAT, n).is_ok_and(|levels| levels > 0);
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: FORMAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: [8, 4, 2].into_iter().find(enough).unwrap_or(1), Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let mut texture = None;
+            d3d.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            Ok(Self { texture: texture.unwrap(), context: d3d.GetImmediateContext()? })
+        }
+    }
+    fn finish(&self, swap: &IDXGISwapChain2) -> Result<()> {
+        unsafe {
+            let buffer: ID3D11Texture2D = swap.GetBuffer(0)?;
+            self.context.ResolveSubresource(&buffer, 0, &self.texture, 0, PIXELS.format);
+        }
+        Ok(())
     }
 }
 #[derive(Default)]
@@ -156,10 +198,15 @@ impl WindowSurface {
             if s.size != size {
                 device.dc.SetTarget(None);
                 s.target = None;
+                s.smooth = None;
                 s.swap.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, SWAP_CHAIN_FLAGS)?;
                 s.size = size;
             }
-            let buffer: IDXGISurface = s.swap.GetBuffer(0)?;
+            let buffer: IDXGISurface = if s.composition.is_some() {
+                s.swap.GetBuffer(0)?
+            } else {
+                s.smooth.insert(Smooth::new(&device.d3d, size)?).texture.cast()?
+            };
             let properties = bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW);
             let target = device.dc.CreateBitmapFromDxgiSurface(&buffer, Some(&properties))?;
             Ok(s.target.insert(target).clone())
@@ -174,7 +221,11 @@ impl WindowSurface {
     /// `interval`: in monitor refreshes; 0 shows it at once.
     pub fn present(&self, gfx: &Gfx, interval: u32) -> Result<()> {
         unsafe { gfx.ensure()?.dc.SetTarget(None) };
-        self.0.as_ref().map_or(Ok(()), |s| unsafe { s.swap.Present(interval, DXGI_PRESENT(0)) }.ok())
+        let Some(s) = &self.0 else { return Ok(()) };
+        if let Some(smooth) = &s.smooth {
+            smooth.finish(&s.swap)?;
+        }
+        unsafe { s.swap.Present(interval, DXGI_PRESENT(0)) }.ok()
     }
     pub fn reset(&mut self) {
         self.0 = None;
@@ -199,16 +250,28 @@ impl Surface {
         unsafe {
             let dxgi: IDXGIDevice = device.d3d.cast()?;
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-            let swap: IDXGISwapChain2 = factory.CreateSwapChainForComposition(&device.d3d, &desc, None)?.cast()?;
+            let (swap, composition) = if is_wine() {
+                // It has no DirectComposition. Nothing shows through the window there, so an ordinary one will do.
+                let desc = DXGI_SWAP_CHAIN_DESC1 { AlphaMode: DXGI_ALPHA_MODE_IGNORE, ..desc };
+                (
+                    factory
+                        .CreateSwapChainForHwnd(&device.d3d, window, &desc, None, None)?
+                        .cast::<IDXGISwapChain2>()?,
+                    None,
+                )
+            } else {
+                let swap: IDXGISwapChain2 = factory.CreateSwapChainForComposition(&device.d3d, &desc, None)?.cast()?;
+                let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+                let target = composition.CreateTargetForHwnd(window, true)?;
+                let visual = composition.CreateVisual()?;
+                visual.SetContent(&swap)?;
+                target.SetRoot(&visual)?;
+                composition.Commit()?;
+                (swap, Some((composition, target, visual)))
+            };
             swap.SetMaximumFrameLatency(1)?;
-            let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target = composition.CreateTargetForHwnd(window, true)?;
-            let visual = composition.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
-            composition.Commit()?;
             let taken = swap.GetFrameLatencyWaitableObject();
-            Ok(Self { swap, taken, _composition: (composition, target, visual), size, generation, target: None })
+            Ok(Self { swap, taken, composition, smooth: None, size, generation, target: None })
         }
     }
 }

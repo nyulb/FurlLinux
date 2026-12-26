@@ -24,10 +24,12 @@ mock = ["dev"]
 [dependencies]
 furl-engine.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows-core = { version = "0.101", default-features = false, features = ["proc-macros", "std"] }
 windows-numerics = { version = "0.101", default-features = false, features = ["std"] }
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.101"
 default-features = false
 features = [
@@ -75,6 +77,18 @@ features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# What takes the place of Direct2D, DirectWrite and the windows of Windows: letters, shapes, Wayland, and the desktop by way of D-Bus.
+[target.'cfg(target_os = "linux")'.dependencies]
+cosmic-text = "0.19"
+libc = "0.2"
+png = "0.18"
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["xkbcommon"] }
+unicode-normalization = "0.1"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+zeno = "0.3"
 
 [build-dependencies]
 embed-resource.workspace = true

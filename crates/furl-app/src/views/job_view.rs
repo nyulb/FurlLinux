@@ -8,9 +8,6 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 use furl_engine::{Errc, Phase, Progress, Result, Skipped, Stats};
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::ID2D1PathGeometry1;
-use windows_numerics::Vector2;
 
 use super::View;
 use super::dialogs::{Details, error_details};
@@ -19,7 +16,7 @@ use crate::base::geom::*;
 use crate::core::app::App;
 use crate::core::job::{JobKind, JobPlan};
 use crate::core::scan::name_of;
-use crate::gfx::canvas::{Canvas, vector};
+use crate::gfx::canvas::{Canvas, Shape};
 use crate::gfx::icons::Icon;
 use crate::gfx::roll::*;
 use crate::gfx::text::Type;
@@ -715,18 +712,18 @@ impl JobView {
         // Short jobs fill the whole width; after half a minute the graph starts to scroll.
         let (range, top) = ((last.at - first.at).clamp(0.3, GRAPH_SECONDS), peak.value().max(1.0));
         let ground = g.bottom() - 1.0;
-        let points: Vec<Vector2> = samples
+        let points: Vec<Point> = samples
             .iter()
             .map(|s| {
                 let x = 1.0 - (last.at - s.at) / range;
-                vector(g.x + x as f32 * g.w, ground - (s.speed / top).min(1.0) as f32 * (g.h - 4.0))
+                point(g.x + x as f32 * g.w, ground - (s.speed / top).min(1.0) as f32 * (g.h - 4.0))
             })
             .collect();
         let _clip = c.clip(rect(g.x, g.y - 2.0, g.w, g.h + 2.0));
-        if let Ok(area) = curve(c, &points, ground, true) {
+        if let Some(area) = curve(c, &points, ground, true) {
             c.path(&area, c[Tok::Accent].alpha(if c.theme.dark { 0.20 } else { 0.14 }));
         }
-        if let Ok(line) = curve(c, &points, ground, false) {
+        if let Some(line) = curve(c, &points, ground, false) {
             c.path_stroke(&line, c[Tok::Accent], 1.75, true, true);
         }
     }
@@ -834,33 +831,25 @@ impl JobView {
     }
 }
 /// Catmull-Rom through the points: the slope at each follows its neighbours. As an area, down to the ground.
-fn curve(c: &Canvas, points: &[Vector2], ground: f32, area: bool) -> windows::core::Result<ID2D1PathGeometry1> {
+fn curve(c: &Canvas, points: &[Point], ground: f32, area: bool) -> Option<Shape> {
     let n = points.len();
-    unsafe {
-        let shape = c.gfx.factory().CreatePathGeometry()?;
-        let sink = shape.Open()?;
-        if area {
-            sink.BeginFigure(vector(points[0].x, ground), D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLine(points[0]);
-        } else {
-            sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_HOLLOW);
-        }
-        for i in 0..n - 1 {
-            let (before, from) = (points[i.saturating_sub(1)], points[i]);
-            let (to, after) = (points[i + 1], points[(i + 2).min(n - 1)]);
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: vector(from.x + (to.x - before.x) / 6.0, ground.min(from.y + (to.y - before.y) / 6.0)),
-                point2: vector(to.x - (after.x - from.x) / 6.0, ground.min(to.y - (after.y - from.y) / 6.0)),
-                point3: to,
-            });
-        }
-        if area {
-            sink.AddLine(vector(points[n - 1].x, ground));
-        }
-        sink.EndFigure(if area { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
-        sink.Close()?;
-        Ok(shape)
+    let pen = c.pen(if area { point(points[0].x, ground) } else { points[0] }, area);
+    if area {
+        pen.line(points[0]);
     }
+    for i in 0..n - 1 {
+        let (before, from) = (points[i.saturating_sub(1)], points[i]);
+        let (to, after) = (points[i + 1], points[(i + 2).min(n - 1)]);
+        pen.curve(
+            point(from.x + (to.x - before.x) / 6.0, ground.min(from.y + (to.y - before.y) / 6.0)),
+            point(to.x - (after.x - from.x) / 6.0, ground.min(to.y - (after.y - from.y) / 6.0)),
+            to,
+        );
+    }
+    if area {
+        pen.line(point(points[n - 1].x, ground));
+    }
+    pen.end(area)
 }
 impl View for JobView {
     fn title(&self) -> String {

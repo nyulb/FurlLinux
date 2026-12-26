@@ -1,11 +1,12 @@
 # Furl
 
-An archiver for Windows: a file format (`.furl`), an engine in Rust, a command line tool and an app. The command line tool runs on Linux as well.
+An archiver for Windows and Linux: a file format (`.furl`), an engine in Rust, a command line tool and an app.
 ZIP, 7z, TAR, RAR and many other archives can be opened, too, and the first three made.
 
 **[Download Furl](https://github.com/rockenrooster/Furl/releases/latest)**: `Furl-Setup.exe` installs it for everybody who uses the
 PC, which takes administrator rights, and it can update itself afterwards. The ZIP file has the same programs for use without installing. For Linux there is
-`furl-<version>-linux-x64.tar.gz`: unpack it and start `./furl`.
+`furl-<version>-linux-x64.tar.gz` with the command line tool: unpack it and start `./furl`. `./install-linux.sh` builds the app from
+the sources and installs it.
 
 ![An archive in Furl](docs/images/archive.png)
 
@@ -124,7 +125,10 @@ Windows 10 or 11 on an x86-64 processor with AVX2 and BMI2 (Intel since 2013, AM
 
 **Linux.** The command line tool runs on the same processors with glibc 2.17 or newer, which nearly every distribution has had since 2014, but not Alpine. `.furl` and `.zip` need nothing else; other kinds
 use `libarchive.so.13` and `7z.so` if the system has them. Archives are the same as on Windows. The rights of files, symbolic links and names that Windows does not take are kept; owners, access lists and
-extended attributes are not, and hard links become files of their own. There is no app for Linux.
+extended attributes are not, and hard links become files of their own.
+
+The app needs a desktop with Wayland, and shows its texts in Noto Sans. It is at home in KDE Plasma: file dialogs, colours, the progress on the taskbar, the menu of Dolphin and dragging files out into any folder are
+those of the desktop; others have most of that. It does not look for new versions by itself, does not talk to screen readers yet, and has no input methods as they are needed for Chinese or Japanese.
 
 Memory for several gigabytes, with 32 threads: up to 1.9 GB to compress at `-1`, 2.8 GB at `-2` and 4.3 GB at `-3`, and up to 2.2 GB to extract. With
 four threads (`-t 4`) compressing takes 1.3, 1.9 and 2.8 GB. Smaller inputs need less. If files far apart have much in common, extracting takes up to a

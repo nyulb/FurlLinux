@@ -40,7 +40,7 @@ use crate::core::worker::Inbox;
 use crate::gfx::canvas::Canvas;
 use crate::gfx::device::{Gfx, WindowSurface, render_offscreen};
 use crate::gfx::text::{TextEngine, Type};
-use crate::gfx::theme::Tok;
+use crate::gfx::theme::{Color, Tok};
 use crate::ui::anim::enable_motion;
 use crate::ui::controls::{DRAG_LABEL_HEIGHT, DRAG_LABEL_ROOM, draw_drag_label};
 use crate::ui::host::{Command, DragOut, Host, Post, TaskbarState};
@@ -63,6 +63,9 @@ const AWAY: i32 = -20000;
 pub const CLASS: PCWSTR = if EXTRACTOR { w!("FurlExtractorWindow") } else { w!("FurlWindow") };
 
 fn border(dpi: u32) -> i32 {
+    if platform::is_wine() {
+        return 0; // see WM_NCCALCSIZE
+    }
     unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) }
 }
 fn current_mods() -> Mods {
@@ -621,7 +624,7 @@ impl Window {
     fn apply_backdrop(&self) {
         self.theme_changed(self.app().theme().dark);
         // Mica needs Windows 11 22H2, transparency effects, and no high contrast theme. Otherwise the plain colour.
-        let possible = platform::uses_transparency() && !platform::uses_high_contrast();
+        let possible = platform::uses_transparency() && !platform::uses_high_contrast() && !platform::is_wine();
         let wanted = self.options.force_mica || possible;
         let kind = if wanted { DWMSBT_MAINWINDOW } else { DWMSBT_NONE };
         self.mica.set(self.attribute(DWMWA_SYSTEMBACKDROP_TYPE, &kind).is_ok() && wanted);
@@ -822,7 +825,24 @@ impl Window {
             return if is_fixed && (HTLEFT..=HTBOTTOMRIGHT).contains(&edge) { hit(HTBORDER) } else { standard };
         }
         let (p, size) = (self.screen_to_dips(POINT { x: low(l), y: high(l) }), self.client_dips());
-        if !is_fixed && p.y < RESIZE_BAND && !unsafe { IsZoomed(hwnd) }.as_bool() {
+        let resizable = !is_fixed && !unsafe { IsZoomed(hwnd) }.as_bool();
+        if resizable && platform::is_wine() {
+            // There is no frame at all, see WM_NCCALCSIZE.
+            let (left, right) = (p.x < RESIZE_BAND, p.x >= size.w - RESIZE_BAND);
+            if p.y >= size.h - RESIZE_BAND {
+                return hit(if left {
+                    HTBOTTOMLEFT
+                } else if right {
+                    HTBOTTOMRIGHT
+                } else {
+                    HTBOTTOM
+                });
+            }
+            if (left || right) && p.y >= RESIZE_BAND {
+                return hit(if left { HTLEFT } else { HTRIGHT });
+            }
+        }
+        if resizable && p.y < RESIZE_BAND {
             return hit(if p.x < 12.0 {
                 HTTOPLEFT
             } else if p.x > size.w - 12.0 {
@@ -872,6 +892,8 @@ impl Window {
             ..Default::default()
         };
         match message {
+            // Wine asks the desktop for a title bar and borders around every window that has any frame left.
+            WM_NCCALCSIZE if w.0 != 0 && platform::is_wine() => DONE,
             WM_NCCALCSIZE if w.0 != 0 => {
                 let r = unsafe { &mut (*(l.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0] };
                 let top = r.top;
@@ -1321,7 +1343,7 @@ impl Host for Window {
         let theme = self.app().theme();
         let picture = render_offscreen(&self.gfx, w, h, 96.0 * scale, || {
             if let Ok(c) = Canvas::new(&self.gfx, &self.text, &theme, scale, self.now()) {
-                unsafe { c.dc().Clear(Some(&Default::default())) };
+                c.clear(Color::default());
                 draw_drag_label(&c, rect(0.0, 0.0, wide, DRAG_LABEL_HEIGHT), &text);
             }
         });

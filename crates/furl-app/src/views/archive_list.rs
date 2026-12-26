@@ -4,8 +4,6 @@ use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS;
-
 use crate::base::format;
 use crate::base::geom::*;
 use crate::base::kinds::type_name;
@@ -343,18 +341,13 @@ impl ArchiveList {
         let words = if wide <= text.w { name } else { c.text_engine.fit_middle(&name, Type::Row, text.w) };
         let found = if searching { self.query.borrow().highlight(&words) } else { None };
         if let Some(found) = found {
-            let units = |s: &str| s.encode_utf16().count() as u32;
+            let units = |s: &str| s.encode_utf16().count();
             let (at, length) = (units(&words[..found.start]), units(&words[found]));
             let shaped = c.text_engine.shape(&words, Type::Row, text.w);
-            let (mut hits, mut count) = ([DWRITE_HIT_TEST_METRICS::default(); 4], 0);
-            if let Some(layout) = &shaped.layout
-                && unsafe { layout.HitTestTextRange(at, length, 0.0, 0.0, Some(&mut hits), &mut count) }.is_ok()
-            {
-                for hit in &hits[..count as usize] {
-                    let mark = rect(text.x + hit.left - 1.0, cell.y + 7.0, hit.width + 2.0, cell.h - 14.0);
-                    let strength = if c.theme.dark { 0.38 } else { 0.24 };
-                    c.fill(mark.intersected(&text), c[Tok::Accent].alpha(strength), 3.0);
-                }
+            for (left, width) in shaped.stretches(at, length) {
+                let mark = rect(text.x + left - 1.0, cell.y + 7.0, width + 2.0, cell.h - 14.0);
+                let strength = if c.theme.dark { 0.38 } else { 0.24 };
+                c.fill(mark.intersected(&text), c[Tok::Accent].alpha(strength), 3.0);
             }
         }
         c.text(text, &words, Type::Row, c[Tok::Text1]);

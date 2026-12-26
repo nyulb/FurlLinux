@@ -2,8 +2,6 @@
 use std::path::{Path, PathBuf};
 
 use furl_engine::*;
-use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
 use super::archive_model::{MOST_STRIPES, simplify};
 use super::job::{JobKind, JobPlan, Work};
@@ -172,7 +170,13 @@ impl Draft {
         JobPlan { work, subject: name_of(archive), stripes: simplify(&stripes, MOST_STRIPES), ..Default::default() }
     }
 }
+#[cfg(target_os = "linux")]
+pub use crate::base::linux::documents;
+#[cfg(windows)]
 pub fn documents() -> PathBuf {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
     unsafe {
         let Ok(path) = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None) else { return PathBuf::new() };
         let text = path.to_string().unwrap_or_default();
@@ -213,6 +217,7 @@ pub fn password_strength(password: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::paths::native;
 
     fn draft(items: &[(&str, bool)]) -> Draft {
         let item =
@@ -220,30 +225,34 @@ mod tests {
         Draft { items: items.iter().map(item).collect(), ..Default::default() }
     }
 
+    /// What lies in no folder that has a name.
+    const ROOT: [&str; 3] =
+        if cfg!(windows) { ["C:\\b", "C:\\c", "C:\\Archive.furl"] } else { ["/b", "/c", "/Archive.furl"] };
+
     #[test]
     fn suggestions() {
         let mut s = Settings::default();
         for (items, name, target) in [
-            (&[("C:\\a\\b.txt", false)][..], "b", "C:\\a\\b.furl"),
-            (&[("C:\\a\\b.d", true)], "b.d", "C:\\a\\b.d.furl"),
-            (&[("C:\\a\\b.tar.gz", false)], "b", "C:\\a\\b.furl"),
-            (&[("C:\\a\\b", false), ("C:\\a\\c", true)], "a", "C:\\a\\a.furl"),
-            (&[("C:\\b", false), ("C:\\c", true)], "Archive", "C:\\Archive.furl"),
-            (&[("C:\\x\\photos.zip", true)], "photos", "C:\\x\\photos.furl"),
+            (&[(native!("C:\\a\\b.txt"), false)][..], "b", native!("C:\\a\\b.furl")),
+            (&[(native!("C:\\a\\b.d"), true)], "b.d", native!("C:\\a\\b.d.furl")),
+            (&[(native!("C:\\a\\b.tar.gz"), false)], "b", native!("C:\\a\\b.furl")),
+            (&[(native!("C:\\a\\b"), false), (native!("C:\\a\\c"), true)], "a", native!("C:\\a\\a.furl")),
+            (&[(ROOT[0], false), (ROOT[1], true)], "Archive", ROOT[2]),
+            (&[(native!("C:\\x\\photos.zip"), true)], "photos", native!("C:\\x\\photos.furl")),
         ] {
             let mut d = draft(items);
             d.suggest(&s);
             assert_eq!((&d.name[..], d.target()), (name, target.into()));
         }
         s.beside = false;
-        s.folder = "D:\\out".into();
-        let mut d = draft(&[("C:\\a\\b.txt", false)]);
+        s.folder = native!("D:\\out").into();
+        let mut d = draft(&[(native!("C:\\a\\b.txt"), false)]);
         d.name = "mine.zip".into();
         d.name_typed = true;
         d.suggest(&s);
-        assert_eq!((d.target(), d.kind().format), ("D:\\out\\mine.zip".into(), Format::Zip));
+        assert_eq!((d.target(), d.kind().format), (native!("D:\\out\\mine.zip").into(), Format::Zip));
         d.choose(Format::TarXz);
-        assert_eq!((&d.name[..], d.target()), ("mine", "D:\\out\\mine.tar.xz".into()));
+        assert_eq!((&d.name[..], d.target()), ("mine", native!("D:\\out\\mine.tar.xz").into()));
         assert!(draft(&[]).target().is_absolute());
     }
 
@@ -264,7 +273,8 @@ mod tests {
         }
         for (inside, there) in [
             ("App/bin/Setup.exe", true),
-            (" app\\BIN\\setup.exe ", true),
+            (" app\\bin\\Setup.exe ", true),
+            ("app/BIN/setup.exe", cfg!(windows)),
             ("read me.txt", true),
             ("App/bin", false),
             ("App", false),
@@ -279,7 +289,7 @@ mod tests {
 
     #[test]
     fn versions() {
-        let mut d = draft(&[("C:\\a\\b", true)]);
+        let mut d = draft(&[(native!("C:\\a\\b"), true)]);
         d.suggest(&Settings::default());
         let kind = |d: &Draft| d.plan(&d.target(), 1).work.kind;
         assert_eq!(kind(&d), JobKind::Create);
@@ -288,11 +298,11 @@ mod tests {
         d.choose(Format::Zip);
         assert!(!d.keeps_versions() && kind(&d) == JobKind::Create, "only Furl's own kind can do that");
 
-        let mut next = Draft::next_version(Path::new("D:\\x\\a.furl"), Level::Maximum, "secret");
+        let mut next = Draft::next_version(Path::new(native!("D:\\x\\a.furl")), Level::Maximum, "secret");
         next.items = d.items.clone();
         next.suggest(&Settings::default());
         let plan = next.plan(&next.target(), 1);
-        assert_eq!((plan.work.archive, plan.work.kind), ("D:\\x\\a.furl".into(), JobKind::Snapshot));
+        assert_eq!((plan.work.archive, plan.work.kind), (native!("D:\\x\\a.furl").into(), JobKind::Snapshot));
         assert_eq!((plan.work.options.level, &plan.work.options.password[..]), (Level::Maximum, "secret"));
     }
 
@@ -327,14 +337,14 @@ mod tests {
     #[test]
     fn one_roll_from_all() {
         use crate::base::kinds::Kind::*;
-        let mut d = draft(&[("C:\\a", false), ("C:\\b", false)]);
+        let mut d = draft(&[(native!("C:\\a"), false), (native!("C:\\b"), false)]);
         let stripe = |kind, share| Stripe { kind, share };
         d.items[0].totals = ScanTotals { bytes: 999, stripes: vec![stripe(Text, 1.0)], ..Default::default() };
         let both = vec![stripe(Text, 0.5), stripe(Media, 0.5)];
         d.items[1].totals = ScanTotals { bytes: 999, stripes: both, ..Default::default() };
         d.protect = true;
         d.password = "x".into();
-        let plan = d.plan(Path::new("C:\\c.furl"), 3);
+        let plan = d.plan(Path::new(native!("C:\\c.furl")), 3);
         assert_eq!(plan.stripes, [stripe(Text, 0.75), stripe(Media, 0.25)]);
         assert_eq!(
             (plan.subject, plan.work.options.password, plan.work.inputs.len()),

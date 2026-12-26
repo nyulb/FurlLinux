@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use super::pretend_updates::PretendUpdates;
 use super::say;
 use crate::base::geom::*;
+use crate::base::paths::native;
 use crate::core::app::App;
 use crate::core::settings::{Settings, ThemeChoice};
 use crate::core::worker::Inbox;
@@ -86,7 +87,7 @@ impl StageHost {
 }
 /// Where the program would be.
 pub fn pretended_program() -> &'static Path {
-    Path::new("C:\\Furl\\FurlApp.exe")
+    Path::new(native!("C:\\Furl\\FurlApp.exe"))
 }
 impl Host for StageHost {
     fn now(&self) -> f64 {
@@ -108,7 +109,7 @@ impl Host for StageHost {
     fn pick_folder(&self, _: &str, _: &Path) -> Option<PathBuf> {
         self.go_on(false);
         self.asked_for_folder.set(self.asked_for_folder.get() + 1);
-        Some("D:\\Backups".into())
+        Some(native!("D:\\Backups").into())
     }
     fn pick_file(&self, _: &str, start: &Path) -> Option<PathBuf> {
         self.go_on(false);
@@ -119,13 +120,13 @@ impl Host for StageHost {
         true
     }
     fn pick_files(&self) -> Vec<PathBuf> {
-        self.picked(&["S:\\x\\Größe.txt", "S:\\x\\b.zip"])
+        self.picked(&[native!("S:\\x\\Größe.txt"), native!("S:\\x\\b.zip")])
     }
     fn pick_folders(&self) -> Vec<PathBuf> {
-        self.picked(&["S:\\x\\Harbour"])
+        self.picked(&[native!("S:\\x\\Harbour")])
     }
     fn pick_archive(&self) -> Option<PathBuf> {
-        self.picked(&["D:\\Backups\\Harbour.zip"]).pop()
+        self.picked(&[native!("D:\\Backups\\Harbour.zip")]).pop()
     }
     fn clipboard(&self) -> String {
         if self.picks.get() { "ä😀b\r\nc\u{202e}d e\u{301}".into() } else { String::new() }
@@ -240,7 +241,7 @@ impl Stage {
         self.host.dirty.set(false);
         let (theme, scale) = (self.app.theme(), self.setup.get().scale);
         let Ok(c) = Canvas::new(&self.gfx, &self.text, &theme, scale, self.host.time.get()) else { return };
-        unsafe { c.dc().Clear(Some(&c[Tok::Bg].d2d())) };
+        c.clear(c[Tok::Bg]);
         self.app.ui.paint(&c);
         if c.frame_wanted() {
             self.host.dirty.set(true);

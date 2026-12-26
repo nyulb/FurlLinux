@@ -13,6 +13,15 @@ rustflags = [
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "target-cpu=x86-64-v3"]
 
+# The same from Linux, to run in Wine; see run-linux.sh.
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "target-cpu=x86-64-v3",
+    "-C", "link-arg=-Xlinker", "-C", "link-arg=--stack=0x100000,0x20000",
+]
+
 [alias]
 sizes = ["build", "-q", "--profile", "sizes", "--config", "target.x86_64-pc-windows-msvc.linker='rust-lld'"]
 fuzz = "run -q -p furl-tests --features fuzz --profile quick --bin fuzz --"

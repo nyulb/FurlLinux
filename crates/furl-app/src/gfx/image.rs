@@ -1,12 +1,7 @@
 //! Writes pixels to PNG and ICO files.
 use std::path::Path;
 
-use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
-use windows::Win32::System::Com::*;
-use windows::core::Result;
-
-use super::device::Image;
+use super::device::{Image, Result};
 
 /// Premultiplied to straight alpha, which is what files store. As bytes, rows from top to bottom.
 fn straight(image: &Image) -> Vec<u8> {
@@ -22,7 +17,12 @@ fn straight(image: &Image) -> Vec<u8> {
 }
 
 /// COM must be running in this thread.
+#[cfg(windows)]
 pub fn encode_png(image: &Image) -> Result<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::*;
+
     unsafe {
         let stream = CreateStreamOnHGlobal(Default::default(), true)?;
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -46,6 +46,18 @@ pub fn encode_png(image: &Image) -> Result<Vec<u8>> {
         Ok(out)
     }
 }
+#[cfg(target_os = "linux")]
+pub fn encode_png(image: &Image) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut pixels = straight(image);
+    pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+    encoder.write_header()?.write_image_data(&pixels)?;
+    Ok(out)
+}
+#[allow(clippy::needless_question_mark)] // on Windows errors here are of another kind
 pub fn save_png(image: &Image, path: &Path) -> Result<()> {
     Ok(std::fs::write(path, encode_png(image)?)?)
 }
@@ -74,6 +86,7 @@ fn icon_bitmap(image: &Image) -> Vec<u8> {
 }
 /// One icon file with every size given. 256 px is stored as PNG, the rest as plain bitmaps, which every version of Windows and
 /// every resource compiler reads.
+#[allow(clippy::needless_question_mark)]
 pub fn save_ico(sizes: &[Image], path: &Path) -> Result<()> {
     let mut payloads = Vec::new();
     for image in sizes {

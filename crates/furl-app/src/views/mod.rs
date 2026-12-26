@@ -66,6 +66,7 @@ pub trait View: Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::paths::native;
 
     #[test]
     fn one_archive_or_not() {
@@ -75,9 +76,9 @@ mod tests {
             DragFiles { paths: paths.iter().map(|p| p.to_path_buf()).collect() }.single_archive()
         };
         let path = std::path::Path::new;
-        assert!(single(&[path("C:\\x\\a.tar.gz")]) && single(&[path("C:\\x\\B.RAR")]));
-        assert!(!single(&[path("C:\\x\\a.txt")]) && !single(&[&folder]) && !single(&[]));
-        assert!(!single(&[path("C:\\x\\a.zip"), path("C:\\x\\b.zip")]));
+        assert!(single(&[path(native!("C:\\x\\a.tar.gz"))]) && single(&[path(native!("C:\\x\\B.RAR"))]));
+        assert!(!single(&[path(native!("C:\\x\\a.txt"))]) && !single(&[&folder]) && !single(&[]));
+        assert!(!single(&[path(native!("C:\\x\\a.zip")), path(native!("C:\\x\\b.zip"))]));
         std::fs::remove_dir(folder).unwrap();
     }
 }

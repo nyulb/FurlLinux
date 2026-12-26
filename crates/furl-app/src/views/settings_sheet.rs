@@ -5,6 +5,7 @@ use std::rc::{Rc, Weak};
 use furl_engine::{Level, VERSION};
 
 use super::update_sheet::available_text;
+use crate::base::SYSTEM;
 use crate::base::geom::*;
 use crate::core::app::App;
 use crate::core::settings::ThemeChoice;
@@ -74,6 +75,8 @@ impl Widget for SmallPrint {
     }
 }
 
+/// Whose menus the switches are about.
+const MENUS: &str = if cfg!(windows) { "Explorer" } else { "File manager" };
 /// How long the small window stays; the last one is "never".
 const CLOSE_AFTER: [Option<u32>; 5] = [Some(0), Some(1), Some(3), Some(5), None];
 
@@ -246,6 +249,14 @@ impl SettingsBody {
         self.app.upgrade().expect("the app outlives its views")
     }
 
+    /// Whoever has built Furl for Linux brings it up to date in the same way.
+    fn can_update(&self) -> bool {
+        cfg!(windows) || self.app().has_updates()
+    }
+    /// For the switch about updates.
+    fn updates_row(&self) -> f32 {
+        if self.can_update() { ROW } else { 0.0 }
+    }
     /// Of its first part. What went wrong can take a second line.
     fn about_height(&self, width: f32) -> f32 {
         let buttons = self.get.measure(0.0).w.max(self.check.measure(0.0).w);
@@ -263,7 +274,7 @@ impl SettingsBody {
         let app = self.app();
         let wish = ExplorerWish { open: self.open.on(), menu: self.menu.on(), others: self.others.on() };
         if !app.host().set_explorer(wish) {
-            self.ui().toast("Windows did not allow that change.", Icon::Warning);
+            self.ui().toast(format!("{SYSTEM} did not allow that change."), Icon::Warning);
         }
         self.show_explorer(&app, true);
         // it stays where it was put as long as the other two are off
@@ -303,14 +314,15 @@ impl Widget for SettingsBody {
             _ => app.update_failure(),
         });
         hidden.show(false);
-        shown.show(true);
+        shown.show(self.can_update());
+        self.look_for.show(self.can_update());
         self.check.enable(app.has_updates()); // also while checking, or the focus would get lost
         if let Some(ui) = ui.filter(|_| had) {
             ui.focus(Some(&shown.this()), ui.focus_visible());
         }
     }
     fn measure(&self, max_width: f32) -> Size {
-        let fixed = 3.0 * TITLE + 3.0 * GAP + 5.0 * ROW + self.explorer_height();
+        let fixed = 3.0 * TITLE + 3.0 * GAP + 4.0 * ROW + self.updates_row() + self.explorer_height();
         size(max_width, fixed + self.folder_height() + self.about_height(max_width))
     }
     fn layout(&self) {
@@ -357,7 +369,7 @@ impl Widget for SettingsBody {
 
         p.titles[2] = r.cut_top(TITLE, 0.0);
         let height = self.about_height(r.w);
-        p.about = r.cut_top(height + ROW, 0.0);
+        p.about = r.cut_top(height + self.updates_row(), 0.0);
         inner = p.about;
         let mut line = inner.cut_top(height, 0.0).inset_by(PAD, 0.0);
         let w = self.get.measure(0.0).w.max(self.check.measure(0.0).w);
@@ -375,7 +387,7 @@ impl Widget for SettingsBody {
     }
     fn paint(&self, c: &Canvas) {
         let p = self.places.get();
-        for (r, title) in p.titles.iter().zip(["New archives", "Explorer", "About"]) {
+        for (r, title) in p.titles.iter().zip(["New archives", MENUS, "About"]) {
             c.text_top(*r, title, Type::RowStrong, c[Tok::Text2]);
         }
         let card = |r: Rect| {
@@ -407,7 +419,9 @@ impl Widget for SettingsBody {
         name(p.window, "Small window closes after");
 
         card(p.about);
-        rule(p.about, p.about.bottom() - ROW);
+        if self.can_update() {
+            rule(p.about, p.about.bottom() - ROW);
+        }
         Roll::fitted(32.0, c.scale).draw_still(c, p.roll, &brand_bands(c.theme), 0.0);
         c.text(p.version, &format!("Furl {VERSION}"), Type::BodyStrong, c[Tok::Text1]);
         self.paint_children(c);

@@ -15,19 +15,20 @@ use super::stage::{Setup, Stage};
 use crate::base::format;
 use crate::base::geom::*;
 use crate::base::kinds::Kind;
+use crate::base::paths::native;
 use crate::core::app::Wishes;
 use crate::core::archive_model::simplify;
 use crate::core::job::{JobKind, JobPlan, JobQuestion, Work};
 use crate::core::scan::ScanTotals;
 use crate::core::settings::Recent;
 use crate::gfx::app_icon::{draw_app_icon, draw_document_icon};
-use crate::gfx::canvas::{Canvas, translation};
-use crate::gfx::device::{Gfx, Image, render_offscreen};
+use crate::gfx::canvas::Canvas;
+use crate::gfx::device::{self, Gfx, Image, render_offscreen};
 use crate::gfx::icons::Icon;
 use crate::gfx::image::{save_ico, save_png};
 use crate::gfx::roll::{Band, Roll, Stripe, Wave, band, bands_of, brand_bands, draw_ribbon};
 use crate::gfx::text::{TextEngine, Type};
-use crate::gfx::theme::{DARK, LIGHT, Tok};
+use crate::gfx::theme::{Color, DARK, LIGHT, Tok};
 use crate::shell::explorer::ExplorerWish;
 use crate::shell::explorer::pretend::Pretend;
 use crate::ui::controls::*;
@@ -74,17 +75,17 @@ fn add_recent(s: &Stage) {
         settings.recent.push(Recent { path: path.into(), size, packed, opened: now - days * DAY, stripes });
     };
     use Kind::*;
-    item("D:\\Backups\\Harbour.furl", 105.6, 87.0, 0, PROJECT.to_vec());
-    let norway = "C:\\Users\\Mara\\Pictures\\Norway 2025.furl";
+    item(native!("D:\\Backups\\Harbour.furl"), 105.6, 87.0, 0, PROJECT.to_vec());
+    let norway = native!("C:\\Users\\Mara\\Pictures\\Norway 2025.furl");
     item(norway, 2410.0, 4.0, 0, mix(&[(Picture, 0.82), (Media, 0.16), (Text, 0.02)]));
-    let thesis = "C:\\Users\\Mara\\Documents\\Thesis\\Thesis, final version.furl";
+    let thesis = native!("C:\\Users\\Mara\\Documents\\Thesis\\Thesis, final version.furl");
     item(thesis, 48.2, 71.0, 1, mix(&[(Text, 0.6), (Picture, 0.25), (Code, 0.15)]));
-    let nightly = "\\\\atlas\\projects\\releases\\2025\\Q4\\engine-nightly-2025-12-18.furl";
+    let nightly = native!("\\\\atlas\\projects\\releases\\2025\\Q4\\engine-nightly-2025-12-18.furl");
     item(nightly, 612.0, 64.0, 3, mix(&[(Program, 0.55), (Code, 0.2), (Other, 0.25)]));
-    item("D:\\Music\\Field recordings.furl", 1290.0, 38.0, 5, mix(&[(Media, 0.97), (Text, 0.03)]));
-    let papers = "C:\\Users\\Mara\\Downloads\\資料_2025年度.furl";
+    item(native!("D:\\Music\\Field recordings.furl"), 1290.0, 38.0, 5, mix(&[(Media, 0.97), (Text, 0.03)]));
+    let papers = native!("C:\\Users\\Mara\\Downloads\\資料_2025年度.furl");
     item(papers, 17.9, 58.0, 12, mix(&[(Text, 0.7), (Other, 0.3)]));
-    let old = "D:\\Backups\\Old\\website.furl";
+    let old = native!("D:\\Backups\\Old\\website.furl");
     item(old, 8.4, 79.0, 61, mix(&[(Code, 0.5), (Picture, 0.4), (Text, 0.1)]));
 }
 
@@ -93,9 +94,9 @@ fn open(s: &Stage, path: &str) {
     s.wait_for(|| s.app.ui.modal() || (s.app.model().is_some() && s.app.view_as::<ArchiveView>().is_some()));
     s.advance(1.2);
 }
-const HARBOUR: &str = "D:\\Backups\\Harbour.furl";
-const RAR: &str = "D:\\Backups\\Harbour.rar";
-const VERSIONS: &str = "D:\\Backups\\Harbour, all versions.furl";
+const HARBOUR: &str = native!("D:\\Backups\\Harbour.furl");
+const RAR: &str = native!("D:\\Backups\\Harbour.rar");
+const VERSIONS: &str = native!("D:\\Backups\\Harbour, all versions.furl");
 fn versions(s: &Stage) {
     open(s, VERSIONS);
     s.click("versions");
@@ -127,7 +128,8 @@ fn fill_create(s: &Stage) {
     use Kind::*;
     s.app.show_create(Vec::new());
     let view = s.app.view_as::<CreateView>().expect("the view for new archives");
-    let add = |name: &str, folder, totals| view.add_ready(format!("D:\\Projects\\Harbour\\{name}"), folder, totals);
+    let add =
+        |name: &str, folder, totals| view.add_ready(native(format!("D:\\Projects\\Harbour\\{name}")), folder, totals);
     add("assets", true, totals(96, 612, 18, &[(Picture, 0.6), (Media, 0.34), (Text, 0.06)]));
     add("bin", true, totals(38, 24, 3, &[(Program, 1.0)]));
     add("src", true, totals(61, 598, 71, &[(Code, 0.95), (Text, 0.05)]));
@@ -194,7 +196,12 @@ fn open_update(s: &Stage, several: bool) {
 
 /// Plays a made-up job up to `fraction` of its way.
 fn play_for(s: &Stage, kind: JobKind, fraction: f64, length: f64) -> Rc<JobView> {
-    let work = Work { kind, archive: HARBOUR.into(), destination: "D:\\Backups\\Harbour".into(), ..Default::default() };
+    let work = Work {
+        kind,
+        archive: HARBOUR.into(),
+        destination: native!("D:\\Backups\\Harbour").into(),
+        ..Default::default()
+    };
     let plan = JobPlan { work, subject: "Harbour.furl".into(), stripes: PROJECT.to_vec(), ..Default::default() };
     let job = JobView::new(&Rc::downgrade(&s.app), &plan, s.app.is_small());
     s.app.put_view(job.clone());
@@ -228,9 +235,9 @@ fn stats(seconds: f64, skipped: bool) -> Result<Stats> {
     let (bytes_in, bytes_packed, files, folders) = (211_948_032, 45_185_691, 1284, 96);
     let mut stats = Stats { bytes_in, bytes_packed, files, folders, seconds, ..Default::default() };
     for (path, code, os_code) in [
-        ("C:\\Users\\Mara\\AppData\\Outlook.pst", Errc::AccessDenied, 32),
-        ("D:\\Projects\\Harbour\\cache\\index.lock", Errc::AccessDenied, 5),
-        ("D:\\Projects\\Harbour\\Temp\\~WRL2714.tmp", Errc::NotFound, 2),
+        (native!("C:\\Users\\Mara\\AppData\\Outlook.pst"), Errc::AccessDenied, 32),
+        (native!("D:\\Projects\\Harbour\\cache\\index.lock"), Errc::AccessDenied, 5),
+        (native!("D:\\Projects\\Harbour\\Temp\\~WRL2714.tmp"), Errc::NotFound, 2),
     ] {
         if skipped {
             let path = PathBuf::from(path);
@@ -259,7 +266,7 @@ fn home_opening(s: &Stage, path: &str) {
     until_modal(s);
 }
 fn drag_in(s: &Stage, names: &[&str]) {
-    s.app.set_dragging(true, names.iter().map(|n| format!("D:\\x\\{n}").into()).collect());
+    s.app.set_dragging(true, names.iter().map(|n| native(format!("D:\\x\\{n}")).into()).collect());
 }
 /// The small window of a job from Explorer, as large as it wants to be.
 fn small(s: &Stage) {
@@ -268,7 +275,7 @@ fn small(s: &Stage) {
 }
 fn unpacking(s: &Stage, name: &str) {
     // the folder that it would suggest here has the name of whoever makes the picture in it
-    let folder = std::path::Path::new("D:\\Downloads").join(name.split('.').next().unwrap());
+    let folder = std::path::Path::new(native!("D:\\Downloads")).join(name.split('.').next().unwrap());
     s.app.unpack_itself(&std::env::temp_dir().join(name), Wishes { folder: Some(folder), ..Default::default() });
     s.wait_for(|| s.app.view_as::<UnfurlView>().is_some() || s.app.ui.modal());
     s.resize(s.app.small_size());
@@ -545,16 +552,16 @@ const SCENES: &[(&str, Scene)] = &[
         s.type_in("zeppelin");
         s.advance(0.6);
     }),
-    ("archive-empty", |s| open(s, "D:\\Backups\\empty.furl")),
+    ("archive-empty", |s| open(s, native!("D:\\Backups\\empty.furl"))),
     ("archive-huge", |s| {
-        open(s, "D:\\Backups\\huge.furl");
+        open(s, native!("D:\\Backups\\huge.furl"));
         archive(s).browse("frames", true);
         s.wait_for(|| !archive(s).working());
         archive(s).list().scroll_to(7.2e6, true);
         s.advance(0.6);
     }),
     ("archive-loading", |s| {
-        s.app.show_loading(Path::new("D:\\Backups\\huge.furl"));
+        s.app.show_loading(Path::new(native!("D:\\Backups\\huge.furl")));
         s.advance(1.1);
     }),
     ("archive-menu", |s| {
@@ -610,14 +617,14 @@ const SCENES: &[(&str, Scene)] = &[
         s.hover("test");
         s.advance(1.2);
     }),
-    ("archive-zip", |s| open(s, "D:\\Backups\\Harbour.zip")),
+    ("archive-zip", |s| open(s, native!("D:\\Backups\\Harbour.zip"))),
     ("archive-zip-info", |s| {
-        open(s, "D:\\Backups\\Harbour.zip");
+        open(s, native!("D:\\Backups\\Harbour.zip"));
         s.click("info");
         s.advance(0.6);
     }),
     ("archive-tar-gz-menu", |s| {
-        open(s, "D:\\Backups\\Harbour.tar.gz");
+        open(s, native!("D:\\Backups\\Harbour.tar.gz"));
         let r = s.rect_of("extract");
         s.click_at(point(r.right() - 12.0, r.centre().y));
         s.advance(0.3);
@@ -642,7 +649,7 @@ const SCENES: &[(&str, Scene)] = &[
     }),
     ("archive-rar-drop", |s| {
         open(s, RAR);
-        s.app.drag_over(vec!["D:\\x\\Notes.txt".into()]);
+        s.app.drag_over(vec![native!("D:\\x\\Notes.txt").into()]);
         s.advance(0.6);
     }),
     ("archive-rar-info", |s| {
@@ -650,7 +657,7 @@ const SCENES: &[(&str, Scene)] = &[
         s.click("info");
         s.advance(0.6);
     }),
-    ("archive-rar-empty", |s| open(s, "D:\\Backups\\empty.rar")),
+    ("archive-rar-empty", |s| open(s, native!("D:\\Backups\\empty.rar"))),
     ("versions-archive", |s| open(s, VERSIONS)),
     ("versions", versions),
     ("versions-selected", |s| {
@@ -698,7 +705,7 @@ const SCENES: &[(&str, Scene)] = &[
         s.app.new_version();
         let view = s.app.view_as::<CreateView>().expect("the form");
         let of = totals(212, 1284, 96, &[(Kind::Picture, 0.6), (Kind::Code, 0.3), (Kind::Media, 0.1)]);
-        view.add_ready("D:\\Projects\\Harbour", true, of);
+        view.add_ready(native!("D:\\Projects\\Harbour"), true, of);
         s.advance(0.8);
     }),
     ("versions-new-done", |s| {
@@ -739,13 +746,13 @@ const SCENES: &[(&str, Scene)] = &[
         s.advance(1.0);
     }),
     ("job-test-no-checksums", |s| {
-        open(s, "D:\\Backups\\quick.tar");
+        open(s, native!("D:\\Backups\\quick.tar"));
         s.click("test");
         s.wait_for(|| s.app.view_as::<JobView>().is_some_and(|v| v.finished()));
         s.advance(1.0);
     }),
     ("job-extract-damaged", |s| {
-        play(s, JobKind::Extract, 0.7).done(&failure(Errc::Corrupt, "", "D:\\Backups\\Harbour.zip", 0));
+        play(s, JobKind::Extract, 0.7).done(&failure(Errc::Corrupt, "", native!("D:\\Backups\\Harbour.zip"), 0));
         s.advance(1.0);
     }),
     ("job-failed", |s| {
@@ -764,7 +771,7 @@ const SCENES: &[(&str, Scene)] = &[
         play(s, JobKind::Extract, 0.35);
         let day = format::now();
         let question = JobQuestion {
-            destination: "D:\\Backups\\Harbour\\docs\\Release checklist.md".into(),
+            destination: native!("D:\\Backups\\Harbour\\docs\\Release checklist.md").into(),
             existing_size: 48_211,
             existing_modified: day - 41 * DAY,
             incoming_size: 51_020,
@@ -788,7 +795,7 @@ const SCENES: &[(&str, Scene)] = &[
         {
             let mut settings = s.app.settings.borrow_mut();
             settings.beside = false;
-            settings.folder = "D:\\Backups".into();
+            settings.folder = native!("D:\\Backups").into();
             settings.threads = 12;
         }
         home(s);
@@ -905,8 +912,8 @@ const SCENES: &[(&str, Scene)] = &[
         offer(s, false);
         s.app.show_create(Vec::new());
         let create = || s.app.view_as::<CreateView>().unwrap();
-        create().add_ready("D:\\x\\Harbour", true, ScanTotals::default());
-        s.app.draft_or_new().borrow_mut().folder = "C:\\".into();
+        create().add_ready(native!("D:\\x\\Harbour"), true, ScanTotals::default());
+        s.app.draft_or_new().borrow_mut().folder = if cfg!(windows) { "C:\\" } else { "/" }.into();
         create().create();
         s.advance(0.4);
         s.click("update");
@@ -916,10 +923,10 @@ const SCENES: &[(&str, Scene)] = &[
         s.app.run_command_line(&["--updated".into()]);
         s.advance(1.0);
     }),
-    ("error-strange", |s| home_opening(s, "D:\\Backups\\strange.rar")),
-    ("password", |s| home_opening(s, "D:\\Backups\\locked.furl")),
+    ("error-strange", |s| home_opening(s, native!("D:\\Backups\\strange.rar"))),
+    ("password", |s| home_opening(s, native!("D:\\Backups\\locked.furl"))),
     ("password-wrong", |s| {
-        home_opening(s, "D:\\Backups\\locked.furl");
+        home_opening(s, native!("D:\\Backups\\locked.furl"));
         s.type_in("harbour");
         s.key(key::ENTER);
         until_modal(s);
@@ -931,9 +938,9 @@ const SCENES: &[(&str, Scene)] = &[
         s.app.ui.open(password_dialog("locked.furl", true, |_| {}, || {}));
         s.advance(0.6);
     }),
-    ("error", |s| home_opening(s, "D:\\Backups\\broken.furl")),
+    ("error", |s| home_opening(s, native!("D:\\Backups\\broken.furl"))),
     ("error-details", |s| {
-        home_opening(s, "D:\\Backups\\broken.furl");
+        home_opening(s, native!("D:\\Backups\\broken.furl"));
         s.click("toggle-details");
         s.advance(0.4);
     }),
@@ -963,11 +970,11 @@ const SCENES: &[(&str, Scene)] = &[
     }),
     // the small window for jobs from Explorer
     ("small-opening", |s| {
-        small_command(s, "--extract-here", "D:\\Backups\\Harbour.furl");
+        small_command(s, "--extract-here", native!("D:\\Backups\\Harbour.furl"));
         s.advance(0.4);
     }),
     ("small-gathering", |s| {
-        small_command(s, "--create-here", "D:\\Projects\\Harbour");
+        small_command(s, "--create-here", native!("D:\\Projects\\Harbour"));
         s.advance(0.3);
     }),
     ("small-extract-35", |s| {
@@ -1018,7 +1025,7 @@ const SCENES: &[(&str, Scene)] = &[
     ("small-create-taken", |s| {
         small(s);
         let mut stats = stats(0.47, false);
-        stats.as_mut().unwrap().archive = "D:\\Projects\\Harbour (2).furl".into();
+        stats.as_mut().unwrap().archive = native!("D:\\Projects\\Harbour (2).furl").into();
         play(s, JobKind::Create, 1.0).done(&stats);
         s.advance(0.7);
     }),
@@ -1029,7 +1036,7 @@ const SCENES: &[(&str, Scene)] = &[
         unpacking(s, "Harbour.furl.exe");
         s.click("unfurl");
         s.advance(0.1);
-        s.wait_for(|| s.app.view_as::<JobView>().is_some_and(|v| v.headline() > "3".into()));
+        s.wait_for(|| s.app.view_as::<JobView>().is_some_and(|v| v.headline().as_str() > "3"));
         s.advance(0.1);
     }),
     ("self-done", |s| {
@@ -1052,7 +1059,7 @@ const SCENES: &[(&str, Scene)] = &[
         s.advance(0.6);
     }),
     ("small-password", |s| {
-        small_command(s, "--extract-here", "D:\\Backups\\locked.furl");
+        small_command(s, "--extract-here", native!("D:\\Backups\\locked.furl"));
         s.wait_for(|| s.app.ui.modal());
         s.resize(s.app.small_size());
         s.advance(0.6);
@@ -1109,7 +1116,7 @@ fn draw_lab(c: &Canvas) {
     x = 24.0;
     for size in [16.0, 20.0, 24.0, 32.0, 40.0, 48.0, 64.0, 128.0] {
         for (left, draw) in [(x, draw_app_icon as fn(&Canvas, f32)), (x + 530.0, draw_document_icon)] {
-            let _there = c.transform(translation(left, 520.0));
+            let _there = c.moved(left, 520.0);
             draw(c, size);
         }
         x += size + 18.0;
@@ -1150,7 +1157,7 @@ fn shoot_lab(options: &Options, out: &Path) -> bool {
     let pixels = |v: f32| (v * scale) as u32;
     let image = render_offscreen(&gfx, pixels(1080.0), pixels(900.0), 96.0 * scale, || {
         if let Ok(c) = Canvas::new(&gfx, &text, theme, scale, 0.0) {
-            unsafe { c.dc().Clear(Some(&c[Tok::Bg].d2d())) };
+            c.clear(c[Tok::Bg]);
             draw_lab(&c);
         }
     });
@@ -1226,12 +1233,12 @@ pub fn run(arguments: &[String]) -> i32 {
 pub fn write_icons(arguments: &[String]) -> i32 {
     let Some(folder) = arguments.first().map(PathBuf::from) else { return 2 };
     let (Ok(gfx), Ok(text)) = (Gfx::new(false), TextEngine::new()) else { return 1 };
-    let write = |draw: fn(&Canvas, f32), name: &str| -> windows::core::Result<()> {
+    let write = |draw: fn(&Canvas, f32), name: &str| -> device::Result<()> {
         let mut images: Vec<Image> = Vec::new();
         for size in [16, 20, 24, 32, 40, 48, 64, 128, 256] {
             images.push(render_offscreen(&gfx, size, size, 96.0, || {
                 if let Ok(c) = Canvas::new(&gfx, &text, &DARK, 1.0, 0.0) {
-                    unsafe { c.dc().Clear(Some(&Default::default())) };
+                    c.clear(Color::default());
                     draw(&c, size as f32);
                 }
             })?);

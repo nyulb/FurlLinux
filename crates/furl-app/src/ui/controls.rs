@@ -8,7 +8,7 @@ use super::widget::*;
 use crate::base::format;
 use crate::base::geom::*;
 use crate::base::kinds::{Kind, KindTotals};
-use crate::gfx::canvas::{Canvas, geometry_of};
+use crate::gfx::canvas::Canvas;
 use crate::gfx::icons::Icon;
 use crate::gfx::text::Type;
 use crate::gfx::theme::{Color, Tok};
@@ -601,6 +601,7 @@ impl Slider {
     pub fn get(&self) -> i32 {
         self.value.get()
     }
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn range(&self) -> (i32, i32) {
         self.range
     }
@@ -877,7 +878,7 @@ pub fn draw_composition(c: &Canvas, r: Rect, totals: &KindTotals) {
     let (least, gap) = (4.0, 2.0);
     let present = totals.iter().filter(|&&t| t > 0).count() as f32;
     let room = r.w - present * least - (present - 1.0) * gap;
-    let _within = c.rounded(c.snap_rect(&r), radius).map(|shape| c.within(&geometry_of(&shape)));
+    let _within = c.within(c.snap_rect(&r), radius);
     let mut x = r.x;
     for kind in Kind::ALL.into_iter().filter(|&k| totals[k as usize] != 0) {
         let w = least + (totals[kind as usize] as f64 / sum) as f32 * room;

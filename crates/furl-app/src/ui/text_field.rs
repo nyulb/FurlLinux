@@ -2,9 +2,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use windows::Win32::Graphics::DirectWrite::*;
-use windows::core::BOOL;
-
 use super::anim::{Fade, HOVER, Moves};
 use super::menu::{MenuItem, open_menu};
 use super::widget::*;
@@ -187,20 +184,11 @@ impl TextField {
         r
     }
     fn x_of(&self, index: usize) -> f32 {
-        let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
-        if let Some(layout) = &self.shaped().layout {
-            _ = unsafe { layout.HitTestTextPosition(index as u32, false, &mut x, &mut y, &mut m) };
-        }
-        x
+        self.shaped().x_of(index)
     }
     fn hit_text(&self, p: Point) -> usize {
-        let shaped = self.shaped();
-        let Some(layout) = &shaped.layout else { return 0 };
-        let (mut trailing, mut inside, mut m) = (BOOL(0), BOOL(0), DWRITE_HIT_TEST_METRICS::default());
-        let x = p.x - self.text_rect().x + self.scroll.get();
-        _ = unsafe { layout.HitTestPoint(x, shaped.height / 2.0, &mut trailing, &mut inside, &mut m) };
-        let at = m.textPosition + if trailing.as_bool() { m.length } else { 0 };
-        (at as usize).min(self.now.borrow().text.len())
+        let at = self.shaped().hit(p.x - self.text_rect().x + self.scroll.get());
+        at.min(self.now.borrow().text.len())
     }
     /// One visible character on.
     fn step(&self, from: usize, forward: bool) -> usize {
@@ -208,19 +196,10 @@ impl TextField {
         if from == if forward { end } else { 0 } {
             return from;
         }
-        let shaped = self.shaped();
-        let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); end];
-        let mut count = 0;
-        let known = shaped
-            .layout
-            .as_ref()
-            .is_some_and(|layout| unsafe { layout.GetClusterMetrics(Some(&mut clusters), &mut count) }.is_ok());
-        if !known {
-            return if forward { from + 1 } else { from - 1 };
-        }
+        let Some(clusters) = self.shaped().clusters() else { return if forward { from + 1 } else { from - 1 } };
         let mut at = 0;
-        for cluster in &clusters[..count as usize] {
-            let next = at + usize::from(cluster.length);
+        for (length, _) in clusters {
+            let next = at + length;
             if if forward { next > from } else { next >= from } {
                 return if forward { next } else { at };
             }

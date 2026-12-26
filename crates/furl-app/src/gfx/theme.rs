@@ -1,9 +1,6 @@
 //! Colour tokens. Widgets name a token, never a raw colour, so both themes and high contrast come for free.
 use std::ops::Index;
 
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::Gdi::*;
-
 use crate::base::kinds::{KINDS, Kind};
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -44,7 +41,9 @@ impl Color {
             a: 1.0,
         }
     }
-    pub const fn d2d(self) -> D2D1_COLOR_F {
+    #[cfg(windows)]
+    pub const fn d2d(self) -> windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+        use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
         D2D1_COLOR_F { r: self.r, g: self.g, b: self.b, a: self.a }
     }
 }
@@ -209,7 +208,10 @@ pub struct SystemColors {
 }
 impl SystemColors {
     /// What Windows uses now.
+    #[cfg(windows)]
     pub fn read() -> Self {
+        use windows::Win32::Graphics::Gdi::*;
+
         let of = |index: SYS_COLOR_INDEX| {
             let c = unsafe { GetSysColor(index) };
             let part = |shift: u32| (c >> shift & 255) as f32 / 255.0;
@@ -222,6 +224,18 @@ impl SystemColors {
             on_highlight: of(COLOR_HIGHLIGHTTEXT),
             face: of(COLOR_BTNFACE),
             gray: of(COLOR_GRAYTEXT),
+        }
+    }
+    /// Desktops on Linux only say that there should be more contrast, not with what colours.
+    #[cfg(target_os = "linux")]
+    pub fn read() -> Self {
+        Self {
+            window: BLACK,
+            text: WHITE,
+            highlight: Color::hex(0xFFB08F),
+            on_highlight: BLACK,
+            face: Color::hex(0x262626),
+            gray: Color::hex(0xB8B8B8),
         }
     }
 }
