@@ -308,6 +308,10 @@ impl Group {
     pub fn held_end(&self) -> u64 {
         self.held + self.whole()
     }
+    /// Where its files and contents end. Notes about packers follow, if there are any.
+    pub fn notes_begin(&self) -> u64 {
+        self.remakes.first().map_or(self.whole(), |m| m.notes)
+    }
     pub fn far_copies(&self) -> impl Iterator<Item = &Repeat> {
         self.repeats.iter().filter(|r| r.is_far())
     }
@@ -326,6 +330,8 @@ pub struct SoFar {
     payloads: u64,
     /// Of every group what comes from elsewhere or is not there: nobody may refer to that from another group.
     barred: Vec<Vec<(u64, u64)>>,
+    /// See `Index::parse`.
+    overlaps: bool,
 }
 impl SoFar {
     /// For archives that keep versions. Whoever reads such groups has to find out whether their payloads overlap.
@@ -367,6 +373,8 @@ pub const WITH_FAR_COPIES: u8 = 2;
 pub const WITH_REMAKES: u8 = 3;
 /// From Furl 1.5 on. Groups say of which vintage the codecs were.
 pub const LATEST_VERSION: u8 = 4;
+/// Furl 1.5.0 has made archives of this version in which copies overlap, see `cut_overlaps()`.
+const WITH_OVERLAPS: u8 = 4;
 /// The oldest one in which these groups can be written down, for tests: Furl made such archives up to version 1.4.
 pub fn oldest_version_for(groups: &[Group]) -> u8 {
     if groups.iter().any(|g| g.vintage != Vintage::First) {
@@ -398,6 +406,21 @@ pub fn path_is_plain(p: &str) -> bool {
 const MOST_GROUP: u64 = (256 << 20) + (1 << 20);
 /// With what is copied from earlier groups, which only takes its place in the group, and what is made again there.
 pub const MOST_WITH_COPIES: u64 = 512 << 20;
+/// Furl 1.5.0 sometimes copied to the first or last bytes of a photo twice, fewer than 64 of them. Both copies bring the same bytes, and it counted
+/// what is left as if there was only one. But the next copy begins before the end of this one then: a gap below zero, which it refused
+/// to read itself. So this one ends where the next one begins. The positions are still gaps here, and `from` is a distance.
+fn cut_overlaps(copies: &mut [Repeat]) -> Option<()> {
+    for i in 1..copies.len() {
+        let over = copies[i].to.wrapping_neg();
+        if (1..64).contains(&over) {
+            let before = &mut copies[i - 1];
+            (before.size > over && before.from != 0).then_some(())?;
+            before.size -= over;
+            copies[i].to = 0;
+        }
+    }
+    Some(())
+}
 /// `create()` cuts pieces of at most 4 MB. Threads keep memory for the largest piece they have seen.
 const MOST_PIECE: u32 = 16 << 20;
 /// All paths together, in bytes. Each may repeat most of the one before, so a few bytes can stand for a long one: what a
@@ -574,21 +597,24 @@ impl Index {
     }
 
     /// Checks everything that decoding relies on: ranges, sums and orders, and that memory and time stay in proportion to
-    /// the archive. Nothing when anything is off. `packed`: what the items took in the archive.
-    pub fn parse(groups: &[u8], items: &[u8], payload_end: u64, packed: u64, version: u8) -> Option<Self> {
+    /// the archive. Nothing when anything is off. `packed`: what the items took in the archive. `overlaps`: whether copies may overlap as in some
+    /// archives of Furl 1.5.0, see `cut_overlaps()`. Never for what has just been made, or nobody would notice such a mistake any more.
+    pub fn parse(
+        groups: &[u8], items: &[u8], payload_end: u64, packed: u64, version: u8, overlaps: bool,
+    ) -> Option<Self> {
         let mut index = Self::default();
-        index.parse_groups(groups, payload_end, version)?;
+        index.parse_groups(groups, payload_end, version, overlaps)?;
         index.items = Self::read_items(&index.groups, items, packed)?;
         Some(index)
     }
 
-    fn parse_groups(&mut self, data: &[u8], payload_end: u64, version: u8) -> Option<()> {
+    fn parse_groups(&mut self, data: &[u8], payload_end: u64, version: u8, overlaps: bool) -> Option<()> {
         let mut r = ByteReader::new(data);
         self.level = *Level::ALL.get(usize::from(r.byte()))?;
         self.created = r.fixed64();
         self.comment = String::from_utf8_lossy(r.sized()).into_owned();
         r.ok().then_some(())?;
-        self.read_groups(r.rest(), payload_end, version, &mut SoFar::default())
+        self.read_groups(r.rest(), payload_end, version, &mut SoFar { overlaps, ..Default::default() })
     }
     /// Adds groups to those that are there already. `so_far`: what there is to know of these.
     pub fn read_groups(&mut self, data: &[u8], payload_end: u64, version: u8, so_far: &mut SoFar) -> Option<()> {
@@ -596,7 +622,7 @@ impl Index {
         let mut r = ByteReader::new(data);
         // Counts are checked against the bytes that so many things take at least, before there is memory for them.
         let group_count = r.number_up_to(data.len() as u64 / 6);
-        let SoFar { anywhere, stream_end, held_end, payloads, barred } = so_far;
+        let SoFar { anywhere, stream_end, held_end, payloads, barred, overlaps } = so_far;
         for i in 0..group_count {
             check(r.ok())?;
             let mut g = Group {
@@ -718,13 +744,16 @@ impl Index {
                     c.size = r.number_up_to(g.raw_size);
                 }
             } else {
-                g.repeats.iter_mut().for_each(|c| c.to = r.number_up_to(whole));
+                g.repeats.iter_mut().for_each(|c| c.to = r.number()); // what is too much is refused below
                 let mut last = 0i64;
                 for c in &mut g.repeats {
                     last = last.wrapping_add(r.number_signed());
                     c.from = last;
                 }
                 g.repeats.iter_mut().for_each(|c| c.size = r.number_up_to(whole));
+                if *overlaps && version == WITH_OVERLAPS {
+                    cut_overlaps(&mut g.repeats)?;
+                }
             }
             if version >= WITH_REMAKES {
                 parse_remakes(&mut r, &mut g)?;
@@ -955,13 +984,14 @@ mod tests {
             vintage: Vintage::First,
             ..Default::default()
         };
-        let read = |groups: &[Group], version: u8| {
+        let read_with = |groups: &[Group], version: u8, overlaps: bool| {
             let index = Index { groups: groups.to_vec(), created: 7, ..Default::default() };
             let (mut first, mut second) = (ByteWriter::new(), ByteWriter::new());
             index.serialize_groups(&mut first, version);
             index.serialize_items(&mut second);
-            Index::parse(first.data(), second.data(), 1 << 40, 1000, version).map(|x| x.groups)
+            Index::parse(first.data(), second.data(), 1 << 40, 1000, version, overlaps).map(|x| x.groups)
         };
+        let read = |groups: &[Group], version: u8| read_with(groups, version, false);
         let near = [group(0, 100, 64, &[(20, 0, 10), (50, 50, 5), (60, 10, 30)]), group(200, 100, 164, &[])];
         for version in FIRST_VERSION..=LATEST_VERSION {
             let back = read(&near, version).unwrap();
@@ -994,6 +1024,31 @@ mod tests {
         }
         let chain = with(&[(100, -2000, 50), (150, 120, 10)]);
         assert!(read(&chain, WITH_FAR_COPIES).is_none(), "within the group from what comes from elsewhere");
+        // Furl 1.5.0 has made archives in which copies overlap a little, as it counted: [1000, 1500) and what begins so many bytes before the end of that
+        let overlapping = |first: Repeat, over: u64| {
+            let second = Repeat { to: first.end() - over, from: 600, size: 100 };
+            let raw_size = second.end() + 400;
+            let live = LiveMap::new(&[first, second], raw_size).size();
+            [Group { raw_size, repeats: vec![first, second], ..group(0, live as u32, 64, &[]) }]
+        };
+        let first = Repeat { to: 1000, from: 0, size: 500 };
+        for over in [0, 1, 12, 63] {
+            let made = overlapping(first, over);
+            assert_eq!(
+                read(&made, WITH_OVERLAPS).is_some(),
+                over == 0,
+                "only somebody who opens an archive is lenient"
+            );
+            let back = read_with(&made, WITH_OVERLAPS, true).unwrap();
+            assert_eq!(back[0].repeats, [Repeat { size: 500 - over, ..first }, made[0].repeats[1]], "{over}");
+            assert_eq!(LiveMap::new(&back[0].repeats, back[0].raw_size).size(), 1400);
+        }
+        assert!(read_with(&overlapping(first, 64), WITH_OVERLAPS, true).is_none(), "more than it has ever been");
+        assert!(read_with(&overlapping(first, 12), WITH_REMAKES, true).is_none(), "in a version that has no photos");
+        let small = Repeat { size: 12, ..first };
+        assert!(read_with(&overlapping(small, 12), WITH_OVERLAPS, true).is_none(), "nothing is left of the first");
+        let hole = Repeat { from: 1000, ..first };
+        assert!(read_with(&overlapping(hole, 12), WITH_OVERLAPS, true).is_none(), "into a hole");
         // more than the first version allows, but no more than there is memory for
         let copies: Vec<_> = (0..3).map(|i| (100 + i * (200 << 20), -(300 << 20), 200 << 20)).collect();
         for (n, fits) in [(2, true), (3, false)] {

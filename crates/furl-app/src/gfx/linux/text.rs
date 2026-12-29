@@ -11,6 +11,7 @@ use cosmic_text::{
     Shaping, SwashCache, SwashContent, Weight, Wrap,
 };
 
+use super::density;
 use super::device::{Area, Ink, Result, State};
 use super::icons::Icon;
 pub use super::style::{Align, TextStyle, Type};
@@ -26,16 +27,17 @@ const X_HEIGHT: f32 = 0.5;
 const LINE_HEIGHT: f32 = 1.33;
 const BASELINE: f32 = 1.079;
 
-const RAMP: [(Weight, f32); Type::COUNT] = [
-    (Weight::LIGHT, 56.0),
-    (Weight::SEMIBOLD, 28.0),
-    (Weight::SEMIBOLD, 18.0),
-    (Weight::NORMAL, 14.0),
-    (Weight::SEMIBOLD, 14.0),
-    (Weight::NORMAL, 13.0),
-    (Weight::SEMIBOLD, 13.0),
-    (Weight::NORMAL, 12.0),
-    (Weight::SEMIBOLD, 12.0),
+/// Weight, size, and size in the compact look.
+const RAMP: [(Weight, f32, f32); Type::COUNT] = [
+    (Weight::LIGHT, 56.0, 46.0),
+    (Weight::SEMIBOLD, 28.0, 23.0),
+    (Weight::SEMIBOLD, 18.0, 16.0),
+    (Weight::NORMAL, 14.0, 13.0),
+    (Weight::SEMIBOLD, 14.0, 13.0),
+    (Weight::NORMAL, 13.0, 12.0),
+    (Weight::SEMIBOLD, 13.0, 12.0),
+    (Weight::NORMAL, 12.0, 11.0),
+    (Weight::SEMIBOLD, 12.0, 11.0),
 ];
 
 /// Letters that belong together.
@@ -120,6 +122,10 @@ pub struct TextEngine {
     /// How much of a pixel is coloured for how much of it that is covered, for each colour.
     curves: RefCell<HashMap<u32, Rc<[u8; 256]>>>,
     frame: Cell<u64>,
+    compact: Cell<bool>,
+    /// What had to end in an ellipsis, for tests.
+    #[cfg(feature = "mock")]
+    pub cut_off: RefCell<std::collections::BTreeSet<String>>,
 }
 pub const UNLIMITED: f32 = 1e6;
 
@@ -163,10 +169,32 @@ impl TextEngine {
             cache: RefCell::default(),
             curves: RefCell::default(),
             frame: Cell::new(1),
+            compact: Cell::new(false),
+            #[cfg(feature = "mock")]
+            cut_off: RefCell::default(),
         })
     }
+    /// Whatever has been measured before is wrong afterwards.
+    pub fn use_compact(&self, on: bool) {
+        if self.compact.replace(on) != on {
+            self.cache.borrow_mut().clear();
+        }
+    }
+    /// How much more of the layout text needs than in the normal look.
+    pub fn room(&self) -> f32 {
+        if self.compact.get() { density::ROOM } else { 1.0 }
+    }
+    /// The same for icons.
+    pub fn icon_room(&self) -> f32 {
+        if self.compact.get() { density::ICONS } else { 1.0 }
+    }
+    /// In units of the layout.
+    fn size_of(&self, kind: Type) -> f32 {
+        let (_, normal, compact) = RAMP[kind as usize];
+        if self.compact.get() { density::seen_as(compact) } else { normal }
+    }
     pub fn line_height(&self, kind: Type) -> f32 {
-        RAMP[kind as usize].1 * LINE_HEIGHT
+        self.size_of(kind) * LINE_HEIGHT
     }
 
     pub fn shape(&self, text: &str, style: impl Into<TextStyle>, max_width: f32) -> Rc<Shaped> {
@@ -182,6 +210,8 @@ impl TextEngine {
         let mut shaped = self.shape_anew(text, style, max_width);
         if !style.clip && !style.wrap && shaped.width > max_width + 0.01 {
             shaped = self.shorten(text, style, max_width, &shaped);
+            #[cfg(feature = "mock")]
+            self.cut_off.borrow_mut().insert(text.into());
         }
         if style.align != Align::Start && max_width < UNLIMITED {
             align(&mut shaped, style.align, max_width);
@@ -213,12 +243,13 @@ impl TextEngine {
         self.shape_anew(&short, style, UNLIMITED)
     }
     fn shape_anew(&self, text: &str, style: TextStyle, max_width: f32) -> Shaped {
-        let (mut weight, size) = RAMP[style.kind as usize];
+        let (mut weight, normal, _) = RAMP[style.kind as usize];
+        let size = self.size_of(style.kind);
         // Large letters of others are heavier than those of Segoe UI and Selawik anyway, small ones get what is missing.
         let mut heavier = 0.0;
-        if weight == Weight::SEMIBOLD && (!self.has_semibold || size >= 18.0 && !self.family.starts_with("Se")) {
+        if weight == Weight::SEMIBOLD && (!self.has_semibold || normal >= 18.0 && !self.family.starts_with("Se")) {
             weight = Weight::MEDIUM;
-            heavier = if size < 18.0 { 0.024 } else { 0.02 };
+            heavier = if normal < 18.0 { 0.024 } else { 0.02 };
         }
         let line_height = self.line_height(style.kind);
         let mut attrs = Attrs::new().family(Family::Name(&self.family)).weight(weight);
@@ -471,6 +502,19 @@ mod tests {
         let empty = engine.shape("", Type::Body, UNLIMITED);
         assert_eq!((empty.x_of(0), empty.hit(5.0), empty.width), (0.0, 0, 0.0));
         assert!(empty.height > 18.0);
+    }
+
+    #[test]
+    fn compact_and_back() {
+        let engine = TextEngine::new().unwrap();
+        let (wide, high) = (engine.measure("Furl here", Type::Body).w, engine.line_height(Type::Body));
+        engine.use_compact(true);
+        assert!(engine.room() > 1.0 && engine.icon_room() > 1.0);
+        let more = engine.shape("Furl here", Type::Body, UNLIMITED).width / wide;
+        assert!((more - engine.room()).abs() < 0.05, "{more}: what was measured before does not count");
+        assert!((engine.line_height(Type::Body) / high - engine.room()).abs() < 0.001);
+        engine.use_compact(false);
+        assert_eq!((engine.measure("Furl here", Type::Body).w, engine.room()), (wide, 1.0));
     }
 
     #[test]

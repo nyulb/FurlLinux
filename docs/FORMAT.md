@@ -111,7 +111,7 @@ group, and appends new ones.
 hole (a file that could not be read); holes read as zeros, and copies within the group may begin or end in them. What copies
 leave over are the *live* bytes, numbered without gaps; everything below only knows these numbers (`LiveMap`).
 
-For every copy there is the gap to the one before, the distance from source to target in the stream, and the size. Version 1
+For every copy there is the gap to the one before, the distance from source to target in the stream, and the size. (Furl 1.5.0 has made archives of version 4 in which a copy begins up to 63 bytes before the end of the one before: a gap below zero, in 64 bits. The one before ends there then.) Version 1
 writes these three numbers for one copy after the other, version 2 first all gaps, then all distances, each as the difference
 to the one before, then all sizes.
 

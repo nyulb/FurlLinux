@@ -143,8 +143,9 @@ impl<T: Plain> Buffer<T> {
         b.copy_from_slice(what);
         b
     }
-    const fn bytes_for(n: usize) -> usize {
-        n * size_of::<T>() + SLACK
+    /// More than there can be is as good as no memory. A smaller number would be written past.
+    fn bytes_for(n: usize) -> usize {
+        n.checked_mul(size_of::<T>()).and_then(|b| b.checked_add(SLACK)).unwrap_or_else(|| memory::no_memory())
     }
     /// Contents are lost when it has to grow.
     pub fn resize(&mut self, n: usize) {

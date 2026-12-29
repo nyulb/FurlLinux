@@ -136,8 +136,13 @@ fn mbr(disk: &dyn Disk, sector: u64, start: &[u8; 512]) -> Res<Option<Vec<Part>>
             parts.push(Part { at: e.first * sector, size: e.count * sector });
             continue;
         }
-        let mut at = e.first;
-        while parts.len() < MOST_PARTS {
+        let (mut at, mut tables) = (e.first, 0);
+        loop {
+            // every one has a partition, but a damaged chain can lead back to where it was
+            tables += 1;
+            if tables > MOST_PARTS {
+                return Ok(None);
+            }
             let mut data = [0; 512];
             if (at + 1) * sector > disk.size() {
                 return Ok(None);
@@ -273,6 +278,8 @@ mod tests {
             look(&Bytes(disk, 512)).ok().unwrap().0 == Layout::Unknown
         };
         assert!(bad(&|d| put(d, 1500 * 512, 1, 5, 500, 100)));
+        // the same with nothing in it, which would go on for ever
+        assert!(bad(&|d| put(d, 1500 * 512, 0, 5, 500, 100)));
         assert!(bad(&|d| put(d, 0, 0, 7, 100, 1000)));
         assert!(bad(&|d| put(d, 0, 0, 7, 100, 100_000)));
         assert!(bad(&|d| put(d, 0, 1, 0x0F, u32::MAX, 5000)));

@@ -245,6 +245,8 @@ struct Trouble {
     position: Arc<AtomicU64>,
     fault: Mutex<Option<Fault>>,
     stop: Mutex<StopToken>,
+    /// Files that it has asked for besides the first one.
+    volumes: Mutex<Vec<PathBuf>>,
 }
 impl Trouble {
     fn guard(&self, f: impl FnOnce() -> Res<Status>) -> Status {
@@ -404,6 +406,7 @@ impl Opening {
                 return Ok(S_FALSE); // there is none
             }
             let stream = FileStream::make(Volumes::single(&path)?, &o.trouble);
+            lock(&o.trouble.volumes).push(path);
             *out = core::mem::ManuallyDrop::new(stream).0;
             Ok(S_OK)
         })
@@ -630,6 +633,10 @@ impl Drop for Opened {
     }
 }
 impl Opened {
+    /// The files that it lies in, but for the first one.
+    pub fn volumes(&self) -> Vec<PathBuf> {
+        lock(&self.trouble.volumes).clone()
+    }
     /// Unpacks some items; their numbers must be in order.
     pub fn extract(&mut self, items: &[u32], receiver: &mut dyn Receiver, stop: &StopToken) -> Res {
         *lock(&self.trouble.stop) = stop.clone();

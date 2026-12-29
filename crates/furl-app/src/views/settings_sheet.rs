@@ -34,6 +34,8 @@ const PAD: f32 = 16.0;
 const ROLL: f32 = 42.0;
 const ROLL_GAP: f32 = 12.0;
 const BUTTON_GAP: f32 = 16.0;
+const THEME: &str = "Theme";
+const COMPACT: &str = "Compact UI";
 
 /// A sentence in small print.
 struct SmallPrint {
@@ -97,6 +99,7 @@ struct SettingsBody {
     app: Weak<App>,
     cores: i32,
     theme: Rc<Segmented>,
+    compact: Rc<Switch>,
     level: Rc<Segmented>,
     place: Rc<Segmented>,
     folder: Rc<TextField>,
@@ -121,7 +124,8 @@ impl SettingsBody {
             base: Base::new(me),
             app: Rc::downgrade(app),
             cores,
-            theme: Segmented::new("Theme", &["System", "Light", "Dark"]),
+            theme: Segmented::new(THEME, &["System", "Light", "Dark"]),
+            compact: Switch::new(COMPACT, ""),
             level: Segmented::new("Level for new archives", &["Fast", "Balanced", "Maximum"]),
             place: Segmented::new("New archives go", &["Next to the files", "In a folder"]),
             folder: TextField::new("Folder for new archives", "Choose a folder"),
@@ -158,9 +162,16 @@ impl SettingsBody {
         self.add(self.theme.clone()).set_tag("theme");
         self.theme.select(s.theme as usize);
         self.theme.on_change.set_with(when_told(&self.app, |app: &App, &i: &usize| {
-            app.settings.borrow_mut().theme = [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark][i];
-            app.apply_theme();
-            app.save_settings();
+            let compact = app.settings.borrow().compact;
+            app.choose_look(ThemeChoice::ALL[i], compact);
+        }));
+
+        self.add(self.compact.clone()).set_tag("compact");
+        self.compact.set_on(s.compact);
+        self.compact.set_tooltip("Everything is a little smaller in all windows, so that more fits into them");
+        self.compact.on_change.set_with(when_told(&self.app, |app: &App, &on: &bool| {
+            let theme = app.settings.borrow().theme;
+            app.choose_look(theme, on);
         }));
 
         self.add(self.level.clone()).set_tag("default-level");
@@ -331,9 +342,22 @@ impl Widget for SettingsBody {
         let control = |row: Rect, w: &dyn Widget, width: f32| {
             w.place(row.inset_by(PAD, 0.0).cut_right(width, 0.0).middle(width, 32.0));
         };
+        // it may have been chosen in another window
+        let app = self.app();
+        let (theme, compact) = (app.settings.borrow().theme as usize, app.settings.borrow().compact);
+        if self.theme.selected() != theme {
+            self.theme.select(theme);
+        }
+        if self.compact.on() != compact {
+            self.compact.set_on(compact);
+        }
         // Right under the title of the sheet, which says it all.
         p.look = r.cut_top(ROW, GAP);
-        control(p.look, &*self.theme, self.theme.measure(0.0).w);
+        let mut look = p.look.inset_by(PAD, 0.0);
+        let name = |text: &str| self.ui().text().measure(text, Type::Body).w;
+        self.compact.place(look.cut_right(name(COMPACT) + 12.0 + 20.0 + 40.0, 0.0).inset_by(0.0, 4.0));
+        look.cut_left(name(THEME), 14.0);
+        self.theme.place(look.cut_left(self.theme.measure(0.0).w, 0.0).inset_by(0.0, 3.0));
 
         p.titles[0] = r.cut_top(TITLE, 0.0);
         let folder = self.folder_height();
@@ -398,7 +422,7 @@ impl Widget for SettingsBody {
         let rule = |r: Rect, y: f32| c.hline(r.x + PAD, r.right() - PAD, y, c[Tok::Line]);
 
         card(p.look);
-        name(p.look, "Theme");
+        name(p.look, THEME);
         card(p.packing);
         let mut r = p.packing;
         name(r.cut_top(ROW, 0.0), "Level");
@@ -409,7 +433,7 @@ impl Widget for SettingsBody {
         let (used, cores) = (self.threads.get(), self.cores);
         let w = name(r, "Processor use");
         let threads = if used >= cores { format!("all {cores} threads") } else { format!("{used} of {cores} threads") };
-        c.text(rect(r.x + PAD + w + 10.0, r.y, 160.0, r.h), &threads, Type::Row.tabular(), c[Tok::Text2]);
+        c.text(rect(r.x + PAD + w + 10.0, r.y, 160.0 * c.room(), r.h), &threads, Type::Row.tabular(), c[Tok::Text2]);
 
         card(p.explorer);
         rule(p.explorer, p.explorer.y + ROW);

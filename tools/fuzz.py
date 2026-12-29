@@ -1,7 +1,7 @@
-"""The fuzzer with all of its stages side by side, each in a folder of its own: hostile archives, codecs, whole archives, versions, images of drives, other
-formats.
+"""The fuzzer with all of its stages side by side, each in a folder of its own: hostile archives, codecs, whole archives, folders that
+nobody spoils, versions, images of drives, other formats.
 
-    python tools/fuzz.py [--seconds N] [--seed N] [--only attacks,codecs,archives,versions,images,formats] [--guard]
+    python tools/fuzz.py [--seconds N] [--seed N] [--only attacks,codecs,archives,folders,versions,images,formats] [--guard]
 
 Every stage but `attacks`, which takes as long as it takes, runs for so many seconds (40). It holds the lock of tools/benchlock.py meanwhile. For long
 runs, and to repeat a single case, there is `cargo fuzz`; a failure prints the command for that. --guard: every block of memory ends at a page that
@@ -37,7 +37,7 @@ def main():
                     print("\n".join(l[:1500] for l in lines if "FAILED" in l or l.startswith("    fuzz") or "panicked" in l)[:6000] or text[-3000:])
         shutil.rmtree(temp, ignore_errors=True)
         sys.exit(bad != 0)
-    names, seconds, seed, more, rest = "attacks,codecs,archives,versions,images,formats", "40", "1", [], sys.argv[1:]
+    names, seconds, seed, more, rest = "attacks,codecs,archives,folders,versions,images,formats", "40", "1", [], sys.argv[1:]
     while rest:
         word = rest.pop(0)
         if word == "--guard":
@@ -56,7 +56,7 @@ def main():
     if p.returncode:
         sys.exit(p.returncode)
     plan = json.dumps([names.split(","), seconds, seed, more])
-    sys.exit(benchlock.run_alone([sys.executable, os.path.abspath(__file__), "--run", plan], float(seconds) + 300, 40.0))
+    sys.exit(benchlock.run_alone([sys.executable, os.path.abspath(__file__), "--run", plan], float(seconds) + 300, 40.0, False))
 
 
 main()

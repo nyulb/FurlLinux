@@ -164,28 +164,29 @@ pub fn leave_to_copies(raw: RawBytes, photos: &mut Vec<Photo>, found: &mut Repea
     let mut more: Vec<Repeat> = Vec::new();
     let Repeats { taken, left } = &*found;
     photos.retain(|x| {
-        // the parts of copies that lie in [a, b)
-        let within = |list: &'_ [Repeat], a: u64, b: u64| -> Vec<Repeat> {
+        // the parts of copies that lie in [a, b), if they have at least so many bytes there
+        let within = |list: &'_ [Repeat], a: u64, b: u64, least: u64| -> Vec<Repeat> {
             let first = list.partition_point(|c| c.end() <= a);
             let mut out: Vec<Repeat> = Vec::new();
             let mut at = a;
             for c in list[first..].iter().take_while(|c| c.to < b) {
                 let (to, end) = (c.to.max(at), c.end().min(b));
-                if end >= to + LEAST_COPY {
+                if end >= to + least {
                     out.add(Repeat { to, from: c.from + (to - c.to) as i64, size: end - to });
                     at = end;
                 }
             }
             out
         };
-        let own = within(taken, x.at, x.end());
+        // Every byte counts here: where a copy only reaches a little into the photo, nobody else may copy to either.
+        let own = within(taken, x.at, x.end(), 1);
         if own.first().is_some_and(|c| c.size == x.size) {
             return true; // it is a copy as a whole
         }
         let begin = more.len();
         let mut at = x.at;
         for next in own.iter().map(|c| (c.to, c.end())).chain([(x.end(), x.end())]) {
-            more.add_each(within(left, at, next.0));
+            more.add_each(within(left, at, next.0, LEAST_COPY));
             at = next.1;
         }
         let new = &more[begin..];
@@ -282,10 +283,67 @@ mod tests {
             after(&[(62_000, 1000), (64_000, 1000)], &[(60_000, 9000)]),
             (vec![70_000], vec![(60_000, 2000), (62_000, 1000), (63_000, 1000), (64_000, 1000), (65_000, 4000)])
         );
+        // also if it only reaches a few bytes into the photo, at either end
+        assert_eq!(
+            after(&[(59_000, 1012), (69_992, 1000)], &[(59_500, 11_000)]),
+            (vec![70_000], vec![(59_000, 1012), (60_012, 9980), (69_992, 1000)])
+        );
         // as a whole
         assert_eq!(after(&[(59_000, 11_500)], &[]), (vec![60_000, 70_000], vec![(59_000, 11_500)]));
         // what follows stays in step
         assert_eq!(after(&[], &[(61_001, 6003)]), (vec![70_000], vec![(61_001, 6000)]));
+    }
+    /// Any copies with ends near those of photos: no byte is copied twice, or nobody can open the archive, and no photo stays that has lost a part.
+    #[test]
+    fn nothing_is_copied_twice() {
+        const BACK: u64 = 90_000;
+        let bytes: Vec<u8> =
+            (0..200_000u32).map(|i| ((i % BACK as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8).collect();
+        let raw = RawBytes::new(bytes.as_ptr(), bytes.len());
+        let mut state = 1u64;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+            (state >> 33) % n
+        };
+        let mut met = 0;
+        for round in 0..20_000 {
+            let (mut photos, mut at) = (Vec::new(), 92_000 + below(4000));
+            for _ in 0..1 + below(4) {
+                let size = 1024 + below(12_000);
+                photos.push(Photo { at, size, head: Default::default(), part: Default::default(), scans: None });
+                at += size + below(2) * below(900);
+            }
+            let borders: Vec<u64> = photos.iter().flat_map(|x| [x.at, x.end()]).collect();
+            // `find` takes nothing shorter than that, and only what it leaves may lie one over the other
+            let mut some = |most: u64, least: u64, apart: bool| {
+                let mut out: Vec<Repeat> = Vec::new();
+                for _ in 0..below(most + 1) {
+                    let mut place = || match below(4) {
+                        0 => 91_000 + below(80_000),
+                        _ => borders[below(borders.len() as u64) as usize] + below(140) - 70,
+                    };
+                    let (a, b) = (place(), place());
+                    let (to, end) = (a.min(b), a.max(b).max(a.min(b) + least));
+                    if !apart || out.iter().all(|c| end <= c.to || c.end() <= to) {
+                        out.push(Repeat { to, from: (to - BACK) as i64, size: end - to });
+                    }
+                }
+                out.sort_unstable_by_key(|c| c.to);
+                out
+            };
+            let mut found = Repeats { taken: some(5, 125, true), left: some(6, 1, false) };
+            let before = found.taken.len();
+            leave_to_copies(raw, &mut photos, &mut found, &[]);
+            keep_whole(&mut found.taken, &photos);
+            met += usize::from(found.taken.len() > before);
+            assert!(found.taken.windows(2).all(|x| x[0].end() <= x[1].to), "round {round}: {:?}", found.taken);
+            for x in &photos {
+                let whole = |c: &Repeat| c.to <= x.at && x.end() <= c.end();
+                let apart = |c: &Repeat| c.end() <= x.at || x.end() <= c.to;
+                assert!(found.taken.iter().all(|c| whole(c) || apart(c)), "round {round}: a photo has lost a part");
+            }
+        }
+        assert!(met > 2000, "only {met} rounds have new copies");
     }
     #[test]
     #[should_panic(expected = "is no copy")]

@@ -1,21 +1,22 @@
 //! The small type ramp, and how a line of text is set.
 use super::text::{TextEngine, UNLIMITED};
 
+/// The numbers are sizes, the second ones those of the compact look.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Type {
-    /// 56 light: the percentage of a running job.
+    /// 56 or 46, light: the percentage of a running job.
     Huge,
-    /// 28 semibold: view titles.
+    /// 28 or 23, semibold: view titles.
     Title,
-    /// 18 semibold
+    /// 18 or 16, semibold
     Heading,
-    /// 14
+    /// 14 or 13
     Body,
     BodyStrong,
-    /// 13: list rows and buttons.
+    /// 13 or 12: list rows and buttons.
     Row,
     RowStrong,
-    /// 12
+    /// 12 or 11
     Caption,
     CaptionStrong,
 }

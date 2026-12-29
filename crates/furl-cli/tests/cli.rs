@@ -6,7 +6,7 @@ use std::process::Command;
 
 use furl_engine::archive::other::crc32;
 use furl_tests::handmade::{Member, member, zip};
-use furl_tests::{Scratch, files_in, in_old_letters, make, save};
+use furl_tests::{Content, Kind, Scratch, files_in, in_old_letters, load, make, save};
 
 /// Exit code, output, complaints.
 fn furl(folder: &Path, args: &[impl AsRef<OsStr>]) -> (i32, String, String) {
@@ -27,7 +27,8 @@ fn everyday_use() {
             continue;
         }
         let run = |args: &[&str]| furl(s.path(), args);
-        assert_eq!(run(&["a", name, "in"]).0, 0, "{name}: create");
+        let (code, _, complaint) = run(&["a", name, "in"]);
+        assert_eq!(code, 0, "{name}: create: {complaint}");
         assert_eq!(run(&["a", name, "more.txt", "-q"]), (0, String::new(), String::new()), "{name}: add");
         let (code, list, _) = run(&["l", name]);
         assert_eq!(code, 0, "{name}: list");
@@ -59,11 +60,117 @@ fn exit_codes() {
     assert_eq!(help.1.contains("-sfx"), cfg!(windows), "{}", help.1);
     assert_eq!(run(&["fold", "a.furl"]).0, 2, "a command that does not exist");
     assert_eq!(run(&["a", "a.furl", "--wrong"]).0, 2, "an option that does not exist");
+    assert_eq!(run(&["a", "a.furl", "Cargo.toml", "-t", "many"]).0, 2, "a number that is none");
     let (code, out, complaint) = run(&["t", "missing.furl"]);
     assert!(code == 1 && out.is_empty() && complaint.contains("missing.furl"), "{code}, {out}, {complaint}");
     save(s.join("bad.furl"), "this is no archive");
     assert_eq!(run(&["t", "bad.furl"]).0, 1);
     assert_eq!(run(&["a", "a.furl", "missing.txt"]).0, 1);
+}
+
+/// `-p` protects what it is given for, or nothing happens at all.
+#[test]
+fn passwords() {
+    let s = Scratch::new("cli-passwords");
+    let run = |args: &[&str]| furl(s.path(), args);
+    save(s.join("letter.txt"), "a letter");
+    save(s.join("in/one.txt"), "one");
+    assert_eq!(run(&["a", "plain.furl", "in"]).0, 0);
+    let before = load(s.join("plain.furl"));
+    for command in ["a", "s"] {
+        let (code, out, complaint) = run(&[command, "plain.furl", "letter.txt", "-p", "secret"]);
+        assert!(code == 1 && out.is_empty() && complaint.contains("has no password"), "{command}: {out}{complaint}");
+        assert!(load(s.join("plain.furl")) == before, "{command}: it was changed");
+        assert_eq!(run(&[command, "locked.furl", "letter.txt", "-p", "secret"]).0, 0, "{command}");
+        assert_eq!(run(&["t", "locked.furl"]).0, 1, "{command}: anybody can open it");
+        assert_eq!(run(&[command, "locked.furl", "in", "-p", "secret"]).0, 0, "{command}: once more");
+        assert_eq!(run(&["x", "locked.furl", "-o", command, "-p", "secret"]).0, 0, "{command}");
+        assert_eq!(load(s.join(command).join("in/one.txt")), b"one", "{command}");
+        std::fs::remove_file(s.join("locked.furl")).unwrap();
+    }
+    // a script whose variable has nothing in it
+    for args in [
+        &["a", "new.furl", "in", "-p", ""][..],
+        &["s", "new.furl", "in", "-p", ""],
+        &["m", "new.furl", "disk.img", "-p", ""],
+        &["add", "-p", "", "plain.furl", "in"],
+    ] {
+        let (code, _, complaint) = run(args);
+        assert!(code == 2 && complaint.contains("is empty"), "{args:?}: {code}, {complaint}");
+    }
+    assert!(!s.join("new.furl").exists() && load(s.join("plain.furl")) == before);
+    // whoever only opens one takes nothing for safe
+    for password in ["", "superfluous"] {
+        assert_eq!(run(&["t", "plain.furl", "-p", password]).0, 0, "{password:?}");
+    }
+}
+
+/// Several programs add something to the same archive, or make it, at the same moment. What one of them says it has done is there afterwards, and whoever was refused says so.
+#[test]
+fn several_at_the_same_moment() {
+    let s = Scratch::new("cli-moment");
+    for i in 0..6 {
+        save(s.join(format!("{i}.txt")), format!("this is {i}"));
+    }
+    let (mut refused, rounds) = (0, furl_tests::or_long(15, 150));
+    for round in 0..rounds {
+        let archive = format!("{round}.furl");
+        let is_there = round % 3 != 0;
+        if is_there {
+            assert_eq!(furl(s.path(), &["a", &archive, "0.txt"]).0, 0);
+        }
+        // somebody who has it open does not matter
+        let reader = (round % 3 == 2).then(|| furl_engine::open(&s.join(&archive), "", &Default::default()).unwrap());
+        let start = |i: usize| {
+            let mut program = Command::new(env!("CARGO_BIN_EXE_furl"));
+            program.args(["a", &archive, &format!("{i}.txt"), "-q"]).current_dir(s.path());
+            program.stderr(std::process::Stdio::piped()).spawn().unwrap()
+        };
+        let all: Vec<_> = (1..6).map(|i| (i, start(i))).collect();
+        let mut want = std::collections::BTreeSet::from_iter(is_there.then_some(0));
+        for (i, program) in all {
+            let done = program.wait_with_output().unwrap();
+            let complaint = String::from_utf8(done.stderr).unwrap();
+            match done.status.code().unwrap() {
+                0 => _ = want.insert(i),
+                code => {
+                    let why = ["is open in another program", "in the meantime"];
+                    assert!(code == 1 && why.iter().any(|x| complaint.contains(x)), "{code}: {complaint}");
+                    refused += 1;
+                }
+            }
+        }
+        if let Some(a) = reader {
+            assert_eq!(
+                (a.entries().len(), a.read(0, 100).unwrap()),
+                (1, b"this is 0".to_vec()),
+                "{round}: reading goes on"
+            );
+        }
+        let to = s.fresh();
+        assert_eq!(furl(s.path(), &["x", &archive, "-o", to.to_str().unwrap()]).0, 0);
+        let there: Vec<String> = files_in(&to).into_keys().collect();
+        let want: Vec<String> = want.iter().map(|i| format!("{i}.txt")).collect();
+        assert_eq!(there, want, "round {round}: something is gone, or there although it was refused");
+    }
+    assert!(refused != 0, "nobody came in anybody's way, so this says nothing");
+}
+
+/// Nobody can be asked here, as in a script. Then only -y replaces what is there.
+#[test]
+fn files_that_are_there_already() {
+    let s = Scratch::new("cli-there");
+    let run = |args: &[&str]| furl(s.path(), args);
+    save(s.join("a.txt"), "packed");
+    assert_eq!(run(&["a", "a.furl", "a.txt"]).0, 0);
+    let mine = s.join("out/a.txt");
+    for (more, code, stays) in [(&[][..], 1, true), (&["-q"], 1, true), (&["-s"], 0, true), (&["-y"], 0, false)] {
+        save(&mine, "mine");
+        let (c, _, complaint) = run(&[&["x", "a.furl", "-o", "out"][..], more].concat());
+        assert_eq!((c, complaint.contains("-y")), (code, code == 1), "{more:?}: {complaint}");
+        assert_eq!(load(&mine), if stays { &b"mine"[..] } else { b"packed" }, "{more:?}");
+    }
+    assert_eq!(run(&["x", "a.furl", "-o", "fresh"]).0, 0, "nothing in the way");
 }
 
 /// The real `Furl.sfx`, if it lies beside the program: `build.ps1` and the tests on GitHub put it there.
@@ -208,13 +315,369 @@ fn snapshots() {
     assert!(run(&["l", "plain.furl", "-v", "1"]).1.contains("in/three.txt"));
 }
 
+/// A source that is not there, like a drive that is not plugged in, is no reason to forget what it had. Found by the audit of 1.5.1, where `--keep 1` left
+/// nothing.
+#[test]
+fn a_source_that_is_missing() {
+    let s = Scratch::new("cli-missing");
+    let run = |args: &[&str]| furl(s.path(), args);
+    let latest = || {
+        let to = s.fresh();
+        assert_eq!(run(&["x", "h.furl", "-o", to.to_str().unwrap()]).0, 0);
+        files_in(&to).into_iter().map(|(name, data)| (name, String::from_utf8(data).unwrap())).collect::<Vec<_>>()
+    };
+    let is = |have: Vec<(String, String)>, want: &[(&str, &str)]| {
+        let want: Vec<_> = want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(have, want);
+    };
+    save(s.join("data/deep/main.txt"), "the last good copy");
+    save(s.join("notes.txt"), "notes");
+    assert_eq!(run(&["s", "h.furl", "data", "notes.txt"]).0, 0);
+    std::fs::rename(s.join("data"), s.join("offline")).unwrap();
+    save(s.join("notes.txt"), "new notes");
+    let (code, _, complaint) = run(&["s", "h.furl", "data", "notes.txt", "--keep", "1"]);
+    assert!(
+        code == 1 && complaint.contains("skipped: data") && complaint.contains("all versions are kept"),
+        "{complaint}"
+    );
+    is(latest(), &[("data/deep/main.txt", "the last good copy"), ("notes.txt", "new notes")]);
+    assert_eq!(run(&["l", "h.furl", "-v", "1"]).0, 0, "the version before has been forgotten");
+    // all of it missing
+    std::fs::remove_file(s.join("notes.txt")).unwrap();
+    assert_eq!(run(&["s", "h.furl", "data", "notes.txt", "--keep", "1"]).0, 1);
+    is(latest(), &[("data/deep/main.txt", "the last good copy"), ("notes.txt", "new notes")]);
+    // it is there again, and what has been deleted in it is gone; then old versions go as usual
+    std::fs::rename(s.join("offline"), s.join("data")).unwrap();
+    std::fs::remove_dir_all(s.join("data/deep")).unwrap();
+    save(s.join("data/other.txt"), "other");
+    save(s.join("notes.txt"), "newer");
+    let (code, out, complaint) = run(&["s", "h.furl", "data", "notes.txt", "--keep", "1"]);
+    assert!(code == 0 && out.contains("1 versions left"), "{out}{complaint}");
+    is(latest(), &[("data/other.txt", "other"), ("notes.txt", "newer")]);
+    // who no longer names something wants it gone
+    assert_eq!(run(&["s", "h.furl", "notes.txt"]).0, 0);
+    is(latest(), &[("notes.txt", "newer")]);
+}
+
+/// An ordinary archive already has a good copy when it begins keeping versions.
+#[test]
+fn first_snapshot_with_a_missing_input() {
+    let s = Scratch::new("cli-convert-missing");
+    let run = |args: &[&str]| furl(s.path(), args);
+    save(s.join("data/deep/a"), "original");
+    assert_eq!(run(&["a", "h.furl", "data"]).0, 0);
+    std::fs::rename(s.join("data"), s.join("away")).unwrap();
+    assert_eq!(run(&["s", "h.furl", "data", "--keep", "1"]).0, 1);
+    for version in ["1", "2"] {
+        assert_eq!(run(&["x", "h.furl", "-v", version, "-o", version]).0, 0);
+        assert_eq!(files_in(&s.join(version)), furl_tests::files([("data/deep/a", "original")]));
+    }
+}
+
+/// The best match for the rest of a snapshot may be older than the last good copy of a locked folder.
+#[cfg(windows)]
+#[test]
+fn snapshots_with_locked_children() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    let s = Scratch::new("cli-locked");
+    let run = |args: &[&str]| furl(s.path(), args);
+    let note = "src/notes/data.txt";
+    let other = "src/other.txt";
+    for (first, locked, prior, expected) in [("a", note, "1", "original"), ("s", "src/notes", "2", "latest")] {
+        let archive = &format!("{first}.furl");
+        save(s.join(other), "other");
+        save(s.join(note), "original");
+        assert_eq!(run(&[first, archive, "src"]).0, 0);
+        if first == "s" {
+            std::fs::remove_file(s.join(other)).unwrap();
+            save(s.join(note), "latest");
+            assert_eq!(run(&["s", archive, "src"]).0, 0);
+            save(s.join(other), "other");
+        }
+        let lock = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(s.join(locked))
+            .unwrap();
+        let (code, _, complaint) = run(&["s", archive, "src", "--read-all", "--keep", "1"]);
+        drop(lock);
+        assert_eq!(code, 1, "{complaint}");
+        let to = s.fresh();
+        assert_eq!(run(&["x", archive, "-o", to.to_str().unwrap()]).0, 0);
+        assert_eq!(files_in(&to), furl_tests::files([(note, expected), (other, "other")]), "{locked}");
+        assert!(complaint.contains("all versions are kept"), "{complaint}");
+        let to = s.fresh();
+        assert_eq!(run(&["x", archive, "-v", prior, "-o", to.to_str().unwrap()]).0, 0);
+        assert_eq!(load(to.join(note)), expected.as_bytes());
+        assert_eq!(run(&["s", archive, "src", "--keep", "1"]).0, 0);
+        assert_eq!(run(&["v", archive]).1.lines().count(), 2);
+        assert_eq!(run(&["t", archive]).0, 0);
+    }
+}
+
+/// What a link leads to can be on a drive that is not plugged in: then the last good copy stays, and so do the versions before. A link that has never led
+/// anywhere, or a file that nobody could ever read, must not keep old versions for ever.
+#[test]
+fn versions_and_links_to_nothing() {
+    use furl_tests::system::{keep_away_from, link_to};
+    let s = Scratch::new("cli-dead-links");
+    let run = |args: &[&str]| furl(s.path(), args);
+    let versions = |archive: &str| run(&["v", archive]).1.lines().count() - 1;
+    save(s.join("drive/file"), "a file");
+    save(s.join("drive/folder/deep/more"), "in a folder");
+    save(s.join("in/own"), "own");
+    if furl_engine::archive::io::HAS_LINKS || !link_to(&s.join("drive/file"), &s.join("in/to a file")) {
+        return println!("Links go into archives as links here, or nobody may make any");
+    }
+    assert!(link_to(&s.join("drive/folder"), &s.join("in/to a folder")));
+    let all = [("in/own", "own"), ("in/to a file", "a file"), ("in/to a folder/deep/more", "in a folder")];
+    assert_eq!(run(&["s", "h.furl", "in"]).0, 0);
+    std::fs::rename(s.join("drive"), s.join("unplugged")).unwrap();
+    for (archive, left, want) in [("h.furl", 3, &all[..]), ("new.furl", 1, &all[..1])] {
+        for _ in 0..2 {
+            let (code, _, complaint) = run(&["s", archive, "in", "--keep", "1"]);
+            let told = complaint.matches("What this link leads to was not found.").count();
+            assert_eq!((code, told), (1, 2), "{complaint}");
+            assert_eq!(complaint.contains("all versions are kept"), archive == "h.furl", "{complaint}");
+            let to = s.fresh();
+            assert_eq!(run(&["x", archive, "-o", to.to_str().unwrap()]).0, 0);
+            assert_eq!(files_in(&to), furl_tests::files(want.iter().copied()), "{archive}");
+        }
+        assert_eq!(versions(archive), left, "{archive}");
+    }
+    // it is there again
+    std::fs::rename(s.join("unplugged"), s.join("drive")).unwrap();
+    assert_eq!((run(&["s", "h.furl", "in", "--keep", "1"]).0, versions("h.furl")), (0, 1));
+    // one that somebody has made lead back does not have what it had, and that is no gap
+    std::fs::remove_dir(s.join("in/to a folder")).unwrap();
+    assert!(link_to(s.path(), &s.join("in/to a folder")));
+    let (code, _, complaint) = run(&["s", "h.furl", "in", "--keep", "1"]);
+    assert!(code == 1 && complaint.contains("leads back to a folder that it lies in"), "{complaint}");
+    let to = s.fresh();
+    assert_eq!(run(&["x", "h.furl", "-o", to.to_str().unwrap()]).0, 0);
+    assert_eq!((files_in(&to), versions("h.furl")), (furl_tests::files(all[..2].iter().copied()), 1));
+    std::fs::remove_dir(s.join("in/to a folder")).unwrap();
+    // one that somebody else has always had open, until it could be read once
+    save(s.join("in/locked"), "locked");
+    for (is_known, left) in [(false, 1), (true, 2)] {
+        if is_known {
+            assert_eq!(run(&["s", "h.furl", "in", "--keep", "1"]).0, 0);
+        }
+        let Some(_lock) = keep_away_from(&s.join("in/locked")) else { return };
+        let (code, _, complaint) = run(&["s", "h.furl", "in", "--read-all", "--keep", "1"]);
+        assert!(code == 1 && complaint.contains("skipped: in\\locked"), "{complaint}");
+        assert_eq!((complaint.contains("all versions are kept"), versions("h.furl")), (is_known, left), "{complaint}");
+    }
+}
+
+/// The whole program lets others go first, and makes the same archive.
+#[test]
+fn in_the_background() {
+    let s = Scratch::new("cli-background");
+    save(s.join("in/much"), Content::new("background").make(Kind::Code, 30_000_000));
+    let archive = |name: &str, options: &[&str]| {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_furl"));
+        furl_tests::system::at_usual_priority(&mut program);
+        let mut running =
+            program.args(["a", name, "in", "-3", "-q"]).args(options).current_dir(s.path()).spawn().unwrap();
+        let mut gave_way = false;
+        let code = loop {
+            gave_way |= furl_tests::system::lets_others_go_first(&running);
+            if let Some(code) = running.try_wait().unwrap() {
+                break code;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(code.success());
+        gave_way
+    };
+    let usual = archive("a.furl", &[]);
+    assert!(archive("b.furl", &["--background"]));
+    // on Linux nobody can get back what whoever has started this test has given away
+    assert!(!usual || cfg!(not(windows)), "without being asked");
+    for name in ["a.furl", "b.furl"] {
+        let to = s.fresh();
+        assert_eq!(furl(s.path(), &["x", name, "-o", to.to_str().unwrap(), "--background"]).0, 0);
+        assert!(files_in(&to.join("in")) == files_in(&s.join("in")), "{name}");
+    }
+}
+
+/// Whoever passes on a folder may not know what links in there lead to. So Furl says so, and can leave them out.
+#[test]
+fn links_that_lead_outside() {
+    use furl_tests::system::link_to;
+    let s = Scratch::new("cli-outside");
+    let run = |args: &[&str]| furl(s.path(), args);
+    save(s.join("private/letter"), "a letter");
+    save(s.join("in/own"), "own");
+    if furl_engine::archive::io::HAS_LINKS {
+        // links are links there, and nothing comes along; scripts can say the same everywhere
+        assert_eq!(run(&["a", "a.furl", "in", "--links-outside", "skip"]).0, 0);
+        assert!(!run(&["help"]).1.contains("--links-outside"));
+        return;
+    }
+    if !link_to(&s.join("private/letter"), &s.join("in/letter")) {
+        return println!("Nobody may make any links");
+    }
+    assert!(run(&["help"]).1.contains("--links-outside"));
+    for command in ["a", "s"] {
+        let new = |options: &[&str]| {
+            _ = std::fs::remove_file(s.join("a.furl"));
+            let (code, said, complaint) = run(&[&[command, "a.furl", "in"], options].concat());
+            assert!(complaint.is_empty() || code != 0, "{complaint}");
+            (code, said, complaint, s.join("a.furl").exists() && run(&["l", "a.furl"]).1.contains("letter"))
+        };
+        for (options, is_in, says) in [
+            (&[][..], true, "1 link leads out of what was named here (in\\letter). What is there was packed as well."),
+            (&["--links-outside", "follow"], true, ""),
+            (&["--links-outside", "skip"], false, "left out: in\\letter: a link to "),
+            (&["-q"], true, ""),
+            (&["--links-outside", "skip", "-q"], false, ""),
+        ] {
+            let (code, said, _, packed) = new(options);
+            assert_eq!((code, packed), (0, is_in), "{command} {options:?}: {said}");
+            assert_eq!(said.contains("link"), !says.is_empty(), "{command} {options:?}: {said}");
+            assert!(said.contains(says), "{command} {options:?}: {said}");
+        }
+        for (value, says) in [("ask", "only for a terminal"), ("no", "needs follow, skip or ask")] {
+            let (code, _, complaint, _) = new(&["--links-outside", value]);
+            assert!(code == 2 && complaint.contains(says) && !s.join("a.furl").exists(), "{complaint}");
+        }
+    }
+    // several
+    assert!(link_to(&s.join("private"), &s.join("in/more")));
+    let said = run(&["a", "b.furl", "in"]).1;
+    assert!(said.contains("2 links lead out of what was named here (such as in\\letter)."), "{said}");
+    let said = run(&["a", "c.furl", "in", "--links-outside", "skip"]).1;
+    assert_eq!(said.matches("left out: ").count(), 2, "{said}");
+}
+
+#[test]
+fn a_copy_beside_a_locked_file() {
+    let s = Scratch::new("cli-locked-copy");
+    let run = |args: &[&str]| furl(s.path(), args);
+    let bytes = vec![42; 3000];
+    save(s.join("src/first"), &bytes);
+    assert_eq!(run(&["s", "h.furl", "src"]).0, 0);
+    save(s.join("src/second"), &bytes);
+    let Some(_locked) = furl_tests::system::keep_away_from(&s.join("src/first")) else { return };
+    let (code, _, complaint) = run(&["s", "h.furl", "src", "--read-all", "--keep", "1"]);
+    assert!(code == 1 && complaint.contains("all versions are kept"), "{complaint}");
+    assert_eq!(run(&["x", "h.furl", "-o", "out"]).0, 0);
+    assert_eq!(files_in(&s.join("out")), furl_tests::files([("src/first", &bytes), ("src/second", &bytes)]));
+}
+
+/// Names from an old version say nothing about the latest one, which is what deleting changes.
+#[test]
+fn versions_can_only_be_read() {
+    let s = Scratch::new("cli-read-only");
+    let run = |args: &[&str]| furl(s.path(), args);
+    save(s.join("in/first.txt"), "1");
+    assert_eq!(run(&["s", "h.furl", "in"]).0, 0);
+    std::fs::rename(s.join("in/first.txt"), s.join("in/second.txt")).unwrap();
+    assert_eq!(run(&["s", "h.furl", "in"]).0, 0);
+    let before = load(s.join("h.furl"));
+    for args in [
+        &["d", "h.furl", "in"][..],
+        &["a", "h.furl", "in"],
+        &["s", "h.furl", "in"],
+        &["f", "h.furl", "2"],
+        &["v", "h.furl"],
+    ] {
+        let (code, _, complaint) = run(&[args, &["-v", "1"]].concat());
+        assert!(code == 2 && complaint.contains("-v is only for"), "{args:?}: {code}, {complaint}");
+        assert!(load(s.join("h.furl")) == before, "{args:?} has changed the archive");
+    }
+    for command in ["x", "l", "t", "i"] {
+        assert_eq!(run(&[command, "h.furl", "-v", "1"]).0, 0, "{command}");
+    }
+}
+
+/// Whether a file was named or found in a folder makes no difference.
+#[test]
+fn what_is_left_out() {
+    let s = Scratch::new("cli-exclude");
+    let run = |args: &[&str]| furl(s.path(), args);
+    for name in ["root.tmp", "keep.txt", "sub/child.tmp", "sub/keep.txt", "build/out.txt"] {
+        save(s.join(name), name);
+    }
+    let all = ["root.tmp", "keep.txt", "sub", "build", "-x", "*.tmp", "-x", "build"];
+    for (command, archive) in [("a", "a.furl"), ("a", "a.zip"), ("s", "h.furl")] {
+        assert_eq!(run(&[&[command, archive][..], &all].concat()).0, 0, "{archive}");
+        let to = s.fresh();
+        assert_eq!(run(&["x", archive, "-o", to.to_str().unwrap()]).0, 0, "{archive}");
+        assert_eq!(files_in(&to).into_keys().collect::<Vec<_>>(), ["keep.txt", "sub/keep.txt"], "{archive}");
+    }
+}
+
+/// Windows lets these names stand side by side even though Unicode lowercases both to the same thing.
+#[test]
+fn distinct_names_stay_distinct() {
+    let s = Scratch::new("cli-distinct");
+    let run = |args: &[&str]| furl(s.path(), args);
+    let (one, two) = ("Maße.txt", "Maẞe.txt");
+    save(s.join(one), "one");
+    save(s.join(two), "two");
+    assert_eq!(run(&["a", "both.furl", one, two]).0, 0);
+    assert_eq!(run(&["x", "both.furl", one, "-o", "first"]).0, 0);
+    assert_eq!(files_in(&s.join("first")), furl_tests::files([(one, "one")]));
+    assert_eq!(run(&["d", "both.furl", one]).0, 0);
+    assert_eq!(run(&["a", "some.zip", one, two, "-x", "M*ße.txt"]).0, 0);
+    for archive in ["both.furl", "some.zip"] {
+        let to = s.fresh();
+        assert_eq!(run(&["x", archive, "-o", to.to_str().unwrap()]).0, 0);
+        assert_eq!(files_in(&to), furl_tests::files([(two, "two")]));
+    }
+}
+
+#[test]
+fn folders_without_entries() {
+    let s = Scratch::new("cli-implicit");
+    let run = |args: &[&str]| furl(s.path(), args);
+    let docs = if cfg!(windows) { "docs" } else { "Docs" };
+    let contents = [("Docs/a", "one"), ("Docs/sub/b", "two"), ("Docs2/c", "three"), ("other", "four")];
+    let members = contents.map(|(name, data)| member(name, data));
+    save(s.join("tree.zip"), zip(&members));
+    assert_eq!(run(&["x", "tree.zip", docs, "-o", "first"]).0, 0);
+    assert_eq!(files_in(&s.join("first")), furl_tests::files(contents[..2].iter().copied()));
+    assert_eq!(run(&["d", "tree.zip", "Doc"]).0, 1);
+    assert_eq!(run(&["d", "tree.zip", "Docs/"]).0, 0);
+    assert_eq!(run(&["x", "tree.zip", "-o", "left"]).0, 0);
+    assert_eq!(files_in(&s.join("left")), furl_tests::files(contents[2..].iter().copied()));
+}
+
+#[test]
+fn a_file_in_place_of_a_folder() {
+    let s = Scratch::new("cli-file-in-the-way");
+    let run = |args: &[&str]| furl(s.path(), args);
+    std::fs::create_dir(s.join("photos")).unwrap();
+    let folder = s.join("photos");
+    furl_engine::archive::io::set_folder_times(&folder, 132_444_736_000_000_000).unwrap();
+    #[cfg(windows)]
+    furl_tests::system::set_attributes(&folder, true, false);
+    save(s.join("out/photos"), "mine");
+    let before = furl_tests::look(&s.join("out"));
+    for name in ["work.furl", "work.zip"] {
+        assert_eq!(run(&["a", name, "photos"]).0, 0);
+        let (code, _, complaint) = run(&["x", name, "-s", "-o", "out"]);
+        assert_eq!(furl_tests::look(&s.join("out")), before);
+        assert!(code == 1 && complaint.contains("photos"), "{complaint}");
+        assert_eq!(run(&["x", name, "-o", "out/photos"]).0, 1);
+    }
+}
+
 /// Images of disks that lie in files. Real drives are for people.
 #[test]
 fn images() {
     let s = Scratch::new("cli-images");
     let run = |args: &[&str]| furl(s.path(), args);
-    let volumes = concat!(env!("CARGO_MANIFEST_DIR"), "/../furl-tests/tests/images/volumes.furl");
-    assert_eq!(run(&["x", volumes]).0, 0);
+    // the program runs in another folder
+    let volumes = std::path::absolute(concat!(env!("CARGO_MANIFEST_DIR"), "/../furl-tests/tests/images/volumes.furl"));
+    let (code, _, complaint) = run(&["x", volumes.unwrap().to_str().unwrap()]);
+    assert_eq!(code, 0, "{complaint}");
     let (code, out, _) = run(&["m", "backup", "small clusters.img", "large sectors.img"]);
     assert!(code == 0 && out.contains("small clusters.vhdx: 6.29 MB, of which 2."), "{out}");
     assert!(out.contains("pagefile.sys (358.4 KB)") && out.contains("backup.furl: version 1: 2 files"), "{out}");
@@ -229,6 +692,7 @@ fn images() {
         (&["m", "backup.furl", "folder"], 1),
         (&["m", "backup.furl", "missing.vhdx"], 1),
         (&["m", "backup.zip", "large sectors.img"], 1),
+        (&["m", "backup.furl", "large sectors.img", "-p", "secret"], 1), // it has no password
     ] {
         assert_eq!(run(args).0, code, "{args:?}");
     }

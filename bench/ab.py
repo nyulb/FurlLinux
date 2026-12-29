@@ -3,14 +3,15 @@ even on a PC that has other things to do, where one after the other would not.
 
     python bench/ab.py a|x RUNS INPUT[,INPUT...] "target\\release\\furl.exe -2" "old\\furl.exe -2 NAME=VALUE" "zstd.exe -T0" ...
 
-a packs, x unpacks what each program has packed before. NAME=VALUE goes to the environment. Shows size, wall time (best, lower quarter,
-middle) and processor time (middle). Inputs are single files. --keep-order: do not change who begins.
+a packs, x unpacks what each program has packed before, and looks once whether it is right. NAME=VALUE goes to the environment. Shows size, wall time (best, lower quarter,
+middle) and processor time (middle). Inputs are files, or folders unless zstd takes part. --keep-order: do not change who begins.
 """
 import ctypes, os, shutil, subprocess, sys, tempfile, time
 from ctypes import wintypes
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
 import benchlock
+from alike import same
 
 k = ctypes.WinDLL("kernel32")
 k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.c_void_p] * 4
@@ -55,15 +56,18 @@ def main():
             def restore(i):
                 _, exe, _, settings = programs[i]
                 archive, folder = os.path.join(work, f"{i}.arc"), os.path.join(work, "out")
-                if os.path.exists(os.path.join(folder, name)):
-                    os.remove(os.path.join(folder, name))
-                os.makedirs(folder, exist_ok=True)
+                shutil.rmtree(folder, ignore_errors=True)
+                os.makedirs(folder)
                 zstd = "zstd" in os.path.basename(exe)
                 command = ([exe, "-q", "-f", "-d", archive, "-o", os.path.join(folder, name)] if zstd else
                            [exe, "x", "-q", "-y", "-o", folder, archive])
                 return run(command, settings)
 
             sizes = [pack(i)[1] for i in range(len(programs))]
+            for i in range(len(programs) if unpack else 0):
+                restore(i)
+                if not same(source, os.path.join(work, "out", name)):
+                    sys.exit(f"{programs[i][0]}: what was unpacked differs from {source}")
             results = [[] for _ in programs]
             for turn in range(runs):
                 for i in range(len(programs)):

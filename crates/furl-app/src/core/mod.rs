@@ -6,4 +6,5 @@ pub mod job;
 pub mod names;
 pub mod scan;
 pub mod settings;
+pub mod usage;
 pub mod worker;

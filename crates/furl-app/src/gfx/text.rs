@@ -8,8 +8,10 @@ use std::rc::Rc;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::{BOOL, PCWSTR, Result, w};
 
+use super::density;
 use super::icons::Icon;
 pub use super::style::{Align, TextStyle, Type};
+use crate::EXTRACTOR;
 use crate::base::geom::{Size, size};
 
 struct Face {
@@ -17,25 +19,26 @@ struct Face {
     fallback: PCWSTR,
     weight: DWRITE_FONT_WEIGHT,
     size: f32,
+    compact: f32,
 }
 const RAMP: [Face; Type::COUNT] = {
     const DISPLAY: PCWSTR = w!("Segoe UI Variable Display");
     const TEXT: PCWSTR = w!("Segoe UI Variable Text");
     const SMALL: PCWSTR = w!("Segoe UI Variable Small");
     const PLAIN: PCWSTR = w!("Segoe UI");
-    const fn face(family: PCWSTR, fallback: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32) -> Face {
-        Face { family, fallback, weight, size }
+    const fn face(family: PCWSTR, fallback: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32, compact: f32) -> Face {
+        Face { family, fallback, weight, size, compact }
     }
     [
-        face(DISPLAY, w!("Segoe UI Light"), DWRITE_FONT_WEIGHT_LIGHT, 56.0),
-        face(DISPLAY, PLAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 28.0),
-        face(DISPLAY, PLAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 18.0),
-        face(TEXT, PLAIN, DWRITE_FONT_WEIGHT_NORMAL, 14.0),
-        face(TEXT, PLAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0),
-        face(TEXT, PLAIN, DWRITE_FONT_WEIGHT_NORMAL, 13.0),
-        face(TEXT, PLAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0),
-        face(SMALL, PLAIN, DWRITE_FONT_WEIGHT_NORMAL, 12.0),
-        face(SMALL, PLAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0),
+        face(DISPLAY, w!("Segoe UI Light"), DWRITE_FONT_WEIGHT_LIGHT, 56.0, 46.0),
+        face(DISPLAY, PLAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 28.0, 23.0),
+        face(DISPLAY, PLAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 18.0, 16.0),
+        face(TEXT, PLAIN, DWRITE_FONT_WEIGHT_NORMAL, 14.0, 13.0),
+        face(TEXT, PLAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0, 13.0),
+        face(TEXT, PLAIN, DWRITE_FONT_WEIGHT_NORMAL, 13.0, 12.0),
+        face(TEXT, PLAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0, 12.0),
+        face(SMALL, PLAIN, DWRITE_FONT_WEIGHT_NORMAL, 12.0, 11.0),
+        face(SMALL, PLAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0, 11.0),
     ]
 };
 
@@ -103,10 +106,16 @@ pub struct TextEngine {
     factory: IDWriteFactory,
     tabular: IDWriteTypography,
     icons: Option<(IDWriteFontFace, f32)>,
-    formats: Vec<Format>,
+    /// What there is of the ramp on this PC.
+    families: [PCWSTR; Type::COUNT],
+    formats: RefCell<Vec<Format>>,
+    compact: Cell<bool>,
     cache: RefCell<HashMap<u64, Rc<Shaped>>>,
     glyphs: RefCell<HashMap<Icon, u16>>,
     frame: Cell<u64>,
+    /// What had to end in an ellipsis, for tests.
+    #[cfg(feature = "mock")]
+    pub cut_off: RefCell<std::collections::BTreeSet<String>>,
 }
 pub const UNLIMITED: f32 = 1e6;
 
@@ -130,17 +139,7 @@ impl TextEngine {
                 let found = fonts.FindFamilyName(family, &mut index, &mut exists).is_ok() && exists.as_bool();
                 found.then_some(index)
             };
-            let mut formats = Vec::new();
-            for f in &RAMP {
-                let family = if find(f.family).is_some() { f.family } else { f.fallback };
-                let (style, stretch) = (DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
-                let format = factory.CreateTextFormat(family, None, f.weight, style, stretch, f.size, w!("en-us"))?;
-                let ellipsis = factory.CreateEllipsisTrimmingSign(&format)?;
-                let probe = factory.CreateTextLayout(&utf16("Xg"), &format, 1000.0, 1000.0)?;
-                let mut m = DWRITE_TEXT_METRICS::default();
-                probe.GetMetrics(&mut m)?;
-                formats.push(Format { format, ellipsis, line_height: m.height });
-            }
+            let families = RAMP.each_ref().map(|f| if find(f.family).is_some() { f.family } else { f.fallback });
             let icons = || {
                 let family = find(w!("Segoe Fluent Icons")).or_else(|| find(w!("Segoe MDL2 Assets")))?;
                 let (weight, stretch) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
@@ -155,16 +154,52 @@ impl TextEngine {
             Ok(Self {
                 tabular,
                 icons: icons(),
-                formats,
+                formats: RefCell::new(Self::make_formats(&factory, &families, false)?),
+                families,
+                compact: Cell::new(false),
                 cache: RefCell::default(),
                 glyphs: RefCell::default(),
                 frame: Cell::new(1),
+                #[cfg(feature = "mock")]
+                cut_off: RefCell::default(),
                 factory,
             })
         }
     }
+    fn make_formats(factory: &IDWriteFactory, families: &[PCWSTR; Type::COUNT], compact: bool) -> Result<Vec<Format>> {
+        let make = |(f, &family): (&Face, &PCWSTR)| unsafe {
+            let size = if compact { density::seen_as(f.compact) } else { f.size };
+            let (style, stretch) = (DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
+            let format = factory.CreateTextFormat(family, None, f.weight, style, stretch, size, w!("en-us"))?;
+            let ellipsis = factory.CreateEllipsisTrimmingSign(&format)?;
+            let probe = factory.CreateTextLayout(&utf16("Xg"), &format, 1000.0, 1000.0)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            probe.GetMetrics(&mut m)?;
+            Ok(Format { format, ellipsis, line_height: m.height })
+        };
+        RAMP.iter().zip(families).map(make).collect()
+    }
+    /// Whatever has been measured before is wrong afterwards.
+    pub fn use_compact(&self, on: bool) {
+        if EXTRACTOR || self.compact.get() == on {
+            return;
+        }
+        if let Ok(formats) = Self::make_formats(&self.factory, &self.families, on) {
+            self.formats.replace(formats);
+            self.compact.set(on);
+            self.cache.borrow_mut().clear();
+        }
+    }
+    /// How much more of the layout text needs than in the normal look.
+    pub fn room(&self) -> f32 {
+        if !EXTRACTOR && self.compact.get() { density::ROOM } else { 1.0 }
+    }
+    /// The same for icons.
+    pub fn icon_room(&self) -> f32 {
+        if !EXTRACTOR && self.compact.get() { density::ICONS } else { 1.0 }
+    }
     pub fn line_height(&self, kind: Type) -> f32 {
-        self.formats[kind as usize].line_height
+        self.formats.borrow()[kind as usize].line_height
     }
 
     pub fn shape(&self, text: &str, style: impl Into<TextStyle>, max_width: f32) -> Rc<Shaped> {
@@ -192,7 +227,7 @@ impl TextEngine {
         shaped
     }
     fn shape_anew(&self, text: &str, style: TextStyle, max_width: f32) -> Result<Shaped> {
-        let f = &self.formats[style.kind as usize];
+        let f = &self.formats.borrow()[style.kind as usize];
         let wide = utf16(text);
         unsafe {
             let layout = self.factory.CreateTextLayout(&wide, &f.format, max_width, UNLIMITED)?;
@@ -222,6 +257,10 @@ impl TextEngine {
             layout.GetMetrics(&mut m)?;
             let (mut line, mut count) = ([DWRITE_LINE_METRICS::default()], 0);
             _ = layout.GetLineMetrics(Some(&mut line), &mut count); // there may be more of them
+            #[cfg(feature = "mock")]
+            if line[0].isTrimmed.as_bool() {
+                self.cut_off.borrow_mut().insert(text.into());
+            }
             Ok(Shaped {
                 layout: Some(layout),
                 width: m.widthIncludingTrailingWhitespace,

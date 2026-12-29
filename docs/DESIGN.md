@@ -71,6 +71,10 @@ must each be obvious at a glance, in both themes, without relying on hue alone.
 - Corners: 6 on controls, 10 on cards. 1 px hairlines. Shadows only on things that float (menus, dialogs).
 - Icons: Segoe Fluent Icons (Segoe MDL2 Assets when missing), 16 px, one weight.
 - Space-efficient: at 1080 x 720 the archive view shows at least 14 rows.
+- **Compact UI**, a switch in the settings that is off at first, is the same layout at 25/32 of its size, in every window: rows and buttons have 25 px, the title bar 34, the small
+  window 360 x 186, and the window with an archive shows 21 rows. Text shrinks by less, because people have to read it: 23, 16, 13, 12 and 11, the percentage 46; icons have 14 px. Rows
+  are whole pixels at every scale of the monitor. The switch works at once, in other open windows as well: they stay as large as they are, and only small ones fit themselves around their contents.
+  Large ones can be made as small as 706 x 406, otherwise 760 x 520. Archives that unpack themselves always have the normal look.
 
 ## 4. Motion
 
@@ -189,13 +193,33 @@ Images of drives are for the command line only so far (`furl m`). In the app suc
 
 ### Job
 Centre: the roll at work, with the percentage. Under it a small throughput graph (area, last 30 s), then four facts:
-speed, elapsed, left, "212 MB to 43 MB". The current file name on one line, shortened in the middle. `Cancel`.
+speed, elapsed, left, "212 MB to 43 MB", and two thin meters side by side: `CPU` with "87%", `RAM` with "1.2 GB". The current file name on one line, shortened in the middle.
+`Background`, `Pause` and `Cancel`.
 Finished, same place: **Furled in 0.31 s** and "212 MB became 43 MB, 80% smaller", or **Unfurled in 0.31 s** and
-"1,284 files, 212 MB, extracted to Harbour", then `Open archive`, `Show in folder`, `Done`. For another version the line says "Version 15. 882 KB were new or had changed and take up 3.1 KB". Skipped files and errors
-list below when there are any. Taskbar shows progress; the window flashes if it finished in the background after more
+"1,284 files, 212 MB, extracted to Harbour", then `Open archive`, `Show in folder`, `Done`. For another version the line says "Version 15. 882 KB were new or had changed and take up 3.1 KB".
+Between that line and the buttons there is everything else that is known, as a row of numbers with small names under them. It never repeats what the lines above say: files, folders, "202 MB"
+`unpacked`, "43 MB" `archive`, speed, `CPU on average`, `CPU at most`, `RAM at most`. What says nothing is left out: no folders, the speed of a further version, for which most files are not even
+read, and the processors of a job that was over before they could be measured. The average is about the time that the headline names, so without pauses. Jobs that did not work have no numbers.
+Skipped files and errors list below when there are any. Taskbar shows progress; the window flashes if it finished in the background after more
 than 5 s, and its title carries the percentage. Cancel says "Cancelling..." and is done a moment later: it brings back the view
 before, filled in as it was, with the message "Cancelled. No archive was left behind." Escape asks first once a job has run for
 more than 5 s.
+
+`Background` lets everything else on the PC go first, as 7-Zip's button of that name does; the window stays where it is. Then it says `Full speed`, and nothing moves: a button that changes its words has room for both
+from the beginning. Every job begins at full speed, and after `Cancel` it is back at it, so that nobody waits long. Screen readers find "42%, in the background".
+
+`Pause` becomes `Resume` and keeps its size. Meanwhile "Paused" stands where the file name was, there is no speed, and the clock stops, so that what is left stays right.
+The taskbar shows its yellow bar, and the title says "Paused, 42% Harbour.furl". A pause ends with `Resume` or when the job is cancelled, never by itself. Pauses do not count in "Furled in 0.31 s".
+
+The meters are about Furl alone, not about the PC, and count as the Task Manager does: the share of all processors, a new number four times a second, and the memory that
+Furl has for itself, against all that the PC has. The bars are grey, as only the roll and the graph have colour. During a pause the first one goes to 0%, for everybody to see.
+Their tooltips say what they mean ("What Furl uses of all 32 processor threads"). Screen readers find them as progress bars and are not told when they change.
+
+If links in a folder lead out of what somebody has chosen, the job asks before it writes anything: **3 links lead out of what you chose**, "Should what is there go into the archive as well?", and a list of them
+with what they lead to, five at a time, long paths shortened in the middle. `Include` (Enter), `Leave out`, `Cancel` (Escape). The clock stands still meanwhile, and the taskbar shows its yellow bar. The same for another version and
+for what is added to an archive. Nobody is asked about links that lead to nothing or cannot be followed, nor about those that somebody has selected themselves. What has been included can hold links to other places again. Nobody has
+heard of these yet, so there is a second question, **2 more links lead elsewhere**, "Found in what you have just included. Should what is there go into the archive as well?", which `Leave out` answers for these alone. There
+is never a third one: it is about all that are left, however deep they lie. So nothing gets into an archive that was not on one of the lists.
 
 A new archive only replaces a file when somebody has said so. If another one with its name has appeared in the meantime, that one stays and the
 new archive gets a number; the result says which.
@@ -211,14 +235,15 @@ the reason.
 
 ### The small window
 Jobs from the right-click menu do not need all of that. "Furl here", "Unfurl here", "Unfurl to..." and "Test archive" have a window of
-460 x 212 with a title bar that can only minimise and close. It opens in the middle of the monitor with the pointer, and its place is
-not remembered. When it has something to ask (a password, a file that exists) it grows for as long as that takes.
+460 x 238 with a title bar that can only minimise and close. It opens in the middle of the monitor with the pointer, and its place is
+not remembered. When it has something to ask (a password, a file that exists, links that lead outside) it grows for as long as that takes.
 
-Running: the roll on the left, beside it what is being done ("Unfurling Harbour.zip"), "42%, 90 MB of 212 MB", the current file and a
-bar; below, "0:12 left, 320 MB/s" and `Cancel`, which closes the window. Before that, while the archive is read or files are still
+Running: the roll on the left, beside it what is being done ("Unfurling Harbour.zip"), "42%, 90 MB of 212 MB, 320 MB/s", the current file and a
+bar, and under that the meters; below, "0:12 left", `Background`, `Pause`, and `Cancel`, which closes the window. Before that, while the archive is read or files are still
 coming in, "Looking inside..." or "Looking at the files...".
 
-Finished: the same headline and summary as in the job view, `Show in folder` and `Done`. Then the window closes by itself, after a
+Finished: the same headline and summary as in the job view, the other numbers in two small lines ("1,284 files, 96 folders, 430 MB/s", "CPU 71%, at most 87%. RAM at most 1.2 GB"),
+`Show in folder` and `Done`. Screen readers read out the headline and the summary, and find the rest when they look at the page. Then the window closes by itself, after a
 second unless the settings say otherwise ("Small window closes after": 0 s, 1 s, 3 s, 5 s, Never; 0 is a quarter of a second, so that the
 end can be seen). A thin line along the lower edge shows how much time is left. Moving the pointer over the window stops
 that, and so does going around with Tab. If files were skipped or something went wrong it stays open, and grows to show which files and why, or
@@ -240,7 +265,7 @@ the documents folder. Enter is enough.
 If whoever made it wants a file to be opened then, a tick says so: "Open setup.exe afterwards". It can be taken away. Only what has just been
 unpacked is opened, never something of that name that was there before and has been kept. After that the window goes.
 
-Running and finished it looks like any small window, but it does not close by itself: the first question is where things are now, so `Show in folder`
+Running and finished it looks like any small window, without the meters and the small numbers, but it does not close by itself: the first question is where things are now, so `Show in folder`
 is the main button. The window keeps its height and does not jump. After cancelling, or when something went wrong, one can go back and
 choose another folder. A password is asked for before anything else.
 
@@ -250,14 +275,17 @@ written as for those of 7-Zip and WinRAR. It writes nothing to the registry, kee
 it lies in, where anybody may have put something.
 
 ### Settings (sheet)
-Theme (System, Light, Dark), default level, where new archives go (next to the files, or a folder), processor use
+Theme (System, Light, Dark) and beside it `Compact UI`, default level, where new archives go (next to the files, or a folder), processor use
 (slider up to all cores), Explorer: open `.furl` with Furl, right-click menu, both also for archives of other
-kinds, and when the small window closes. Changes apply at once.
+kinds, and when the small window closes. Changes apply at once. Theme and `Compact UI` are for all windows of Furl that are open, not only for this one.
 
 The right-click menu of Explorer has a single entry, "Furl", with everything else in its submenu: "Furl here" and "Furl into an archive..." on files and
-folders, and before these "Unfurl here", "Unfurl to..." and "Test archive" on `.furl` files. "Furl here" asks nothing: the archive lies beside what goes in and is named after it, with a number if that name is taken. Its
+folders, and before these "Unfurl here", "Unfurl to..." and "Test archive" on `.furl` files. "Furl here" asks nothing but what to do about links that lead outside: the archive lies beside what goes in and is named after it, with a number if that name is taken. Its
 level is that from the settings, its kind the one chosen last. Several selected files become one archive, although Explorer starts Furl once
 for each: the first one waits a moment for more. Switching off removes exactly what was written.
+
+The entry is there for any number of files and folders. For more than 100 archives it only has "Furl here" and "Furl into an archive...", because each of them would be
+extracted in a window of its own.
 
 In a copy that came with the installer the switches count for everybody who uses the PC. Their tooltip says so, and Windows asks for permission. If
 that is refused the switch goes back, with the message "Windows did not allow that change." In any other copy they count for this user only,

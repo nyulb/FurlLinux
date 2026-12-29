@@ -76,7 +76,13 @@ pub fn numbered(path: &str, number: u32) -> String {
 /// `*` stands for anything, `?` for one letter; case only matters where it does for files.
 pub fn wildcard_match(pattern: &str, name: &str) -> bool {
     let (pattern, name): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
-    let same = |a: char, b: char| a == b || (!CASE_MATTERS && a.to_lowercase().eq(b.to_lowercase()));
+    // Use the same comparison as key_of. Unicode lowercasing alone would also delete "Maẞe" for "Maße".
+    let folded = |c: char| {
+        let mut units = [0; 2];
+        lower_wide(c.encode_utf16(&mut units));
+        units
+    };
+    let same = |a: char, b: char| a == b || (!CASE_MATTERS && folded(a) == folded(b));
     let (mut p, mut n, mut star, mut mark) = (0, 0, None, 0);
     while n < name.len() {
         if p < pattern.len() && (pattern[p] == '?' || (pattern[p] != '*' && same(pattern[p], name[n]))) {
@@ -143,6 +149,9 @@ mod tests {
             ("*a*b*", "xxaybz", true),
             ("ü*", "übung", true),
             ("ü*", "Übung", !CASE_MATTERS),
+            ("Maße", "Maẞe", false),
+            ("K.*", "K.dat", false),
+            ("?a", "🐞A", !CASE_MATTERS),
             ("~$*", "~$a.docx", true),
             ("*b", "abab", true),
         ] {

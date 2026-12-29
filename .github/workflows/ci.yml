@@ -4,7 +4,7 @@ name: CI
 # the signing key.
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
 
 permissions:
@@ -26,17 +26,17 @@ jobs:
           $channel = (Select-String -Path rust-toolchain.toml -Pattern 'channel = "([^"]+)"').Matches[0].Groups[1].Value
           rustup toolchain install $channel --profile minimal --component clippy --component rustfmt --target x86_64-pc-windows-msvc
 
-      # The dev profile is too slow for the codecs. The usual folder for temporary files has a short name there (RUNNER~1), and
-      # tests compare paths.
+      # The dev profile is too slow for the codecs; `sizes` is optimised and catches numbers that overflow all the same. The usual folder for
+      # temporary files has a short name there (RUNNER~1), and tests compare paths.
       - name: Tests
         shell: pwsh
         run: |
           # what self-extracting archives begin with, for the test of the command line tool that starts one
-          cargo build --locked --profile quick -p furl-app --features extractor --target-dir target/extractor
+          cargo build --locked --profile sizes -p furl-app --features extractor --target-dir target/extractor
           if ($LASTEXITCODE) { exit 1 }
-          New-Item -ItemType Directory -Force target/quick | Out-Null
-          Copy-Item target/extractor/quick/FurlApp.exe target/quick/Furl.sfx
-          cargo test --locked --profile quick
+          New-Item -ItemType Directory -Force target/sizes | Out-Null
+          Copy-Item target/extractor/sizes/FurlApp.exe target/sizes/Furl.sfx
+          cargo test --locked --profile sizes
           if ($LASTEXITCODE) { exit 1 }
         env:
           TEMP: ${{ runner.temp }}
@@ -83,7 +83,7 @@ jobs:
           sudo apt-get install -yq libarchive13t64 7zip
 
       - name: Tests
-        run: cargo test --locked --profile quick -p furl-engine -p furl-cli -p furl-tests
+        run: cargo test --locked --profile sizes -p furl-engine -p furl-cli -p furl-tests
 
       - name: Fuzzer
         run: cargo --locked fuzz --quick

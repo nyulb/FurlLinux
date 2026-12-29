@@ -339,13 +339,14 @@ fn act(dice: &mut Dice, s: &Stage) {
         }
         92 => app.system_theme(dice.percent(50), dice.percent(30)),
         93..=96 => read(dice, s),
-        _ => match dice.below(7) {
+        _ => match dice.below(8) {
             0 => app.go_back(),
             1 => app.go_forward(),
             2 => app.cancel_job(),
             3 => app.test_archive(),
             4 => _ = app.may_close(),
             5 => ui.window_active(dice.percent(50)),
+            6 => app.pause_job(dice.percent(50), 0.5),
             _ => {
                 if let Some(v) = view() {
                     v.list().select_all();
@@ -382,6 +383,7 @@ fn one(seed: u64) -> std::thread::Result<()> {
     let setup = Setup {
         dark: dice.percent(50),
         contrast: dice.percent(10),
+        compact: dice.percent(33),
         scale: *dice.pick(&[1.0, 1.25, 1.5, 2.0]),
         size: *dice.pick(&[size(1080.0, 720.0), size(760.0, 520.0), size(2000.0, 1200.0)]),
         software: false,

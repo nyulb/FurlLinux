@@ -9,7 +9,8 @@ There is nothing to install. To have it everywhere, copy "furl" to ~/.local/bin 
 It needs a processor with AVX2 (Intel since 2013, AMD since 2015) and a distribution with glibc 2.17 or newer, that is nearly every one since 2014 but
 Alpine.
 
-.furl and .zip work without anything else. For .tar.gz, .7z, .rar, .iso and others Furl uses libraries if they are installed:
+.furl works without anything else, and .zip can be opened. To make .zip, and for .tar.gz, .7z, .rar, .iso and others, Furl uses libraries if they are
+installed:
     libarchive.so.13    Debian, Ubuntu: libarchive13 or libarchive13t64; Fedora: libarchive; Arch: libarchive
     7z.so               version 23 or newer of the package 7zip; opens a few more kinds, and makes .7z archives readable with a password
 

@@ -303,7 +303,9 @@ impl Arena {
                 self.base.set(system::reserve(Self::SIZE));
             }
             let (base, used) = (self.base.get(), self.used.get());
-            if base.is_null() || bytes > Self::SIZE - used - HEAD {
+            // when it is full to the last byte there is not even room for the head
+            let room = (Self::SIZE - used).checked_sub(HEAD);
+            if base.is_null() || room.is_none_or(|room| bytes > room) {
                 return null_mut();
             }
             let end = (used + HEAD + bytes + 63) & !63;
@@ -424,5 +426,17 @@ impl<T> Drop for Lease<'_, T> {
         }
         let _last = goodbye();
         drop(x);
+    }
+}
+
+/// When its last byte is taken, not even an empty block may lie behind it.
+#[test]
+fn an_arena_that_is_full() {
+    let arena = Arena::default();
+    let first = arena.take(Arena::SIZE - 2 * HEAD - 64);
+    assert!(!first.is_null() && arena.take(65).is_null());
+    assert!(!arena.take(64).is_null() && arena.used.get() == Arena::SIZE);
+    for bytes in [0, 1, 1 << 20, Arena::SIZE] {
+        assert!(arena.take(bytes).is_null(), "{bytes}");
     }
 }

@@ -197,8 +197,10 @@ impl Desk {
             let e = *e as usize;
             on[e] = true;
             if entries[e].is_folder() {
-                let below = format!("{}/", entries[e].path);
-                on.iter_mut().zip(entries).filter(|x| x.1.path.starts_with(&below)).for_each(|x| *x.0 = true);
+                // "a" and "A" are one name for Windows, whatever they are
+                let own = same_place(&entries[e].path) + "/";
+                let belongs = |x: &Entry| (same_place(&x.path) + "/").starts_with(&own);
+                on.iter_mut().zip(entries).filter(|x| belongs(x.1)).for_each(|x| *x.0 = true);
             }
         }
         let skipped: BTreeSet<String> = stats.skipped.iter().map(|s| plain(&s.path)).collect();

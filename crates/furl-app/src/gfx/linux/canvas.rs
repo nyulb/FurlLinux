@@ -352,10 +352,15 @@ impl<'a> Canvas<'a> {
         self.icon_sized(r, icon, c, 16.0);
     }
     pub fn icon_sized(&self, r: Rect, icon: Icon, c: Color, size: f32) {
+        let size = size * self.text_engine.icon_room();
         let (x, y) = (self.snap(r.x + (r.w - size) / 2.0), self.snap(r.y + (r.h - size) / 2.0));
         let mut state = self.device.state.borrow_mut();
         let from = (x * self.scale + state.origin.0, y * self.scale + state.origin.1);
         self.text_engine.draw_icon(icon, from, size * self.scale, c, ink(c), &mut state);
+    }
+    /// See `TextEngine::room`.
+    pub fn room(&self) -> f32 {
+        self.text_engine.room()
     }
     pub fn measure(&self, s: &str, style: impl Into<TextStyle>) -> Size {
         self.text_engine.measure(s, style)

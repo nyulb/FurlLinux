@@ -97,7 +97,7 @@ impl Dialog {
     }
     /// If there was no limit: that of the card.
     pub fn wanted_size(&self, max_width: f32) -> Size {
-        let width = self.width.min(max_width - 32.0);
+        let width = (self.width * self.ui().text().room()).min(max_width - 32.0);
         let body = self.body.borrow().clone().filter(|b| b.visible());
         let body = body.map_or(0.0, |b| b.measure(width - 2.0 * PAD).h);
         size(width, self.fixed_height(width) + if body > 0.0 { body + 16.0 } else { 0.0 })
@@ -178,7 +178,7 @@ impl Widget for Dialog {
     }
     fn layout(&self) {
         let (all, ui) = (self.rect(), self.ui());
-        let width = self.width.min(all.w - 32.0);
+        let width = (self.width * ui.text().room()).min(all.w - 32.0);
         let inner = width - 2.0 * PAD;
         let (words, fixed) = (self.words_height(width), self.fixed_height(width));
         let buttons = self.buttons.borrow().clone();

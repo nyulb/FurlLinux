@@ -10,6 +10,7 @@ use super::volumes::Volumes;
 use crate::archive::contents::{Contents, Kind, Listing, Request};
 use crate::archive::index::Item;
 use crate::base::heap::{self, Roomy};
+use crate::base::pool::lock;
 use crate::base::{Fault, Res};
 use crate::{ArchiveInfo, Errc, Error, Format, StopToken};
 
@@ -262,6 +263,9 @@ impl Kind for BorrowedArchive {
     }
     fn has_content(&self, list: &Listing, item: u32) -> bool {
         list.item(item).size != 0 || self.links[item as usize]
+    }
+    fn more_files(&self) -> Vec<PathBuf> {
+        lock(&self.opened).volumes()
     }
     fn decode(&self, list: &Listing, request: Request) -> Res {
         let outcome = Outcome::new(request.target, &list.items, request.status);

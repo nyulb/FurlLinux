@@ -38,6 +38,7 @@ VALUE = 64  # room for the number behind a bar
 
 
 def number(v, unit):
+    """With three digits."""
     text = f"{v:,.0f}" if v >= 99.5 else f"{v:.1f}" if v >= 9.95 else f"{v:.2f}"
     return f"{text} {unit}"
 
@@ -95,7 +96,7 @@ def draw(results, theme):
 def describe(results, key, title):
     """What a chart says to those who cannot see it."""
     t = results[key]["tools"]
-    size = lambda *names: next((f"{t[n]['size'] / 1e6:,.0f} MB in {t[n]['pack'][0]:.2g} s" for n in names if n in t), "nothing")
+    size = lambda *names: next((f"{number(t[n]['size'] / 1e6, 'MB')} in {number(t[n]['pack'][0], 's')}" for n in names if n in t), "nothing")
     return (f"{title}: Furl Balanced {size('Furl -2 (default)')}, zstd {size('zstd (default, -3)', 'tar + zstd (default, -3)')}, "
             f"7-Zip Ultra {size('7-Zip -mx9')}")
 

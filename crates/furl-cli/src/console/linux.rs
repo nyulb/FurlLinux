@@ -13,7 +13,7 @@ use libc::{
 pub const LINE_END: &str = "\n";
 /// What the help says differently here: archives that unpack themselves are programs for Windows, there is no help from the graphics card yet, and
 /// the libraries that the package for Windows brings along are those of the system.
-pub const IN_HELP: [(&str, &str); 5] = [
+pub const IN_HELP: [(&str, &str); 6] = [
     (
         ".furl (small and quick), .furl.exe (unpacks itself, for people without
 Furl), .zip, .7z, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst. RAR, ISO, CAB, LZH and many others can be opened, but
@@ -23,6 +23,12 @@ not made.",
 the library libarchive.so.13, which many systems have, and 7z.so (7-Zip 23 or later) opens some more.",
     ),
     ("(.furl, .furl.exe, .zip, .7z)", "(.furl, .zip, .7z)"),
+    (
+        "  --links-outside <what>
+                  links that lead out of what is named here: follow (default) packs what they lead to as well, skip
+                  leaves them out and names them, ask waits for an answer\n",
+        "",
+    ),
     ("  -sfx            make an archive that unpacks itself, whatever its name\n", ""),
     ("  --open <name>   a file in there that is to be opened when it has unpacked itself, for example setup.exe\n", ""),
     ("  --no-card       do without the graphics card, which helps to extract a gigabyte of text and more\n", ""),

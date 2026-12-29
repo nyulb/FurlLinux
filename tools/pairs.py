@@ -27,11 +27,13 @@ def idle_times():
 
 
 def quietest():
-    """The first thread of the core that has had the least to do, both of its threads together."""
+    """The first thread of the core that has had the least to do, both of its threads together, among those that this script may use."""
     before = idle_times()
     time.sleep(0.2)
     idle = [b - a for a, b in zip(before, idle_times())]
-    cores = [(min(idle[i:i + 2]), sum(idle[i:i + 2]), i) for i in range(0, len(idle), 2)]
+    ours, all_of_them = ctypes.c_size_t(), ctypes.c_size_t()
+    benchlock.k32.GetProcessAffinityMask(ctypes.c_void_p(-1), ctypes.byref(ours), ctypes.byref(all_of_them))
+    cores = [(min(idle[i:i + 2]), sum(idle[i:i + 2]), i) for i in range(0, len(idle), 2) if ours.value >> i & 1]
     return max(cores)[2]
 
 

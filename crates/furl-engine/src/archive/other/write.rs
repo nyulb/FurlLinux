@@ -16,7 +16,7 @@ use super::{Receiver, open};
 use crate::archive::attributes::{self, ARCHIVE, HAS_MODE, HIDDEN, READ_ONLY, SYSTEM, is_link, mode_of};
 use crate::archive::contents::Listing;
 use crate::archive::create::Going;
-use crate::archive::io::{self, File, Found, NewFile};
+use crate::archive::io::{self, File, Found, NewFile, There};
 use crate::archive::progress::Status;
 use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::pool::{Pool, Priority, lock};
@@ -380,6 +380,8 @@ pub struct Task<'a> {
     pub options: &'a CreateOptions,
     pub found: Vec<Found>,
     pub update: Option<Going>,
+    /// What is to become of an archive that has the name.
+    pub there: There,
     /// Files on disk that take the place of what is gone.
     pub replacing: HashSet<PathBuf>,
     /// None: the old one stays.
@@ -540,6 +542,6 @@ pub fn write(mut task: Task) -> Res<Written> {
         return Err(s.reason.clone().into());
     }
     new.file().set_size(w.size)?;
-    w.archive = new.put_in_place(&mark, task.options.keep_existing && task.update.is_none())?;
+    w.archive = new.put_in_place(&mark, task.there)?;
     Ok(w)
 }

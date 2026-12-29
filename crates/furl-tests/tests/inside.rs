@@ -6,8 +6,8 @@ use furl_engine::archive::io::{File, Mapping, set_part_size};
 use furl_engine::base::agenda::{Agenda, Team};
 use furl_engine::base::memory::{self, Arena};
 use furl_engine::base::per_thread::PerThread;
-use furl_engine::base::pool::{Pool, Priority};
-use furl_engine::base::{Fault, Res};
+use furl_engine::base::pool::{Pool, Priority, attempt};
+use furl_engine::base::{Buffer, Fault, Res};
 use furl_tests::*;
 
 #[derive(Default)]
@@ -154,6 +154,15 @@ fn memory_that_is_handed_on() {
         if round % 5 == 0 {
             Pool::new(3).unwrap().trim_memory();
         }
+    }
+}
+
+/// A number that is too large for any memory must not become a small one on the way.
+#[test]
+fn more_than_there_can_be() {
+    for n in [usize::MAX, usize::MAX / 8 + 1, usize::MAX / 8 - 7] {
+        let r = attempt(|| Ok(Buffer::<u64>::with_size(n).len()));
+        assert!(matches!(r, Err(Fault::NoMemory)), "{n}");
     }
 }
 

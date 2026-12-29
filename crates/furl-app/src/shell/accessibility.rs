@@ -313,11 +313,14 @@ impl Node {
         }
         Ok(())
     }
+    /// For whoever wants to change something: what is switched off for people is so for programs, too.
+    fn changeable(&self) -> Result<Rc<dyn Widget>> {
+        let (w, _, _, enabled) = self.facts()?;
+        if enabled { Ok(w) } else { failure(UIA_E_ELEMENTNOTENABLED) }
+    }
     /// Answers first and acts after that: what happens may take a while, or open a dialog.
     fn invoke(&self) -> Result<()> {
-        if !self.facts()?.3 {
-            return failure(UIA_E_ELEMENTNOTENABLED);
-        }
+        self.changeable()?;
         let ((owner, ui), key) = (self.parts()?, self.key);
         let from = Rc::downgrade(&ui);
         ui.after(0.0, owner.later, move || {
@@ -448,7 +451,7 @@ impl IToggleProvider_Impl for Element_Impl {
 impl IValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: &PCWSTR) -> Result<()> {
         guarded(|| {
-            let w = self.0.widget()?;
+            let w = self.0.changeable()?;
             if w.role() != Role::Edit {
                 return failure(UIA_E_INVALIDOPERATION);
             }
@@ -468,7 +471,7 @@ impl IValueProvider_Impl for Element_Impl {
 impl IRangeValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: f64) -> Result<()> {
         guarded(|| {
-            let w = self.0.widget()?;
+            let w = self.0.changeable()?;
             let Some(slider) = w.as_a::<Slider>() else { return failure(UIA_E_INVALIDOPERATION) };
             slider.change(value.round() as i32);
             Ok(())
@@ -514,7 +517,7 @@ impl ISelectionItemProvider_Impl for Element_Impl {
     fn Select(&self) -> Result<()> {
         guarded(|| {
             if let Some(i) = self.0.key.item {
-                self.0.widget()?.select_item(i);
+                self.0.changeable()?.select_item(i);
             }
             Ok(())
         })

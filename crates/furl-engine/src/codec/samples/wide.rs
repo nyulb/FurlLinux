@@ -372,7 +372,7 @@ mod tests {
     /// Sixteen bits in three bytes, behind a head.
     #[test]
     fn a_head_and_zeros() {
-        let mut data: Vec<u8> = (0..90).map(|i| i * 7 + 1).collect();
+        let mut data: Vec<u8> = (0..90).map(|i| (i * 7 + 1) as u8).collect();
         (0..9000u32).for_each(|i| data.extend(&(i * 77 % 60_000 << 8).to_le_bytes()[..3]));
         let mut s = shape(3, false, true);
         assert!(settle(&mut s, &data) && s.scale == 8, "{s:?}");

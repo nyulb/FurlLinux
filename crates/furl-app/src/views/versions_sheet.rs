@@ -123,12 +123,12 @@ impl List for VersionList {
         if look.ring {
             c.stroke_wide(card, c[Tok::Focus], 6.0, 2.0);
         }
-        let mut line = r.inset_by(18.0, 0.0);
-        c.text(line.cut_left(40.0, 14.0), &v.number.to_string(), Type::Heading.end().tabular(), c[Tok::Text2]);
+        let (mut line, room) = (r.inset_by(18.0, 0.0), c.room());
+        c.text(line.cut_left(40.0 * room, 14.0), &v.number.to_string(), Type::Heading.end().tabular(), c[Tok::Text2]);
         let mut words = line.middle(line.w, 38.0);
         let (mut upper, mut lower) = (words.cut_top(20.0, 0.0), words);
         let added = format!("{} added", format::size(v.added));
-        c.text(upper.cut_right(120.0, 12.0), &added, Type::Row.end().tabular(), c[Tok::Text1]);
+        c.text(upper.cut_right(120.0 * room, 12.0), &added, Type::Row.end().tabular(), c[Tok::Text1]);
         let used = c.text(upper, &format::date(v.created), Type::RowStrong.tabular(), c[Tok::Text1]);
         if v.number == self.shown {
             let width = c.measure(ON_SCREEN, Type::Caption).w + 14.0;
@@ -137,7 +137,7 @@ impl List for VersionList {
             c.text(chip, ON_SCREEN, Type::Caption.centre(), c[Tok::Accent]);
         }
         let ink = c[Tok::Text2];
-        c.text(lower.cut_right(120.0, 12.0), &news(v), Type::Caption.end().tabular(), ink);
+        c.text(lower.cut_right(120.0 * room, 12.0), &news(v), Type::Caption.end().tabular(), ink);
         if v.left_out != 0 {
             c.icon_sized(lower.cut_left(14.0, 6.0), Icon::Warning, c[Tok::Warn], 12.0);
         }

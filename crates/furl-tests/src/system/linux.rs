@@ -1,9 +1,12 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CStr, OsStr, OsString, c_char, c_int, c_void};
 use std::fs::{self, File, Metadata, Permissions};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
+use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use furl_engine::archive::io::set_folder_times;
 
@@ -100,4 +103,120 @@ pub fn unlock(path: &Path, m: &Metadata) {
     if m.is_dir() && m.mode() & 0o700 != 0o700 {
         _ = fs::set_permissions(path, Permissions::from_mode(0o755));
     }
+}
+
+/// How long the processors have worked for this program.
+pub fn busy_time() -> Duration {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    assert!(unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut now) } == 0);
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
+
+/// Makes a link. False if this user may not.
+pub fn link_to(there: &Path, link: &Path) -> bool {
+    symlink(there, link).is_ok()
+}
+
+pub fn hide_link(_link: &Path) {}
+
+/// There are none.
+pub fn junction_to(there: &Path, link: &Path) -> bool {
+    link_to(there, link)
+}
+
+/// Only an administrator can take back what others have given away.
+pub fn at_usual_priority(_program: &mut std::process::Command) {}
+/// Whether a program that is running takes the processor only while nobody else wants it.
+pub fn lets_others_go_first(program: &std::process::Child) -> bool {
+    let status = fs::read_to_string(format!("/proc/{}/stat", program.id())).unwrap_or_default();
+    // behind the name, which can have blanks in it: nice is the 19th of all fields
+    status.rsplit(')').next().and_then(|rest| rest.split_whitespace().nth(16)) == Some("19")
+}
+
+const PAGE: usize = 4096;
+// ---- the table through which the calls of a program into libraries go, which the loader fills in
+
+/// What the loader has read of this program: where it lies, and its own list of tables.
+#[derive(Clone, Copy)]
+struct Program {
+    base: usize,
+    tables: *const [u64; 2],
+}
+unsafe fn this_program() -> Program {
+    unsafe extern "C" fn first(info: *mut libc::dl_phdr_info, _: libc::size_t, out: *mut c_void) -> c_int {
+        let (info, out) = (&*info, &mut *out.cast::<Program>());
+        let heads = std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum.into());
+        let dynamic = heads.iter().find(|h| h.p_type == libc::PT_DYNAMIC).expect("this is no static program");
+        *out = Program { base: info.dlpi_addr as usize, tables: (info.dlpi_addr + dynamic.p_vaddr) as *const _ };
+        1 // the others are libraries
+    }
+    let mut p = Program { base: 0, tables: null() };
+    libc::dl_iterate_phdr(Some(first), (&raw mut p).cast());
+    p
+}
+/// Calls f(place) for every place in the table that holds this function.
+unsafe fn each_place(name: &str, mut f: impl FnMut(*mut *const c_void)) {
+    let p = this_program();
+    let table = |wanted: u64| {
+        let mut t = p.tables;
+        while (*t)[0] != 0 {
+            if (*t)[0] == wanted {
+                return (*t)[1] as usize;
+            }
+            t = t.add(1);
+        }
+        0
+    };
+    let (names, symbols) = (table(5) as *const c_char, table(6) as *const [u32; 6]);
+    // those that are filled in at the beginning, and those of functions
+    for (at, size) in [(table(7), table(8)), (table(23), table(2))] {
+        for r in 0..size / 24 {
+            let [place, info, _] = *(at as *const [u64; 3]).add(r);
+            let (kind, symbol) = (info as u32, (info >> 32) as usize);
+            if matches!(kind, 6 | 7)
+                && CStr::from_ptr(names.add((*symbols.add(symbol))[0] as usize)).to_bytes() == name.as_bytes()
+            {
+                f((p.base + place as usize) as *mut *const c_void);
+            }
+        }
+    }
+}
+/// What it holds for this function. Not every program has all of them.
+///
+/// # Safety
+/// `F` is the type of that function.
+pub unsafe fn original<F: Copy>(name: &str) -> Option<F> {
+    let mut there = null();
+    each_place(name, |place| there = *place);
+    (!there.is_null()).then(|| std::mem::transmute_copy(&there))
+}
+/// Leads all calls of this function that the program makes to another one.
+///
+/// # Safety
+/// That has to take and return the same.
+pub unsafe fn redirect(name: &str, to: *const c_void) {
+    each_place(name, |place| {
+        let page = place as usize / PAGE * PAGE;
+        libc::mprotect(page as *mut c_void, 2 * PAGE, libc::PROT_READ | libc::PROT_WRITE);
+        *place = to;
+    });
+}
+
+type Next = unsafe extern "C" fn(*mut libc::DIR) -> *mut libc::dirent64;
+static NEXT: OnceLock<Next> = OnceLock::new();
+unsafe extern "C" fn next(folder: *mut libc::DIR) -> *mut libc::dirent64 {
+    let there = NEXT.get().unwrap()(folder);
+    if !there.is_null() && super::breaks_off_at(OsStr::from_bytes(CStr::from_ptr((*there).d_name.as_ptr()).to_bytes()))
+    {
+        *libc::__errno_location() = libc::EIO;
+        return null_mut();
+    }
+    there
+}
+pub(super) fn watch_listings() {
+    NEXT.get_or_init(|| unsafe {
+        let there = original("readdir64").expect("folders are listed in another way");
+        redirect("readdir64", next as *const c_void);
+        there
+    });
 }

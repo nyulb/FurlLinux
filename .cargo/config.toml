@@ -24,4 +24,5 @@ rustflags = [
 
 [alias]
 sizes = ["build", "-q", "--profile", "sizes", "--config", "target.x86_64-pc-windows-msvc.linker='rust-lld'"]
-fuzz = "run -q -p furl-tests --features fuzz --profile quick --bin fuzz --"
+# The very program that tools/fuzz.py builds: some of the contents come from it, so another one would not find the same mistakes.
+fuzz = ["run", "-q", "-p", "furl-tests", "--features", "fuzz", "--profile", "sizes", "--config", "target.x86_64-pc-windows-msvc.linker='rust-lld'", "--bin", "fuzz", "--"]

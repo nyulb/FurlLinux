@@ -1,7 +1,8 @@
 //! Gets files from the web, over HTTPS only, with the network code, certificates and proxy settings of Windows.
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, MutexGuard};
 
+use windows::Win32::Foundation::WIN32_ERROR;
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
@@ -60,8 +61,6 @@ impl Drop for Handle {
         _ = unsafe { WinHttpCloseHandle(self.0) };
     }
 }
-// WinHTTP lets other threads close a handle.
-unsafe impl Send for Handle {}
 
 /// WinHTTP's own errors have no text in the system's tables.
 fn describe(e: &Error) -> String {
@@ -79,26 +78,83 @@ fn describe(e: &Error) -> String {
 const STOPPED: &str = "The download was stopped.";
 const NO_ADDRESS: &str = "That is no address for updates.";
 
-/// The request that is under way. Closing its handle is the only way out of a call that waits for a server.
+/// What there is to know about the request that is under way.
 #[derive(Default)]
-struct Request {
-    handle: Option<Handle>,
+struct News {
+    /// What the last call has led to: a number of bytes, or an error.
+    came: Option<std::result::Result<u32, u32>>,
+    /// Nothing more will be said about this request.
+    closed: bool,
+    /// Somebody does not want it any more, nor any other one.
     stopped: bool,
 }
+/// WinHTTP tells from threads of its own how things are. So whoever waits for a server can also be told to stop.
+#[derive(Default)]
+struct Line {
+    news: Mutex<News>,
+    more: Condvar,
+}
+impl Line {
+    fn news(&self) -> MutexGuard<'_, News> {
+        self.news.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn say(&self, what: impl FnOnce(&mut News)) {
+        what(&mut self.news());
+        self.more.notify_all();
+    }
+    fn wait_for<T>(&self, mut what: impl FnMut(&mut News) -> Option<T>) -> T {
+        let mut news = self.news();
+        loop {
+            if let Some(x) = what(&mut news) {
+                return x;
+            }
+            news = self.more.wait(news).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    /// What a call of WinHTTP leads to in the end.
+    fn after(&self, call: Result<()>) -> Result<u32> {
+        call?;
+        let stopped = Err(ERROR_WINHTTP_OPERATION_CANCELLED);
+        let came = self.wait_for(|news| if news.stopped { Some(stopped) } else { news.came.take() });
+        came.map_err(|code| WIN32_ERROR(code).into())
+    }
+    unsafe extern "system" fn hear(_: *mut c_void, line: usize, what: u32, about: *mut c_void, size: u32) {
+        let Some(line) = (unsafe { (line as *const Line).as_ref() }) else { return };
+        match what {
+            WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE | WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => {
+                line.say(|news| news.came = Some(Ok(0)));
+            }
+            WINHTTP_CALLBACK_STATUS_READ_COMPLETE => line.say(|news| news.came = Some(Ok(size))),
+            WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
+                let code = unsafe { (*about.cast::<WINHTTP_ASYNC_RESULT>()).dwError };
+                line.say(|news| news.came = Some(Err(code)));
+            }
+            WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING => line.say(|news| news.closed = true),
+            _ => {}
+        }
+    }
+}
+/// Closed by whoever has made it and by nobody else, as another thread could do that in the middle of a call. When this is gone, WinHTTP has
+/// finished with the request and with the memory that it was given.
+struct Request<'a>(Option<Handle>, &'a Line);
+impl Drop for Request<'_> {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        self.1.wait_for(|news| news.closed.then_some(()));
+    }
+}
+
 pub struct WindowsWeb {
     /// How the program introduces itself.
     name: String,
-    request: Mutex<Request>,
+    line: Line,
 }
 impl WindowsWeb {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), request: Mutex::default() }
-    }
-    fn request(&self) -> std::sync::MutexGuard<'_, Request> {
-        self.request.lock().unwrap_or_else(|e| e.into_inner())
+        Self { name: name.into(), line: Line::default() }
     }
     fn broken(&self, e: &Error) -> Answer {
-        Answer::failed(if self.request().stopped { STOPPED.into() } else { describe(e) })
+        Answer::failed(if self.line.news().stopped { STOPPED.into() } else { describe(e) })
     }
     fn ask(&self, url: &[u16], take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Answer> {
         // a length of 0 would mean "up to the next zero", wherever that may be
@@ -126,7 +182,7 @@ impl WindowsWeb {
             let some = |h: *mut c_void| if h.is_null() { Err(Error::from_thread()) } else { Ok(Handle(h)) };
             let name = HSTRING::from(&self.name);
             let none = PCWSTR::null();
-            let session = WinHttpOpen(&name, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, none, none, 0);
+            let session = WinHttpOpen(&name, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, none, none, WINHTTP_FLAG_ASYNC);
             let session = some(session)?;
             _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 30_000);
             let connection = some(WinHttpConnect(session.0, &host, parts.nPort, 0))?;
@@ -134,23 +190,30 @@ impl WindowsWeb {
             let request =
                 WinHttpOpenRequest(connection.0, w!("GET"), &path, none, none, std::ptr::null(), WINHTTP_FLAG_SECURE);
             let handle = some(request)?;
-            {
-                let mut now = self.request();
-                if now.stopped {
-                    return Ok(Answer::failed(STOPPED));
-                }
-                now.handle = Some(handle);
+            let line = &raw const self.line as usize;
+            WinHttpSetOption(Some(request), WINHTTP_OPTION_CONTEXT_VALUE, Some(&line.to_ne_bytes()))?;
+            let events = WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE
+                | WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE
+                | WINHTTP_CALLBACK_STATUS_READ_COMPLETE
+                | WINHTTP_CALLBACK_STATUS_REQUEST_ERROR
+                | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+            let before = WinHttpSetStatusCallback(request, Some(Line::hear), events, 0);
+            if before.is_some_and(|f| f as usize == usize::MAX) {
+                return Err(Error::from_thread()); // nobody would ever hear anything
             }
-            let result = Self::answer(request, take);
-            let handle = self.request().handle.take();
-            drop(handle);
-            result
+            self.line.say(|news| (news.came, news.closed) = (None, false));
+            let mut buffer = vec![0u8; 128 << 10]; // longer there than the request
+            let _open = Request(Some(handle), &self.line);
+            self.answer(request, &mut buffer, take)
         }
     }
-    unsafe fn answer(request: *mut c_void, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Answer> {
+    unsafe fn answer(
+        &self, request: *mut c_void, buffer: &mut [u8], take: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Answer> {
         unsafe {
-            WinHttpSendRequest(request, None, None, 0, 0, 0)?;
-            WinHttpReceiveResponse(request, std::ptr::null_mut())?;
+            let (line, none) = (&self.line, std::ptr::null_mut());
+            line.after(WinHttpSendRequest(request, None, None, 0, 0, &raw const *line as usize))?;
+            line.after(WinHttpReceiveResponse(request, none))?;
             let (mut status, mut size) = (0u32, 4);
             let what = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
             let to = Some((&raw mut status).cast());
@@ -159,10 +222,9 @@ impl WindowsWeb {
             if !answer.good() {
                 return Ok(answer);
             }
-            let mut buffer = vec![0u8; 128 << 10];
             loop {
-                let mut n = 0;
-                WinHttpReadData(request, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut n)?;
+                let (to, room) = (buffer.as_mut_ptr().cast(), buffer.len() as u32);
+                let n = line.after(WinHttpReadData(request, to, room, std::ptr::null_mut()))?;
                 if n == 0 {
                     return Ok(answer);
                 }
@@ -179,14 +241,44 @@ impl Web for WindowsWeb {
         self.ask(&url, take).unwrap_or_else(|e| self.broken(&e))
     }
     fn stop(&self) {
-        let handle = {
-            let mut request = self.request();
-            request.stopped = true;
-            request.handle.take()
-        };
-        drop(handle);
+        self.line.say(|news| news.stopped = true);
     }
     fn resume(&self) {
-        self.request().stopped = false;
+        self.line.say(|news| news.stopped = false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Somebody takes the call and never says a word. Whenever one gives up, that has to work at once, and nothing may be left over for
+    /// the next request.
+    #[test]
+    fn a_server_that_says_nothing() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/x", server.local_addr().unwrap());
+        let web = WindowsWeb::new("Furl/test");
+        for round in 0..60u64 {
+            web.resume();
+            let start = Instant::now();
+            let answer = std::thread::scope(|s| {
+                let asked = s.spawn(|| web.fetch(&url, &mut |_| true));
+                std::thread::sleep(Duration::from_micros(round * round * 40));
+                web.stop();
+                asked.join().unwrap()
+            });
+            assert_eq!((answer.status, &answer.error[..]), (0, STOPPED), "round {round}");
+            assert!(start.elapsed() < Duration::from_secs(5), "round {round} took {:?}", start.elapsed());
+        }
+        // stopped before it begins, and an address where nobody is
+        assert_eq!(web.fetch(&url, &mut |_| true).error, STOPPED);
+        web.resume();
+        drop(server);
+        let answer = web.fetch(&url, &mut |_| true);
+        assert!(answer.status == 0 && !answer.error.is_empty() && answer.error != STOPPED, "{answer:?}");
     }
 }

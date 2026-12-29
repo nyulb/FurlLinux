@@ -1,0 +1,20 @@
+name: An idea or a wish
+description: Something that Furl should do, or do better
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you want to do, and what is in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could Furl do it?
+      description: If another program does it well, say which one.
+  - type: textarea
+    id: numbers
+    attributes:
+      label: For size or speed, the kind of data and your numbers
+      description: For example against 7-Zip or zstd, with the commands.

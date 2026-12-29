@@ -101,6 +101,8 @@ pub struct ArchiveList {
     resizing: Cell<Option<Resizing>>,
     /// On a very wide window the rest stays empty, as in Explorer.
     widest_name: Cell<f32>,
+    /// All widths are for text that needs so much room.
+    room: Cell<f32>,
     name_limited: Cell<bool>,
     selection: RefCell<Selection>,
     /// What was selected before the rubber band.
@@ -129,6 +131,7 @@ impl ArchiveList {
             down_column: Cell::default(),
             resizing: Cell::default(),
             widest_name: Cell::new(860.0),
+            room: Cell::new(1.0),
             name_limited: Cell::default(),
             selection: RefCell::default(),
             band_base: RefCell::default(),
@@ -223,9 +226,10 @@ impl ArchiveList {
         self.sort.set(sort);
         self.repaint();
     }
-    /// Of all columns but the name, and then how wide that may be.
+    /// Of all columns but the name, and then how wide that may be. As they are in the normal look.
     pub fn set_widths(&self, widths: &[f32]) {
-        let mut columns = self.columns.get();
+        self.room.set(1.0);
+        let mut columns = COLUMNS;
         for (col, width) in columns[1..].iter_mut().zip(widths) {
             col.width = width.max(col.least);
         }
@@ -236,14 +240,20 @@ impl ArchiveList {
         self.relayout();
     }
     pub fn widths(&self) -> Vec<f32> {
-        self.columns.get()[1..].iter().map(|c| c.width).chain([self.widest_name.get()]).collect()
+        let all = self.columns.get();
+        all[1..].iter().map(|c| c.width).chain([self.widest_name.get()]).map(|w| w / self.room.get()).collect()
     }
     fn place_columns(&self) {
         let mut columns = self.columns.get();
+        let room = self.ui().text().room();
+        let by = room / self.room.replace(room);
+        columns.iter_mut().for_each(|c| (c.width, c.least) = (c.width * by, c.least * by));
+        self.widest_name.set(self.widest_name.get() * by);
+        let least = LEAST_NAME * room;
         columns.iter_mut().for_each(|c| c.shown = true);
         let mut rest = self.rect().w - RIGHT - columns[1..].iter().map(|c| c.width).sum::<f32>();
         // Not enough room for the name (and its path, in search results): give up the least useful columns first.
-        let wanted = if self.searching.get() { LEAST_NAME + 130.0 } else { LEAST_NAME };
+        let wanted = if self.searching.get() { least + 130.0 } else { least };
         for i in [5, 4, 2, 3] {
             if rest >= wanted {
                 break;
@@ -253,7 +263,7 @@ impl ArchiveList {
         }
         let widest = self.widest_name.get();
         self.name_limited.set(rest > widest);
-        columns[0].width = rest.clamp(LEAST_NAME, widest.max(LEAST_NAME));
+        columns[0].width = rest.clamp(least, widest.max(least));
         let mut x = 0.0;
         for c in columns.iter_mut().filter(|c| c.shown) {
             c.x = x;
@@ -282,7 +292,7 @@ impl ArchiveList {
     fn resize_to(&self, r: Resizing, x: f32) {
         let mut columns = self.columns.get();
         if r.name {
-            self.widest_name.set((r.left + x - r.from).max(LEAST_NAME));
+            self.widest_name.set((r.left + x - r.from).max(LEAST_NAME * self.room.get()));
             return self.relayout();
         }
         // The edge belongs to both neighbours: what one gains the other gives. The name takes what is left.
@@ -407,7 +417,7 @@ impl List for ArchiveList {
                 Column::Packed => _ = c.text(cell, &bytes(n.packed), number, quiet),
                 Column::Saved if n.size != 0 => {
                     let percent = format::saved_percent(n.size, n.packed);
-                    c.text(cell.cut_right(34.0, 0.0), &format!("{percent}%"), number, quiet);
+                    c.text(cell.cut_right(34.0 * c.room(), 0.0), &format!("{percent}%"), number, quiet);
                     cell.cut_left(12.0, 0.0);
                     let track = cell.middle(cell.w.min(60.0), 4.0);
                     c.fill(track, c[Tok::Text3].alpha(0.28), 2.0);

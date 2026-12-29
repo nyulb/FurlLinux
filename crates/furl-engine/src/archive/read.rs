@@ -354,7 +354,10 @@ pub fn restore(c: &Container, g: &Group, which: &Ranges, job: Job, chained: bool
         ready: &|_, _| Ok(()),
         earlier: &|_, _| Err(Fault::Damaged),
     };
-    decode_group(g, &wanted, ends, Job { bytes_done: &not_counted, ..job }, chained, None)?;
+    // to ask for no part of a group means all of it, and that can take others
+    if !wanted.is_empty() {
+        decode_group(g, &wanted, ends, Job { bytes_done: &not_counted, ..job }, chained, None)?;
+    }
     unsafe { Kept::new(g, which, raw.get(), job.pool) }
 }
 
@@ -370,7 +373,7 @@ pub fn read_back(c: &Container, files: &[Item], pool: &Pool, stop: &StopToken) -
         }
     }
     let _span = trace::span("(read back)");
-    let status = Status::new(Phase::Finishing);
+    let status = Status::new(Phase::Finishing, stop);
     let job = Job { pool, stop, bytes_done: &status.bytes_done };
     let items = heap::gather(0..files.len() as u32);
     decode_items(c, files, false, Request { items, target: &Judge, job, status: &status, limit: None })

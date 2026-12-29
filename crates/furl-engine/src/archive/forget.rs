@@ -198,14 +198,14 @@ impl Work<'_> {
                 groups.add(without_dead_copies(g, l));
                 continue;
             }
-            let (new, own) = self.renew(&c, i, l, &files, scribe.at, &pool)?;
             let size = |g: &Group| stored_size(g, c.cipher.is_some());
-            if size(&new) < size(g) {
-                scribe.at += size(&new);
-                renewed[i] = Some(own);
-                groups.add(new);
-            } else {
-                groups.add(without_dead_copies(g, l));
+            match self.renew(&c, i, l, &files, scribe.at, &pool)? {
+                Some((new, own)) if size(&new) < size(g) => {
+                    scribe.at += size(&new);
+                    renewed[i] = Some(own);
+                    groups.add(new);
+                }
+                _ => groups.add(without_dead_copies(g, l)),
             }
         }
 
@@ -275,10 +275,10 @@ impl Work<'_> {
         Ok(files)
     }
 
-    /// Packs what is needed of a group once more.
+    /// Packs what is needed of a group once more. None if that cannot be done.
     fn renew(
         &self, c: &Container, i: usize, live: &Live, files: &BTreeMap<u64, u64>, position: u64, pool: &Pool,
-    ) -> Res<(Group, Ranges)> {
+    ) -> Res<Option<(Group, Ranges)>> {
         let _span = trace::span("(renew)");
         let groups = &c.index.groups;
         let old = &groups[i];
@@ -289,6 +289,11 @@ impl Work<'_> {
         let contents_end = all.iter().last().map_or(0, |s| s.offset + s.size).max(old.raw_size);
         let notes: u64 = remakes.iter().map(|m| m.notes_size).sum();
         let whole = contents_end + notes;
+        // Up to 1.5.2, a file that went on behind some content by chance like the notes there was copied from these as well. Such bytes have to
+        // stay where they are, but the notes lie behind everything else, and the next group begins where this one ended.
+        if whole > old.whole() {
+            return Ok(None);
+        }
 
         // what is made again is not needed for that
         let mut wanted = Ranges::default();
@@ -452,7 +457,7 @@ impl Work<'_> {
             sums(pool, all, |at, n| &k.data[at..at + n])
         });
         match after {
-            Ok(after) if after == before => Ok((new, own)),
+            Ok(after) if after == before => Ok(Some((new, own))),
             Ok(_) | Err(Fault::Damaged) => Err(mistake(c.file.path())),
             Err(e) => Err(e),
         }
@@ -561,7 +566,7 @@ impl Work<'_> {
 pub fn forget(
     archive: &Path, numbers: &[u32], options: &CreateOptions, progress: Option<ProgressFn<'_>>, stop: &StopToken,
 ) -> Result<Stats> {
-    let status = Status::new(Phase::Scanning);
+    let status = Status::new(Phase::Scanning, stop);
     let work = Work { options, status: &status, stop };
     reporting(&status, progress, || attempt(|| work.run(archive, numbers))).map_err(|e| e.into_error(archive))
 }

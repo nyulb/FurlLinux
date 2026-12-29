@@ -5,7 +5,7 @@ in ../archives.rs. They only need to be made again if something is to be added.
                                            with versions, only theirs are made and all others stay. Photographs need Pillow.
 
 Two were made by hand: 1.5.0-2-linux.furl by the version for Linux, from a folder with links, rights and names that Windows does not take, and 1.5.0-2-image.furl
-by `furl m` from a volume in ../images.
+by `furl m` from a volume in ../images. And one is an archive that 1.5.0 itself could not open: 1.5.0-3-overlap.furl, of five made-up pictures, two of them twice.
 
 What is in there comes from this repository or is made up, so that nobody else has rights in it. It takes every codec and transform there
 was: prose, source code, UTF-16, tables, machine code, sounds and pictures of all shapes, dense and random data, streams of DEFLATE,
@@ -131,6 +131,25 @@ def versions(furl, archive, desk, level, more):
     subprocess.run([furl, "f", "-q", *more, archive, "3"], check=True, cwd=desk)
 
 
+def notes(furl, archive, desk, level):
+    """Two versions, of which nobody could take out the first one up to 1.5.2. What is packed in a file goes on in the second version, with the byte
+    that the notes about its packer begin with. That was copied from there as well, so there was no room for the notes any more."""
+    text = b"".join(read("docs/" + n) for n in ("DESIGN.md", "FORMAT.md", "RESEARCH.md"))[:100_003]  # with that byte a multiple of four
+    assert len(text) == 100_003
+    first = {"packed.gz": gzip.compress(text, 6, mtime=0), "gone.bin": R.randbytes(20_000)}
+    for byte in range(256):
+        if os.path.exists(archive):
+            os.remove(archive)
+        for files in (first, {"packed.gz": first["packed.gz"], "longer.txt": text + bytes([byte]) + b"and so on"}):
+            shutil.rmtree(desk, ignore_errors=True)
+            write(desk, files)
+            subprocess.run([furl, "s", "-" + level, "-q", archive, "."], check=True, cwd=desk)
+        shutil.copyfile(archive, archive + ".try")
+        if subprocess.run([furl, "f", "-q", archive + ".try", "1"], cwd=desk, capture_output=True).returncode:
+            return
+    sys.exit("none of these is what the notes begin with")
+
+
 def main():
     programs, wanted = sys.argv[1], sys.argv[2:]
     with tempfile.TemporaryDirectory(prefix="furl-released-") as work:
@@ -156,6 +175,7 @@ def main():
             ("1.0.0", "13", small, []), ("1.3.1", "23", large, []), ("1.4.1", "123", small, []), ("1.4.1", "2", large, []),
             ("1.0.0", "3", os.path.join(small, "table"), []), ("1.4.1", "0", os.path.join(small, "packed"), []), ("1.4.1", "3", os.path.join(small, "source"), ["-p", "secret"]),
             ("1.5.0", "123", small, []), ("1.5.0", "123", new, []), ("1.5.0", "2", large, []), ("1.5.0", "2", "versions", []), ("1.5.0", "3", "versions", ["-p", "secret"]),
+            ("1.5.2", "2", "notes", []),
         ):
             if wanted and version not in wanted:
                 continue
@@ -165,6 +185,8 @@ def main():
                 furl = os.path.join(programs, version, "furl.exe")
                 if folder == "versions":
                     versions(furl, to, os.path.join(work, "desk"), level, more)
+                elif folder == "notes":
+                    notes(furl, to, os.path.join(work, "desk"), level)
                 else:
                     subprocess.run([furl, "a", "-" + level, "-q", *more, to, "."], check=True, cwd=folder)
                 shutil.copyfile(to, os.path.join(HERE, name))

@@ -17,7 +17,7 @@ use super::wayland::{self, Button, Clipboard, Event, ResizeEdge, Shown, Touch, W
 use super::{desktop, platform};
 use crate::base::geom::*;
 use crate::core::app::App;
-use crate::core::settings::Settings;
+use crate::core::settings::{Settings, ThemeChoice};
 use crate::core::worker::Inbox;
 use crate::gfx::canvas::Canvas;
 use crate::gfx::device::{Gfx, Image, render_offscreen};
@@ -25,12 +25,13 @@ use crate::gfx::text::{TextEngine, Type};
 use crate::gfx::theme::{Color, Tok};
 use crate::ui::anim::enable_motion;
 use crate::ui::controls::{DRAG_LABEL_HEIGHT, DRAG_LABEL_ROOM, draw_drag_label};
-use crate::ui::host::{Command, DragOut, Host, Post, TaskbarState};
+use crate::ui::host::{Command, DragOut, Host, Load, Post, TaskbarState};
 use crate::ui::widget::{Cursor, KeyEvent, Mods, MouseEvent, Role, WheelEvent, key, when};
 use crate::update::Updates;
 use crate::update::updates::Changed;
 use crate::views::title_bar::CaptionPart;
 
+/// In units of the layout, like everything that the app says.
 const LEAST: Size = Size { w: 760.0, h: 520.0 };
 const DEFAULT: Size = Size { w: 1080.0, h: 720.0 };
 /// Along the top edge, and along all others where there is no shadow around the window.
@@ -141,6 +142,7 @@ pub struct Window {
     text: Rc<TextEngine>,
     app: OnceCell<Rc<App>>,
     started: Instant,
+    /// Pixels for one of the logical pixels that the compositor counts in.
     scale: Cell<f64>,
     refresh_rate: Cell<u32>,
     place: Cell<Place>,
@@ -158,6 +160,8 @@ pub struct Window {
     painting: Cell<bool>,
     closed: Cell<bool>,
     fit_wanted: Cell<bool>,
+    /// The compact look has been switched on or off.
+    rescale_wanted: Cell<bool>,
     // the mouse, a finger, the keyboard
     pointer: Cell<Point>,
     cursor: Cell<Option<CursorIcon>>,
@@ -175,6 +179,8 @@ pub struct Window {
     incoming_files: OnceCell<Inbox<(u32, Vec<PathBuf>)>>,
     outgoing: RefCell<Option<Outgoing>>,
     looks: OnceCell<Inbox<platform::Look>>,
+    /// What has been chosen in other windows.
+    choices: OnceCell<Inbox<(ThemeChoice, bool)>>,
     news: OnceCell<Inbox<()>>,
     busy: RefCell<Option<(PathBuf, File)>>,
     /// With what others have started us, to come to the front.
@@ -210,6 +216,7 @@ impl Window {
             painting: Cell::default(),
             closed: Cell::default(),
             fit_wanted: Cell::default(),
+            rescale_wanted: Cell::default(),
             pointer: Cell::default(),
             cursor: Cell::default(),
             pressed: Cell::default(),
@@ -225,6 +232,7 @@ impl Window {
             incoming_files: OnceCell::new(),
             outgoing: RefCell::default(),
             looks: OnceCell::new(),
+            choices: OnceCell::new(),
             news: OnceCell::new(),
             busy: RefCell::default(),
             token: RefCell::default(),
@@ -249,6 +257,10 @@ impl Window {
         let to = looks.sender(self);
         platform::Look::watch(move |look| to.send(look));
         _ = self.looks.set(looks);
+        let choices = Inbox::new(self.told(|w, (theme, compact)| w.app().use_look(theme, compact)));
+        let to = choices.sender(self);
+        platform::hear_look(self.family(), move |look| to.send(look));
+        _ = self.choices.set(choices);
         if let Some(make) = o.updates {
             let inbox = Inbox::new(self.told(|w, ()| w.app().updates_changed()));
             let news = inbox.sender(self);
@@ -339,6 +351,9 @@ impl Window {
                 return;
             }
         }
+        if self.rescale_wanted.take() {
+            self.safely(|| self.rescale());
+        }
         if self.fit_wanted.take() {
             self.fit();
         }
@@ -368,6 +383,39 @@ impl Window {
 
     // ---- place on screen
 
+    /// Pixels for one unit of the layout.
+    fn layout_scale(&self) -> f32 {
+        self.app().scale_on(self.scale.get() as f32)
+    }
+    /// Logical pixels for one unit of the layout: 1, or less in the compact look.
+    fn unit(&self) -> f32 {
+        self.layout_scale() / self.scale.get() as f32
+    }
+    /// Logical pixels for something in the layout.
+    fn whole(&self, s: Size) -> (u32, u32) {
+        // a bit less, or what is exact becomes one more
+        let px = |v: f32| (v * self.unit() - 0.01).ceil().max(1.0) as u32;
+        (px(s.w), px(s.h))
+    }
+    /// A width is there for words.
+    fn roomy(&self, s: Size) -> Size {
+        size(s.w * self.text.room(), s.h)
+    }
+    /// The window stays as large as it is, unless the new look needs more. The small one fits itself around its contents.
+    fn rescale(&self) {
+        if self.fixed.get().is_some() {
+            self.fit();
+        } else {
+            let (least, place) = (self.whole(self.roomy(LEAST)), self.place.get());
+            self.wayland.borrow().window().set_min_size(Some(least));
+            if place.floats() {
+                let size = (place.size.0.max(least.0), place.size.1.max(least.1));
+                self.normal.set(size);
+                self.place.set(Place { size, ..place });
+            }
+        }
+        self.take_size();
+    }
     /// As large as it was last time.
     pub fn show(&self) {
         let app = self.app();
@@ -375,18 +423,22 @@ impl Window {
         let wayland = self.wayland.borrow();
         let window = wayland.window();
         let size = if app.is_small() {
-            let size = whole(app.small_size());
+            let size = self.whole(app.small_size());
             self.fixed.set(Some(size));
             window.set_max_size(Some(size));
             window.set_min_size(Some(size));
             size
         } else {
-            window.set_min_size(Some(whole(LEAST)));
+            let least = self.whole(self.roomy(LEAST));
+            window.set_min_size(Some(least));
             if saved.maximized {
                 window.set_maximized();
             }
-            let least = whole(LEAST);
-            if saved.w > 0 { (least.0.max(saved.w as u32), least.1.max(saved.h as u32)) } else { whole(DEFAULT) }
+            if saved.w > 0 {
+                (least.0.max(saved.w as u32), least.1.max(saved.h as u32))
+            } else {
+                self.whole(self.roomy(DEFAULT))
+            }
         };
         self.normal.set(size);
         self.place.set(Place { size, active: true, ..Place::default() });
@@ -398,7 +450,7 @@ impl Window {
     }
     /// Makes a small window as large as it has to be.
     fn fit(&self) {
-        let size = whole(self.app().small_size());
+        let size = self.whole(self.app().small_size());
         if self.fixed.get().is_none_or(|now| now == size) {
             return;
         }
@@ -430,7 +482,7 @@ impl Window {
     }
     fn take_size(&self) {
         let (_, (w, h), _) = self.pixels();
-        let scale = self.scale.get() as f32;
+        let scale = self.layout_scale();
         self.app().ui.resize(size(w as f32 / scale, h as f32 / scale), scale);
         self.invalidate();
     }
@@ -483,7 +535,7 @@ impl Window {
         }
         let mut wanted = false;
         let drawn = self.gfx.draw_on(picture, || {
-            if let Ok(canvas) = Canvas::new(&self.gfx, &self.text, &theme, scale as f32, started) {
+            if let Ok(canvas) = Canvas::new(&self.gfx, &self.text, &theme, self.layout_scale(), started) {
                 canvas.clear(canvas[Tok::Bg]);
                 app.ui.paint(&canvas);
                 wanted = canvas.frame_wanted();
@@ -525,10 +577,11 @@ impl Window {
 
     // ---- what happens
 
-    /// In DIPs, from the corner of the window itself.
+    /// In units of the layout, from the corner of the window itself.
     fn inside(&self, at: (f64, f64)) -> Point {
         let margin = f64::from(self.place.get().margin());
-        point((at.0 - margin) as f32, (at.1 - margin) as f32)
+        let unit = self.unit();
+        point((at.0 - margin) as f32 / unit, (at.1 - margin) as f32 / unit)
     }
     fn mods(&self) -> Mods {
         let mods = self.wayland.borrow().state.mods;
@@ -628,7 +681,7 @@ impl Window {
             }
             Event::Wheel { notches, exact } => {
                 // three lines, as nearly everywhere
-                let dy = exact.unwrap_or(notches * 96.0) as f32;
+                let dy = exact.map_or(notches as f32 * 96.0, |dy| dy as f32 / self.unit());
                 ui.wheel(&WheelEvent { at: self.pointer.get(), dy, precise: exact.is_some() });
             }
             Event::Finger { at, step, serial } => self.touched(self.inside(at), step, serial),
@@ -672,7 +725,8 @@ impl Window {
         if self.fixed.get().is_some() || place.maximized {
             return None;
         }
-        let (w, h) = (place.size.0 as f32, place.size.1 as f32);
+        let unit = self.unit();
+        let (w, h) = (place.size.0 as f32 / unit, place.size.1 as f32 / unit);
         let side = if place.floats() { 0.0 } else { RESIZE_BAND };
         let (mut left, mut right) = (p.x < side, p.x >= w - side);
         let (mut top, mut bottom) = (p.y < RESIZE_BAND, p.y >= h - side);
@@ -725,7 +779,8 @@ impl Window {
         let on_caption = matches!(part, CaptionPart::Caption | CaptionPart::Icon);
         let menu = || {
             ui.close_menus();
-            let at = (p.x as i32, p.y as i32);
+            let unit = self.unit();
+            let at = ((p.x * unit) as i32, (p.y * unit) as i32);
             self.wayland.borrow().window_menu(serial, at);
         };
         match button {
@@ -936,10 +991,6 @@ impl Window {
     }
 }
 
-fn whole(size: Size) -> (u32, u32) {
-    (size.w.ceil() as u32, size.h.ceil() as u32)
-}
-
 /// What is around the picture of the window.
 struct Frame {
     wide: usize,
@@ -1054,6 +1105,14 @@ impl Drop for Window {
     }
 }
 
+impl Window {
+    /// Windows with the same settings look the same. Copies with a file of their own keep to themselves.
+    fn family(&self) -> String {
+        let own = || format!("process {}", std::process::id());
+        self.options.settings.as_ref().map_or_else(own, |file| file.to_string_lossy().into_owned())
+    }
+}
+
 fn busy_folder() -> Option<PathBuf> {
     Some(crate::start::runtime_folder()?.join("busy"))
 }
@@ -1094,6 +1153,19 @@ impl Host for Window {
     }
     fn theme_changed(&self, _dark: bool) {
         self.invalidate();
+    }
+    fn scale_changed(&self) {
+        // Not at once: somebody is in the middle of a click, and the size of the window may change.
+        self.rescale_wanted.set(true);
+    }
+    fn tell_look(&self, theme: ThemeChoice, compact: bool) {
+        platform::tell_look(self.family(), theme, compact);
+    }
+    fn load(&self) -> Load {
+        platform::load()
+    }
+    fn run_in_background(&self, on: bool) {
+        platform::run_in_background(on);
     }
     fn window_command(&self, command: Command) {
         match command {
@@ -1193,8 +1265,9 @@ impl Host for Window {
         };
         let wide = self.text.measure(&text, Type::RowStrong).w.min(260.0) + DRAG_LABEL_ROOM;
         // Pictures under the mouse only know whole scales.
-        let scale = self.scale.get().ceil() as f32;
-        let px = |v: f32| (v * scale).ceil() as u32 / scale as u32 * scale as u32;
+        let whole = self.scale.get().ceil() as f32;
+        let scale = self.app().scale_on(whole);
+        let px = |v: f32| ((v * scale).ceil() as u32).next_multiple_of(whole as u32);
         let theme = self.app().theme();
         let picture = render_offscreen(&self.gfx, px(wide), px(DRAG_LABEL_HEIGHT), 96.0 * scale, || {
             if let Ok(c) = Canvas::new(&self.gfx, &self.text, &theme, scale, self.now()) {
@@ -1211,7 +1284,7 @@ impl Host for Window {
         }
         *self.outgoing.borrow_mut() = Some(Outgoing { drag: Some(drag), dolphin, ..Outgoing::default() });
         let picture = picture.ok();
-        let shown = picture.as_ref().map(|image| (image, f64::from(scale), (14, 18)));
+        let shown = picture.as_ref().map(|image| (image, f64::from(whole), (14, 18)));
         if self.wayland.borrow_mut().drag_out(kinds, shown) {
             self.run_until(&|| {
                 self.outgoing.borrow().as_ref().is_none_or(|out| {

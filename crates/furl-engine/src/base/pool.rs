@@ -2,7 +2,7 @@
 use core::any::Any;
 use core::cell::Cell;
 use core::ptr::null;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -11,6 +11,7 @@ use std::thread::JoinHandle;
 use super::disk::{DiskFailed, with_disk};
 use super::memory::{self, NoMemory};
 use super::{Apart, Fault, Res, Sent, heap, per_thread, system};
+use crate::api::Signal;
 use crate::{Errc, Error, StopToken};
 
 /// Higher runs first. Long tasks get high priorities so that they do not end up alone at the end of a job.
@@ -51,18 +52,18 @@ pub fn attempt<R>(f: impl FnOnce() -> Res<R>) -> Res<R> {
 }
 
 // Codecs know nothing about jobs, but some of their loops take a second. So every thread remembers whom it works for.
-thread_local!(static STOP: Cell<*const AtomicBool> = const { Cell::new(null()) });
+thread_local!(static STOP: Cell<*const Signal> = const { Cell::new(null()) });
 /// What a task ends with that nobody needs any more.
 struct Stopped;
 /// Until the end of the innermost `attempt()`. The token has to live that long.
 pub fn works_for(stop: &StopToken) {
-    STOP.set(stop.flag());
+    STOP.set(stop.signal());
 }
-/// Whether the job of this thread has been cancelled.
+/// Whether the job of this thread has been cancelled. Waits while it is paused.
 #[inline(always)]
 pub fn cancelled() -> bool {
     let stop = STOP.get();
-    !stop.is_null() && unsafe { (*stop).load(Ordering::Relaxed) }
+    !stop.is_null() && unsafe { (*stop).stopped() }
 }
 /// Leaves the task if that is so, or if memory has run out.
 #[inline(always)]

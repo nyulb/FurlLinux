@@ -18,17 +18,16 @@ use windows_sys::Win32::System::Ioctl::{
     GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
-use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
-use windows_sys::Win32::System::Threading::{CreateEventW, Sleep};
+use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, ReleaseMutex, Sleep, WaitForSingleObject};
 
 pub use mapping::{Mapping, View, load_soon};
 pub use names::{
     CASE_MATTERS, Name, archive_name, disk_name, key_of, key_of_path, name_for, name_for_others, name_from_outside,
-    pattern_for, shown_path, without_case,
+    pattern_for, shown_path, usual_path, without_case,
 };
 
 use super::scan::Facts;
-use super::{MadeUp, error_of};
+use super::{Disk, MadeUp, error_of, is_only_a, of_a_link};
 use crate::archive::attributes::{ARCHIVE, HIDDEN, READ_ONLY, SYSTEM};
 use crate::base::heap::Roomy;
 use crate::{Errc, Result};
@@ -121,7 +120,38 @@ impl File {
         let (access, share) = (GENERIC_READ | GENERIC_WRITE, if alone { 0 } else { FILE_SHARE_READ });
         let h = Self::open_handle(&name_for(path), access, share, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
         let handle = h.ok_or_else(|| last_error(path))?;
-        Ok(Self { handle: Ok(handle), path: path.to_path_buf(), together: OnceLock::new() })
+        let file = Self { handle: Ok(handle), path: path.to_path_buf(), together: OnceLock::new() };
+        file.lock()?;
+        Ok(file)
+    }
+    /// For a file that another one is going to replace. As long as this one is open nobody can open it like this once more, or to change it. Everybody can read it.
+    pub fn open_to_replace(path: &Path) -> Result<Self> {
+        let file = Self::open(path)?;
+        if file.lock()? {
+            return Ok(file);
+        }
+        // Without locks the way it is opened has to keep others away. That goes for programs as well that let nobody write while they read, so it is only for such disks.
+        // Whoever must not write to the file has to do without.
+        match Self::open_to_change(path, false) {
+            Err(e) if e.os_code != ERROR_SHARING_VIOLATION => Ok(file),
+            done => done,
+        }
+    }
+    /// Locks a byte far behind the end, where it is in nobody's way. Fails if somebody else has done so. False if this disk has no locks.
+    fn lock(&self) -> Result<bool> {
+        if is_only_a(Disk::Poor) {
+            return Ok(false);
+        }
+        let (how, mut place) = (LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, at(1 << 62, null_mut()));
+        let done = unsafe { LockFileEx(self.raw(), how, 0, 1, 0, &mut place) } != 0;
+        if !done && last_code() == ERROR_LOCK_VIOLATION {
+            return Err(error_of(IN_USE[0], &self.path));
+        }
+        Ok(done)
+    }
+    /// Which file this is, whatever has its name by now.
+    pub fn identity(&self) -> Option<Identity> {
+        Some(id_of(self.raw(), &self.path))
     }
     fn open_shared(path: &Path, share: u32) -> Result<Self> {
         let h = Self::open_handle(&name_for(path), GENERIC_READ, share, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN);
@@ -213,9 +243,10 @@ impl File {
             // By its name, like any other program would. Some drivers get rarer ways wrong.
             let flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN;
             let other = Self::open_handle(&name_for(&self.path), GENERIC_READ, Self::ALL, OPEN_EXISTING, flags)?;
-            // somebody may have put another file in its place
-            let mine = id_of(self.raw())?;
-            (id_of(other.as_raw_handle()) == Some(mine)).then_some(other)
+            // Somebody may have put another file in its place, which only a number can rule out.
+            let mine = id_of(self.raw(), &self.path);
+            let is_same = matches!(mine, Identity::Number(..)) && mine == id_of(other.as_raw_handle(), &self.path);
+            is_same.then_some(other)
         };
         self.together.get_or_init(open).as_ref()
     }
@@ -227,6 +258,9 @@ impl File {
             let n = rest.len().min(MOST) as u32;
             if unsafe { WriteFile(self.raw(), rest.as_ptr(), n, &mut put, &mut place) } == 0 {
                 return Err(last_error(&self.path));
+            }
+            if put == 0 {
+                return Err(error_of(WRITE_FAULT, &self.path)); // or this would go on for ever
             }
             done += put as usize;
         }
@@ -249,6 +283,11 @@ impl File {
     /// Marks the file for deletion when it is closed.
     pub fn discard(&self) {
         let _ = self.set(FileDispositionInfo, &FILE_DISPOSITION_INFO { DeleteFile: 1 });
+    }
+    /// Takes the name of another file, and its place, in one step: also if that one is read-only, or if somebody has it open who allows others to
+    /// delete it. For files made by `create()`. False if this disk does not know how; then nothing has happened.
+    pub fn take_place_of(&self, name: &Name) -> bool {
+        self.handle.as_ref().is_ok_and(|h| swap(h, name, true).is_ok())
     }
     /// Asks the file system or the driver of a volume.
     fn control<T, R: Default + Clone>(&self, code: u32, ask: &T, answer: &mut [R]) -> Option<usize> {
@@ -298,20 +337,47 @@ impl File {
     }
 }
 
-/// Which file on which disk.
-fn id_of(h: HANDLE) -> Option<(u64, [u8; 16])> {
+#[derive(PartialEq, Eq, Debug)]
+pub enum Identity {
+    /// Which disk, and which file there.
+    Number(u64, [u8; 16]),
+    /// Where the path leads in the end. Memory cards and many network drives have no numbers that one can rely on: two files may have the same one, and then one of them would be missing from an archive.
+    Place(PathBuf),
+}
+/// `path`: what it was opened with, for disks that do not even say where it is.
+fn id_of(h: HANDLE, path: &Path) -> Identity {
     let mut id = FILE_ID_INFO::default();
     let size = size_of::<FILE_ID_INFO>() as u32;
-    let good = unsafe { GetFileInformationByHandleEx(h, FileIdInfo, (&raw mut id).cast(), size) } != 0;
-    good.then_some((id.VolumeSerialNumber, id.FileId.Identifier))
+    if !is_only_a(Disk::Poor) && unsafe { GetFileInformationByHandleEx(h, FileIdInfo, (&raw mut id).cast(), size) } != 0
+    {
+        return Identity::Number(id.VolumeSerialNumber, id.FileId.Identifier);
+    }
+    let place = final_path(h).or_else(|| std::path::absolute(path).ok());
+    Identity::Place(place.unwrap_or_else(|| path.into()))
 }
-/// Whether two paths lead to the same file or folder. False if one of them leads nowhere.
-pub fn same_file(a: &Path, b: &Path) -> bool {
-    let id = |p: &Path| {
-        let flags = FILE_FLAG_BACKUP_SEMANTICS;
-        File::open_handle(&name_for(p), 0, File::ALL, OPEN_EXISTING, flags).and_then(|h| id_of(h.as_raw_handle()))
-    };
-    id(a).is_some_and(|a| Some(a) == id(b))
+fn final_path(h: HANDLE) -> Option<PathBuf> {
+    let mut room = vec![0u16; 512];
+    loop {
+        let n = unsafe { GetFinalPathNameByHandleW(h, room.as_mut_ptr(), room.len() as u32, 0) } as usize;
+        match n {
+            0 => return None,
+            n if n < room.len() => return Some(OsString::from_wide(&room[..n]).into()),
+            n => room.resize(n + 1, 0),
+        }
+    }
+}
+/// What tells a file or folder from all others, whatever it is called. None if the path leads nowhere.
+pub fn identity(path: &Path) -> Option<Identity> {
+    let flags = FILE_FLAG_BACKUP_SEMANTICS;
+    File::open_handle(&name_for(path), 0, File::ALL, OPEN_EXISTING, flags).map(|h| id_of(h.as_raw_handle(), path))
+}
+
+/// Whether this file has more than one name on its disk. If nobody can tell, it may.
+pub fn has_other_names(path: &Path) -> bool {
+    let mut d = BY_HANDLE_FILE_INFORMATION::default();
+    let h = File::open_handle(&name_for(path), 0, File::ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    let known = h.is_some_and(|h| unsafe { GetFileInformationByHandle(h.as_raw_handle(), &mut d) } != 0);
+    !known || d.nNumberOfLinks > 1
 }
 
 /// Reads through a handle that was opened for overlapped operations. Nothing if it fails; fewer bytes only at the end of
@@ -364,8 +430,8 @@ pub fn set_attributes(path: &Path, attributes: u32) {
         unsafe { SetFileAttributesW(name_for(path).as_ptr(), attributes & (KEEP | ARCHIVE)) };
     }
 }
-/// Puts a link in the place of a file.
-pub fn make_link(_target: &[u8], path: &Path, _modified: Option<u64>) -> Result {
+/// Makes a link.
+pub fn make_link(_target: &[u8], path: &Path, _modified: Option<u64>, _replace: bool) -> Result {
     Err(crate::Error::new(Errc::Unsupported, "Links are not extracted.", path))
 }
 /// False if there is something already.
@@ -393,14 +459,49 @@ pub fn temporary_name(target: &OsStr, end: &str) -> Option<OsString> {
 }
 /// In one step that nothing can come between. What has the name already is replaced or, unless `replace`, an error.
 pub fn rename(from: &Name, to: &Name, replace: bool) -> core::result::Result<(), u32> {
-    let how = if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
+    patiently(to, || move_file(from, to, if replace { MOVEFILE_REPLACE_EXISTING } else { 0 }))
+}
+fn move_file(from: &Name, to: &Name, how: u32) -> core::result::Result<(), u32> {
+    match unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), how) } {
+        0 => Err(last_code()),
+        _ => Ok(()),
+    }
+}
+/// Of all copies of Furl on this PC only one at a time replaces an archive. That takes a moment, so one for all archives will do, whatever paths lead to them.
+pub struct Turn(Option<OwnedHandle>);
+impl Turn {
+    /// Goes on without it if somebody else has made it who lets nobody use it, or keeps it for too long.
+    pub fn take() -> Self {
+        let name: Vec<u16> = "Global\\Furl replaces an archive\0".encode_utf16().collect();
+        let h = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+        if h.is_null() {
+            return Self(None);
+        }
+        let mutex = unsafe { OwnedHandle::from_raw_handle(h) };
+        let got = unsafe { WaitForSingleObject(mutex.as_raw_handle(), 5000) };
+        // one that has crashed leaves it behind as abandoned
+        Self(matches!(got, WAIT_OBJECT_0 | WAIT_ABANDONED).then_some(mutex))
+    }
+}
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some(mutex) = &self.0 {
+            unsafe { ReleaseMutex(mutex.as_raw_handle()) };
+        }
+    }
+}
+/// One attempt to replace a file that is there. `open`: in the way that also works while somebody has it open who allows others to delete it, like Furl itself. Not every disk knows how.
+pub fn replace(from: &Name, to: &Name, open: bool) -> core::result::Result<(), u32> {
+    if open { swap_closed(from, to, false) } else { move_file(from, to, MOVEFILE_REPLACE_EXISTING) }
+}
+/// Tries for a while to give a file the name of another one.
+pub fn patiently(to: &Name, mut act: impl FnMut() -> core::result::Result<(), u32>) -> core::result::Result<(), u32> {
     // Virus scanners and backup programs look at files that have just been written, and as long as they do nobody can
     // replace them. That is over in a moment.
     let old = unsafe { GetFileAttributesW(to.as_ptr()) };
     let locked = old != INVALID_FILE_ATTRIBUTES && old & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY) != 0;
     let mut wait = 1;
-    while unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), how) } == 0 {
-        let e = last_code();
+    while let Err(e) = act() {
         if locked || !matches!(e, ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION) {
             return Err(e);
         }
@@ -416,6 +517,68 @@ pub fn rename(from: &Name, to: &Name, replace: bool) -> core::result::Result<(),
 }
 pub fn delete(name: &Name) {
     unsafe { DeleteFileW(name.as_ptr()) };
+}
+/// The same for a file that is closed.
+pub fn take_place_of(from: &Name, to: &Name) -> bool {
+    swap_closed(from, to, true).is_ok()
+}
+fn swap_closed(from: &Name, to: &Name, read_only: bool) -> core::result::Result<(), u32> {
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    let file = File::open_handle(from, DELETE, File::ALL, OPEN_EXISTING, flags).ok_or_else(last_code)?;
+    swap(&file, to, read_only)
+}
+/// `read_only`: also if the old one is that.
+fn swap(file: &OwnedHandle, name: &Name, read_only: bool) -> core::result::Result<(), u32> {
+    let how = 1 | 2 | if read_only { 0x40 } else { 0 }; // replace, as in POSIX
+    let text = &name[..name.len() - 1];
+    let head = core::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    // as many numbers of 8 bytes as it takes, for the alignment
+    let mut room =
+        vec![0u64; (head + size_of_val(name.as_slice())).div_ceil(8).max(size_of::<FILE_RENAME_INFO>().div_ceil(8))];
+    let size = size_of_val(&room[..]) as u32;
+    let info = room.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info).Anonymous.Flags = how;
+        (*info).FileNameLength = size_of_val(text) as u32;
+        let to = info.cast::<u8>().add(head).cast::<u16>();
+        core::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
+        match SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfoEx, info.cast(), size) {
+            0 => Err(last_code()),
+            _ => Ok(()),
+        }
+    }
+}
+/// Nothing can take the place of a file that is read-only. Returns what it had, if that is so.
+pub fn unlock(name: &Name) -> Option<u32> {
+    let old = unsafe { GetFileAttributesW(name.as_ptr()) };
+    if old == INVALID_FILE_ATTRIBUTES
+        || old & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY) != FILE_ATTRIBUTE_READONLY
+    {
+        return None;
+    }
+    let rest = old & !FILE_ATTRIBUTE_READONLY;
+    unsafe { SetFileAttributesW(name.as_ptr(), if rest != 0 { rest } else { FILE_ATTRIBUTE_NORMAL }) };
+    Some(old)
+}
+pub fn lock_again(name: &Name, attributes: u32) {
+    unsafe { SetFileAttributesW(name.as_ptr(), attributes) };
+}
+/// Whether another file can take the place of this one, and how large it is. If somebody has it open that is better known before all the work than
+/// after it.
+pub fn can_be_replaced(path: &Path) -> Result<u64> {
+    // links are replaced themselves, not what they lead to
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    let access = DELETE | FILE_READ_ATTRIBUTES;
+    let file = File::open_handle(&name_for(path), access, File::ALL, OPEN_EXISTING, flags);
+    let file = file.ok_or_else(|| last_error(path))?;
+    let mut facts = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut facts) } == 0 {
+        return Err(last_error(path));
+    }
+    if facts.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(error_of(ERROR_ALREADY_EXISTS, path));
+    }
+    Ok(joined(facts.nFileSizeHigh, facts.nFileSizeLow))
 }
 
 fn mark_of(path: &Path) -> PathBuf {
@@ -465,6 +628,53 @@ const fn joined(high: u32, low: u32) -> u64 {
 }
 /// Of a file or folder, or of what a link leads to.
 pub fn facts_of(path: &Path) -> Result<Facts> {
+    let facts = own_facts_of(path)?;
+    // of a link Windows says that it has no content
+    if facts.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(facts);
+    }
+    match behind(path) {
+        Err(_) if !is_link_here(path) => Ok(facts), // a file in the cloud, for example
+        behind => behind,
+    }
+}
+/// What stands where a link leads to.
+fn behind(path: &Path) -> Result<Facts> {
+    let flags = FILE_FLAG_BACKUP_SEMANTICS;
+    let h = File::open_handle(&name_for(path), FILE_READ_ATTRIBUTES, File::ALL, OPEN_EXISTING, flags)
+        .ok_or_else(|| of_a_link(last_error(path)))?;
+    let mut d = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(h.as_raw_handle(), &mut d) } == 0 {
+        return Err(last_error(path));
+    }
+    let folder = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    Ok(Facts {
+        size: if folder { 0 } else { joined(d.nFileSizeHigh, d.nFileSizeLow) },
+        modified: ticks(d.ftLastWriteTime),
+        attributes: d.dwFileAttributes,
+        folder,
+        go_inside: folder,
+        link: false,
+    })
+}
+/// Many files have a reparse point and are none: in the cloud, or on a volume with deduplication.
+fn leads_elsewhere(tag: u32) -> bool {
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    tag & NAME_SURROGATE != 0
+}
+fn is_link_here(path: &Path) -> bool {
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    let h = File::open_handle(&name_for(path), FILE_READ_ATTRIBUTES, File::ALL, OPEN_EXISTING, flags);
+    h.is_none_or(|h| {
+        let mut d = FILE_ATTRIBUTE_TAG_INFO::default();
+        let size = size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32;
+        let class = FileAttributeTagInfo;
+        let good = unsafe { GetFileInformationByHandleEx(h.as_raw_handle(), class, (&raw mut d).cast(), size) } != 0;
+        !good || leads_elsewhere(d.ReparseTag)
+    })
+}
+/// Of what stands there itself, link or not.
+fn own_facts_of(path: &Path) -> Result<Facts> {
     let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
     if unsafe { GetFileAttributesExW(name_for(path).as_ptr(), GetFileExInfoStandard, (&raw mut d).cast()) } == 0 {
         return Err(last_error(path));
@@ -476,11 +686,12 @@ pub fn facts_of(path: &Path) -> Result<Facts> {
         attributes: d.dwFileAttributes,
         folder,
         go_inside: folder,
+        link: false,
     })
 }
 /// What a new file would replace, with its size and time.
 pub fn in_the_way(path: &Path) -> Option<(u64, u64)> {
-    facts_of(path).ok().map(|facts| (facts.size, facts.modified))
+    own_facts_of(path).ok().map(|facts| (facts.size, facts.modified))
 }
 struct Search(HANDLE);
 impl Drop for Search {
@@ -508,15 +719,14 @@ pub fn list_folder(path: &Path, mut f: impl FnMut(OsString, Result<Facts>) -> bo
         let name = OsString::from_wide(&d.cFileName[..end]);
         if name != "." && name != ".." {
             let folder = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-            // links to folders are recorded as empty folders, not followed
-            let link = d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                && matches!(d.dwReserved0, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT);
+            let link = d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && leads_elsewhere(d.dwReserved0);
             let mut facts = Facts {
                 size: if folder { 0 } else { joined(d.nFileSizeHigh, d.nFileSizeLow) },
                 modified: ticks(d.ftLastWriteTime),
                 attributes: d.dwFileAttributes,
                 folder,
                 go_inside: folder && !link,
+                link,
             };
             // what the listing says about a folder can be older than the folder
             if facts.go_inside
@@ -524,7 +734,13 @@ pub fn list_folder(path: &Path, mut f: impl FnMut(OsString, Result<Facts>) -> bo
             {
                 facts.modified = own.modified;
             }
-            if !f(name, Ok(facts)) {
+            // of a link to a file only what it leads to is of interest; Windows does not go through one that leads to a folder
+            let facts = if link && !folder {
+                behind(&path.join(&name)).map(|x| Facts { go_inside: false, link: !x.folder, ..x })
+            } else {
+                Ok(facts)
+            };
+            if !f(name, facts) {
                 return Ok(());
             }
         }
@@ -536,5 +752,23 @@ pub fn list_folder(path: &Path, mut f: impl FnMut(OsString, Result<Facts>) -> bo
     match last_code() {
         ERROR_NO_MORE_FILES => Ok(()),
         e => Err(error_of(e, path)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leads_elsewhere;
+
+    /// If a file in the cloud passed for a link, nearly everything in such a folder would be missing in archives.
+    #[test]
+    fn which_files_are_links() {
+        // symbolic links, junctions and mounted drives, links of WSL that only Linux can follow
+        for tag in [0xa000_000c, 0xa000_0003, 0xa000_001d] {
+            assert!(leads_elsewhere(tag), "{tag:x}");
+        }
+        // OneDrive (two of many), deduplication, compressed by Windows, programs from the store, sockets
+        for tag in [0x9000_001a, 0x9000_601a, 0x8000_0013, 0x8000_0017, 0x8000_001b, 0x8000_0023] {
+            assert!(!leads_elsewhere(tag), "{tag:x}");
+        }
     }
 }

@@ -142,23 +142,35 @@ fn shortest_copy(cell: Option<&Cell>, distance: u64, ways: Ways) -> u64 {
 /// The coders make use of where in a number of two, four or eight bytes they are. What follows a copy, or several without
 /// a gap, stays in step when they are a multiple of four bytes long, also if that belongs to the next file. Files that go
 /// as a whole leave nothing behind. `files` are sorted, as the copies are.
-pub fn keep_in_step(copies: &mut [Repeat], files: &[FilePart]) {
+pub fn keep_in_step(copies: &mut Vec<Repeat>, files: &[FilePart]) {
     let mut first = 0;
     for i in 0..copies.len() {
         if copies.get(i + 1).is_some_and(|next| next.to == copies[i].end()) {
             continue;
         }
         let (begin, end) = (copies[first].to, copies[i].end());
-        let over = (end - begin) % 4;
-        let ends = files.binary_search_by_key(&end, |f| f.offset + f.size).is_ok();
-        if over != 0 && !ends {
-            copies[i].size -= over;
-        } else if over != 0 && files.binary_search_by_key(&begin, |f| f.offset).is_err() {
-            let c = &mut copies[first];
-            (c.to, c.from, c.size) = (c.to + over, c.from + over as i64, c.size - over);
-        }
+        let run = &mut copies[first..=i];
         first = i + 1;
+        let mut over = (end - begin) % 4;
+        if over == 0 {
+            continue;
+        }
+        // Where a copy was cut around something, as little as a single byte is left of it. Then the next one gives the rest.
+        let mut some_of = |c: &Repeat| {
+            let n = over.min(c.size);
+            over -= n;
+            n
+        };
+        if files.binary_search_by_key(&end, |f| f.offset + f.size).is_err() {
+            run.iter_mut().rev().for_each(|c| c.size -= some_of(c));
+        } else if files.binary_search_by_key(&begin, |f| f.offset).is_err() {
+            for c in run {
+                let n = some_of(c);
+                (c.to, c.from, c.size) = (c.to + n, c.from + n as i64, c.size - n);
+            }
+        }
     }
+    copies.retain(|c| c.size != 0);
 }
 #[test]
 fn copies_keep_in_step() {
@@ -177,6 +189,13 @@ fn copies_keep_in_step() {
     assert_eq!(after(&[(45, 50), (100, 101)]), [(45, 48), (100, 101)]);
     assert_eq!(after(&[(150, 51)]), [(153, 48)]);
     assert_eq!(after(&[(201, 27), (300, 40)]), [(201, 24), (300, 40)]);
+    // the last one, or the first one, has no more than what is to go, or less
+    assert_eq!(after(&[(3, 12), (15, 3), (30, 8)]), [(3, 12), (30, 8)]);
+    assert_eq!(after(&[(3, 13), (16, 2)]), [(3, 12)]);
+    assert_eq!(after(&[(3, 9), (12, 1), (13, 1), (14, 1)]), [(3, 9), (12, 1), (13, 1), (14, 1)]);
+    assert_eq!(after(&[(3, 10), (13, 1), (14, 1), (15, 1), (16, 2)]), [(3, 10), (13, 1), (14, 1)]);
+    assert_eq!(after(&[(98, 1), (99, 1), (100, 101)]), [(101, 100)]);
+    assert!(after(&[(5, 1), (20, 3)]).is_empty());
 }
 
 /// What is free in front of number i of the far copies.

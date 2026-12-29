@@ -3,6 +3,7 @@
 use core::arch::x86_64::__m128i;
 
 use crate::base::heap::Roomy;
+use crate::base::pool::cancel_point;
 use crate::base::{Buffer, Fault, Res, SLACK, likely, load, store};
 
 /// Input that comes in portions.
@@ -735,7 +736,10 @@ impl Inflater {
                     true
                 }
                 State::Between if self.content() >= self.pause => break,
-                State::Between => self.begin_block(from),
+                State::Between => {
+                    cancel_point(); // blocks can be empty, and there can be millions of them
+                    self.begin_block(from)
+                }
                 State::Stored => self.stored(from),
                 _ if self.log.is_some() => self.coded::<true>(from),
                 _ => self.coded::<false>(from),

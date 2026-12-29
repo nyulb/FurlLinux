@@ -1,8 +1,11 @@
 """All tests, side by side: builds them once, then runs them at the same time, those that take long each in a process of its own, the longest first. How long
 they take is known from the last time (target/suite.json). Every process has a folder of its own for temporary files.
 
-    python tools/suite.py [--only NAME,...] [--limit SECONDS] [words of cargo...]     NAME: unit, codecs, formats, inside, archives, versions, images, cli,
-                                                                                      app, or a part of the name of a test
+    python tools/suite.py [--only NAME,...] [--seeds FROM-TO] [--limit SECONDS] [words of cargo...]
+
+NAME: unit, codecs, formats, inside, archives, versions, images, cli, app, or a part of the name of a test. --seeds 2-41: all that with other contents, once for
+each of these numbers. The usual contents are always the same, so they never find what one folder in thirty has. What fails says with which number, and
+FURL_SEED=number shows it again, with the same build: a part of the contents comes from the test program itself.
 
 Builds with the profile `sizes`, which is there 8 seconds after a change in the engine; `quick`, with optimisation across crates, takes two minutes. It holds the
 lock of tools/benchlock.py while the tests run, not while they are built. What fails is run once more by itself in the end, because a busy PC can make a test
@@ -42,43 +45,62 @@ def build(extra):
 
 
 def run_one(job):
-    name, exe, folder, tests, temp = job
+    name, exe, folder, tests, seed, temp = job
     os.makedirs(temp, exist_ok=True)
     start = time.perf_counter()
     p = subprocess.run([exe, *(["--exact", *tests] if tests else [])], cwd=folder, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", env=dict(os.environ, TMP=temp, TEMP=temp))
+                       errors="replace", env=dict(os.environ, TMP=temp, TEMP=temp, **({"FURL_SEED": str(seed)} if seed else {})))
     shutil.rmtree(temp, ignore_errors=True)
-    passed = sum(int(n) for n in re.findall(r"(\d+) passed", p.stdout))
+    passed, ignored = (sum(int(n) for n in re.findall(rf"(\d+) {what}", p.stdout)) for what in ("passed", "ignored"))
     failed = re.findall(r"^test (\S+) \.\.\. FAILED", p.stdout, re.M)
-    return name, exe, folder, time.perf_counter() - start, p.returncode, passed, failed, p.stdout + p.stderr
+    return name, exe, folder, time.perf_counter() - start, p.returncode, passed, ignored, failed, p.stdout + p.stderr
 
 
-def run_all(programs, only):
-    temp = tempfile.mkdtemp(prefix="furl-suite-")
+def tests_of(name, exe, folder):
+    """All of them. A program that cannot say which ones it has must not pass for one whose tests are all good."""
+    p = subprocess.run([exe, "--list"], cwd=folder, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    tests = [t[:-6] for t in p.stdout.splitlines() if t.endswith(": test")]
+    said = re.search(r"^(\d+) tests?, ", p.stdout, re.M)
+    if p.returncode or not said or int(said[1]) != len(tests):
+        sys.exit(f"{name} does not say which tests it has (exit code {p.returncode}, {len(tests)} found): {(p.stdout + p.stderr)[-2000:]}")
+    return tests
+
+
+def run_all(programs, only, seeds):
     known = {}
     if os.path.exists(TIMES):
         with open(TIMES, encoding="utf-8") as f:
             known = json.load(f)
-    jobs = []
+    jobs, counts, wanted = [], {}, {o: o not in programs for o in only}
     for name, (exe, folder) in programs.items():
-        listed = subprocess.run([exe, "--list"], cwd=folder, capture_output=True, text=True).stdout
-        tests = [t[:-6] for t in listed.splitlines() if t.endswith(": test")]
+        tests = tests_of(name, exe, folder)
+        counts[name] = len(tests)
+        wanted = {o: x and not any(o in t for t in tests) for o, x in wanted.items()}
         whole = not only or name in only
         if not whole:
             tests = [t for t in tests if any(o in t for o in only)]
         if tests:
             jobs += [(name, exe, folder, [t]) for t in tests] if name in ONE_BY_ONE else [(name, exe, folder, None if whole else tests)]
+    if unknown := [o for o, x in wanted.items() if x]:
+        sys.exit("no test is called like this: " + ", ".join(unknown))
+    if not jobs:
+        sys.exit("there are no tests")
     key = lambda name, tests: name if tests is None or len(tests) > 1 else f"{name}: {tests[0]}"
     jobs.sort(key=lambda j: -known.get(key(j[0], j[3]), 10.0))
+    jobs = [(*j, seed) for j in jobs for seed in seeds or [None]]
+    temp = tempfile.mkdtemp(prefix="furl-suite-")
     jobs = [(*j, os.path.join(temp, str(i))) for i, j in enumerate(jobs)]
     start, bad, all_of = time.perf_counter(), [], {}
     with concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
-        for job, (name, exe, folder, took, code, passed, failed, text) in zip(jobs, pool.map(run_one, jobs)):
+        for job, (name, exe, folder, took, code, passed, ignored, failed, text) in zip(jobs, pool.map(run_one, jobs)):
             all_of.setdefault(name, []).append((took, passed, key(name, job[3])))
+            expected = counts[name] if job[3] is None else len(job[3])
+            if code == 0 and passed + ignored != expected:
+                code, text = 1, f"{passed} passed and {ignored} ignored, but there are {expected}\n{text}"
             if code:
-                bad.append((name, exe, folder, failed, text))
-                print(f"FAILED: {', '.join(failed) or key(name, job[3])}", flush=True)
-            else:
+                bad.append((name, exe, folder, failed, job[4], text))
+                print(f"FAILED: {', '.join(failed) or key(name, job[3])}" + (f" with FURL_SEED={job[4]}" if job[4] else ""), flush=True)
+            elif job[3] is None or name in ONE_BY_ONE:  # some tests of a program say nothing about how long all of it takes
                 known[key(name, job[3])] = round(took, 1)
     count = sum(x[1] for list_ in all_of.values() for x in list_)
     for name, list_ in all_of.items():
@@ -87,8 +109,8 @@ def run_all(programs, only):
     with open(TIMES, "w", encoding="utf-8") as f:
         json.dump(known, f, indent=1)
     really = 0
-    for name, exe, folder, failed, text in bad:
-        again = [run_one((name, exe, folder, [t], os.path.join(temp, "again"))) for t in failed]
+    for name, exe, folder, failed, seed, text in bad:
+        again = [run_one((name, exe, folder, [t], seed, os.path.join(temp, "again"))) for t in failed]
         if failed and all(r[4] == 0 for r in again):
             print(f"{name}: {', '.join(failed)} went well alone")
             continue
@@ -101,21 +123,24 @@ def run_all(programs, only):
 
 def main():
     if sys.argv[1:2] == ["--run"]:
-        programs, only = json.loads(sys.argv[2])
-        sys.exit(run_all(programs, only))
-    only, limit, extra, rest = [], 900.0, [], sys.argv[1:]
+        programs, only, seeds = json.loads(sys.argv[2])
+        sys.exit(run_all(programs, only, seeds))
+    only, seeds, limit, extra, rest = [], [], 900.0, [], sys.argv[1:]
     while rest:
         word = rest.pop(0)
         if word in ("-h", "--help"):
             sys.exit(__doc__)
         elif word == "--only":
             only = rest.pop(0).split(",")
+        elif word == "--seeds":
+            first, _, last = rest.pop(0).partition("-")
+            seeds = list(range(int(first), int(last or first) + 1))
         elif word == "--limit":
             limit = float(rest.pop(0))
         else:
             extra.append(word)
     programs = {n: x for n, x in build(extra).items()}
-    sys.exit(benchlock.run_alone([sys.executable, os.path.abspath(__file__), "--run", json.dumps([programs, only])], limit, 24.0))
+    sys.exit(benchlock.run_alone([sys.executable, os.path.abspath(__file__), "--run", json.dumps([programs, only, seeds])], limit, 24.0, False))
 
 
 if __name__ == "__main__":

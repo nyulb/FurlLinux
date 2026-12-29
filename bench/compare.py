@@ -1,6 +1,6 @@
 """Fair comparison of Furl, 7-Zip and zstd on the same input: size, time to pack and to unpack, memory.
 
-    python bench/compare.py [-n RUNS] [--reuse | --quick] [--slow] [--mmt N] [--levels 1,2,3] [--cores N] [--furl PATH] [--7z PATH] [--zstd PATH]
+    python bench/compare.py [-n RUNS] [--reuse | --quick] [--slow] [--mmt N] [--levels 1,2,3,4] [--tools WORD,...] [--cores N] [--furl PATH] [--7z PATH] [--zstd PATH]
                             [--out table.md] [--json FILE] input...
 
 Inputs are files or folders, or names of sets in bench/sets.json. For each of them the last line says whether -2 reaches the goal: smaller than 7-Zip
@@ -16,14 +16,16 @@ by a pipe: tar | zstd to pack, zstd | tar to unpack. The tools take turns, run o
 write to the same disk, and everything unpacked is compared with the original. Files are in the system's cache for all
 of them. The best and the middle one of all runs are shown; slow settings run less often. --slow adds the strongest
 settings of the other tools. Windows Defender decides how long many small files take, and Windows switches it on again by itself: every
-result says whether it was on, and is not valid if that has changed meanwhile. --cores gives every tool only so many cores, with both of
-their threads. --json brings a file with the numbers up to date, from which bench/chart.py draws the chart in the README.
+result says whether it was on, and is not valid if that has changed meanwhile. All tools get the processors that this script may use, and the results say how many; --cores gives them only so many
+of these cores, with both of their threads. --tools only measures those with one of the words in their names, and leaves the numbers of all others in --json as they are, if these had as many
+processors: for tools that need so much memory that they have to run by themselves. --json brings a file with the numbers up to date, from which bench/chart.py draws the chart in the README.
 """
-import argparse, ctypes, filecmp, json, os, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, ctypes, json, os, shutil, statistics, subprocess, sys, tempfile, time
 from ctypes import wintypes
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
 import benchlock, sets as data
+from alike import same
 
 
 class Counters(ctypes.Structure):
@@ -74,24 +76,17 @@ def size_of(path):
     return total, files
 
 
-def same(a, b):
-    if os.path.isfile(a):
-        return filecmp.cmp(a, b, shallow=False)
-    c = filecmp.dircmp(a, b)
-    if c.left_only or c.right_only or c.funny_files:
-        return False
-    if filecmp.cmpfiles(a, b, c.common_files, shallow=False)[1:] != ([], []):
-        return False
-    return all(same(os.path.join(a, d), os.path.join(b, d)) for d in c.common_dirs)
-
-
-def processors():
-    """How many this script and all that it starts may use. Others can limit that, and Python does not notice."""
+def allowed():
+    """The processors that this script and all that it starts may use. Others can limit that, and Python does not notice."""
     ours, all_of_them = ctypes.c_size_t(), ctypes.c_size_t()
     k32 = benchlock.k32
     k32.GetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p]
     k32.GetProcessAffinityMask(k32.GetCurrentProcess(), ctypes.byref(ours), ctypes.byref(all_of_them))
-    return ours.value.bit_count()
+    return [i for i in range(64) if ours.value >> i & 1]
+
+
+def processors():
+    return len(allowed())
 
 
 def goal(results):
@@ -109,14 +104,16 @@ def goal(results):
 
 
 def stored(path, name, raw, files):
-    """Results of the other tools for the same input."""
+    """Results of the other tools for the same input, with as many processors as there are now."""
     if not os.path.exists(path):
         return {}
     with open(path, encoding="utf-8") as f:
         x = json.load(f)["inputs"].get(name, {})
-    if (x.get("bytes"), x.get("files")) != (raw, files):
+    if (x.get("bytes"), x.get("files"), x.get("threads")) != (raw, files, processors()):
         return {}
-    return {tool: dict(size=t["size"], pack=t["pack"], unpack=t["unpack"], memory=t["memory"][0] * 1e6, memory_x=t["memory"][1] * 1e6, runs=0, count=t["runs"])
+    # the best and the middle time are all that is left of the runs: like this they come out of `min` and `median` again as they were
+    times = lambda x: [x[0], x[1], x[1]]
+    return {tool: dict(size=t["size"], pack=times(t["pack"]), unpack=times(t["unpack"]), memory=t["memory"][0] * 1e6, memory_x=t["memory"][1] * 1e6, runs=0, count=t["runs"])
             for tool, t in x["tools"].items()}
 
 
@@ -128,10 +125,13 @@ def write_down(path, name, raw, files, results, o):
             everything = json.load(f)
     version = subprocess.run([o.furl, "--version"], capture_output=True, text=True).stdout.strip()
     rounded = lambda times: [round(min(times), 3), round(statistics.median(times), 3)]
-    everything["inputs"][name] = dict(
-        bytes=raw, files=files, furl=version, day=time.strftime("%Y-%m-%d"), threads=processors(), scanner=scanner(),
-        tools={tool: dict(size=r["size"], pack=rounded(r["pack"]), unpack=rounded(r["unpack"]), memory=[round(r["memory"] / 1e6), round(r["memory_x"] / 1e6)],
-                          runs=r.get("count") or len(r["pack"])) for tool, r in results.items()})
+    tools = {tool: dict(size=r["size"], pack=rounded(r["pack"]), unpack=rounded(r["unpack"]), memory=[round(r["memory"] / 1e6), round(r["memory_x"] / 1e6)],
+                        runs=r.get("count") or len(r["pack"])) for tool, r in results.items()}
+    new = dict(bytes=raw, files=files, furl=version, day=time.strftime("%Y-%m-%d"), threads=processors(), scanner=scanner(), tools=tools)
+    old = everything["inputs"].get(name, {})
+    if o.tools and all(old.get(x) == new[x] for x in ("bytes", "files", "threads", "scanner")):
+        new = {**new, "tools": {**old["tools"], **tools}, **({} if any(t.startswith("Furl") for t in tools) else {"furl": old["furl"]})}
+    everything["inputs"][name] = new
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(everything, f, indent=1)
         f.write("\n")
@@ -155,7 +155,8 @@ def main():
     a.add_argument("--slow", action="store_true")
     a.add_argument("--reuse", action="store_true")
     a.add_argument("--quick", action="store_true")
-    a.add_argument("--levels", default="1,2,3")
+    a.add_argument("--levels", default="1,2,3", help="4 is Ultra, if this Furl has it")
+    a.add_argument("--tools")
     a.add_argument("--others", default=os.path.join(root, "bench", "others.json"))
     a.add_argument("--cores", type=int, default=0)
     a.add_argument("--furl", default=os.path.join(root, "target", "release", "furl.exe"))
@@ -169,7 +170,7 @@ def main():
     if o.cores:  # inherited by everything that is started from here
         k32 = benchlock.k32
         k32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
-        k32.SetProcessAffinityMask(k32.GetCurrentProcess(), (1 << 2 * o.cores) - 1)
+        k32.SetProcessAffinityMask(k32.GetCurrentProcess(), sum(1 << i for i in allowed()[:2 * o.cores]))
 
     # Commands to pack and to unpack, end of the name; {i} input, {p} folder it is in, {n} its name, {o} archive, {d} empty folder.
     # With tar, the first one of them for a file and the second one for a folder.
@@ -178,7 +179,7 @@ def main():
     seven = lambda *s: ([[o.seven, "a", *s, "-bso0", "-bsp0", "-y", "{o}.7z", "{i}"]], [[o.seven, "x", "-bso0", "-bsp0", "-y", "{o}.7z", "-o{d}"]], ".7z")
     zstd = lambda *s: (([[o.zstd, "-q", "-f", *s, "{i}", "-o", "{o}.zst"]], [[tar, "-cf", "-", "-C", "{p}", "{n}"], [o.zstd, "-q", "-f", *s, "-", "-o", "{o}.zst"]]),
                        ([[o.zstd, "-q", "-f", "-d", "{o}.zst", "-o", "{d}/{n}"]], [[o.zstd, "-q", "-d", "-c", "{o}.zst"], [tar, "-xf", "-", "-C", "{d}"]]), ".zst")
-    tools = [(n, *t) for l, n, *t in (("1", "Furl -1", furl("-1"), 1), ("2", "Furl -2 (default)", furl("-2"), 1), ("3", "Furl -3", furl("-3"), .5)) if l in o.levels.split(",")]
+    tools = [(n, *t) for l, n, *t in (("1", "Furl -1", furl("-1"), 1), ("2", "Furl -2 (default)", furl("-2"), 1), ("3", "Furl -3", furl("-3"), .5), ("4", "Furl -4", furl("-4"), .5)) if l in o.levels.split(",")]
     if o.zstd:
         tools += [("zstd (default, -3)", zstd(), 1), ("zstd -T0", zstd("-T0"), 1), ("zstd -1", zstd("-1"), 1),
                   ("zstd -19 -T0", zstd("-19", "-T0"), .12)]
@@ -187,6 +188,9 @@ def main():
         if o.zstd:
             tools += [("zstd --ultra -22 -T0", zstd("--ultra", "-22", "-T0"), .01)]
         tools += [("7-Zip -mx9, one solid block", seven("-mx9", "-ms=on", "-md=256m"), .01)]
+
+    if o.tools:
+        tools = [t for t in tools if any(word in t[0] for word in o.tools.split(","))]
 
     lines, verdicts, sets = [], [], data.load()
     for source in o.inputs:
@@ -262,4 +266,5 @@ def main():
             f.write("\n".join(lines))
 
 
-main()
+if __name__ == "__main__":
+    main()

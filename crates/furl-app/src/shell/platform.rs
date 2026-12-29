@@ -10,13 +10,20 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::{
+    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes,
+    WaitForSingleObject,
+};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
+
+use crate::ui::host::Load;
 
 // ---- pickers
 
@@ -270,6 +277,36 @@ pub fn run_as_administrator(owner: HWND, arguments: &str) -> bool {
     }
 }
 
+/// What this program takes of the PC, as the Task Manager counts it: without files that are only mapped, which can be
+/// larger than all memory there is.
+pub fn load() -> Load {
+    let seconds = |t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) + u64::from(t.dwLowDateTime)) as f64 / 1e7;
+    unsafe {
+        let me = GetCurrentProcess();
+        let [mut began, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+        _ = GetProcessTimes(me, &mut began, &mut ended, &mut kernel, &mut user);
+        let mut now = PROCESS_MEMORY_COUNTERS_EX2::default();
+        now.cb = size_of_val(&now) as u32;
+        let memory = if K32GetProcessMemoryInfo(me, (&raw mut now).cast(), now.cb).as_bool() {
+            now.PrivateWorkingSetSize
+        } else {
+            // before Windows 10 22H2
+            let mut old = PROCESS_MEMORY_COUNTERS_EX::default();
+            old.cb = size_of_val(&old) as u32;
+            _ = K32GetProcessMemoryInfo(me, (&raw mut old).cast(), old.cb);
+            old.PrivateUsage.min(old.WorkingSetSize)
+        };
+        let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        _ = GlobalMemoryStatusEx(&mut all);
+        Load {
+            worked: seconds(kernel) + seconds(user),
+            processors: GetActiveProcessorCount(ALL_PROCESSOR_GROUPS),
+            memory: memory as u64,
+            memory_total: all.ullTotalPhys,
+        }
+    }
+}
+
 /// Of the running program.
 pub fn own_path() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
@@ -278,6 +315,21 @@ pub fn own_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_of_this_program() {
+        let before = load();
+        // what somebody has asked for counts as soon as it is used
+        let some = vec![1u8; 64 << 20];
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() < 120 {
+            std::hint::black_box(some.iter().map(|b| u64::from(*b)).sum::<u64>());
+        }
+        let after = load();
+        assert!(after.memory >= before.memory + (48 << 20), "{before:?} {after:?}");
+        assert!(after.worked > before.worked + 0.05 && after.processors >= 1, "{before:?} {after:?}");
+        assert!(after.memory < after.memory_total);
+    }
 
     #[test]
     fn what_the_picker_shows() {

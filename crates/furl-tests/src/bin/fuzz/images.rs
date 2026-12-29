@@ -51,7 +51,8 @@ fn spoil_volume(data: &mut [u8], volume: usize, rng: &mut Rng) {
     let (sector, per_cluster) = (number(data, volume + 11, 2) as usize, number(data, volume + 13, 1) as usize);
     let cluster = sector * per_cluster;
     let entry = if sector == 4096 { 4096 } else { 1024 };
-    let table = volume + number(data, volume + 48, 8) as usize * cluster;
+    // the first sector may be spoiled already
+    let table = (number(data, volume + 48, 8) as usize).saturating_mul(cluster).min(data.len()) + volume;
     match rng.below(8) {
         0 => {
             note("first sector");

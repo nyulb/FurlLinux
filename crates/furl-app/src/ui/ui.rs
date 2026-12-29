@@ -737,7 +737,7 @@ impl Ui {
             return;
         }
         let style = Type::Caption.wrapped();
-        let size = c.measure_in(&text, style, 320.0);
+        let size = c.measure_in(&text, style, 320.0 * c.room());
         let (over, at, all) = (w.rect(), self.tooltip_at.get(), self.size());
         // Small controls get it centred below; big ones (rows) next to the pointer.
         let small = over.w <= 260.0 && over.h <= 60.0;

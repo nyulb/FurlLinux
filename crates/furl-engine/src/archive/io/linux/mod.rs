@@ -10,6 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
@@ -18,7 +19,7 @@ use libc::*;
 pub use mapping::{Mapping, View, load_soon};
 pub use names::{
     CASE_MATTERS, Name, archive_name, disk_name, key_of, key_of_path, name_for, name_for_others, name_from_outside,
-    pattern_for, shown_path, without_case,
+    pattern_for, shown_path, usual_path, without_case,
 };
 
 use super::scan::Facts;
@@ -139,6 +140,16 @@ impl File {
         }
         Ok(Self { ours: true, ..file })
     }
+    /// For a file that another one is going to replace. As long as this one is open nobody can open it like this once more, or to change it. Everybody can read it.
+    pub fn open_to_replace(path: &Path) -> Result<Self> {
+        // The lock takes the right to write to the file. Who has only that to change its folder has to do without.
+        let file = Self::open_there(path, O_RDWR).or_else(|_| Self::open(path))?;
+        if file.lock(F_WRLCK, WRITER) { Ok(file) } else { Err(error_of(EAGAIN as u32, path)) }
+    }
+    /// Which file this is, whatever has its name by now.
+    pub fn identity(&self) -> Option<Identity> {
+        self.facts().ok().map(|s| (s.st_dev, s.st_ino))
+    }
     /// For an archive: as long as this file is open nobody else moves things around in it. False if somebody does so at the moment.
     pub fn held(&self) -> bool {
         self.ours || self.lock(F_RDLCK, READERS)
@@ -257,6 +268,10 @@ impl File {
             delete(&name_for(&self.path));
         }
     }
+    /// Files have no way of their own to do that here: `rename()` does it.
+    pub fn take_place_of(&self, _name: &Name) -> bool {
+        false
+    }
     pub fn set_modified(&self, t: u64) -> Result {
         let times = [LEAVE_IT, time_of(t)];
         if unsafe { futimens(self.raw(), times.as_ptr()) } != 0 { Err(last_error(&self.path)) } else { Ok(()) }
@@ -270,10 +285,14 @@ fn no_file(path: &Path) -> Error {
     Error::new(Errc::Unsupported, "This is neither a file nor a folder.", path)
 }
 
-/// Whether two paths lead to the same file or folder. False if one of them leads nowhere.
-pub fn same_file(a: &Path, b: &Path) -> bool {
-    let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-    id(a).is_some_and(|a| Some(a) == id(b))
+pub type Identity = (u64, u64);
+/// What tells a file or folder from all others, whatever it is called. None if the path leads nowhere.
+pub fn identity(path: &Path) -> Option<Identity> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+/// Whether this file has more than one name on its disk. If nobody can tell, it may.
+pub fn has_other_names(path: &Path) -> bool {
+    fs::metadata(path).map_or(true, |m| m.nlink() > 1)
 }
 
 /// Of a file as well.
@@ -318,14 +337,30 @@ pub fn create_folder(name: &Name) -> core::result::Result<bool, u32> {
         e => Err(e),
     }
 }
-/// Puts a link in the place of a file. `target`: where it leads, as it stands in the archive.
-pub fn make_link(target: &[u8], path: &Path, modified: Option<u64>) -> Result {
+/// Makes a link, unless `replace` only if there is nothing of that name. `target`: where it leads, as it stands in the archive.
+pub fn make_link(target: &[u8], path: &Path, modified: Option<u64>, replace: bool) -> Result {
     let refuse = |e: c_int| error_of(e as u32, path);
     let to = std::ffi::CString::new(target).map_err(|_| refuse(EINVAL))?;
     let name = name_for(path);
     unsafe {
-        if unlink(name.as_ptr()) != 0 && last_code() != ENOENT as u32 || symlink(to.as_ptr(), name.as_ptr()) != 0 {
-            return Err(last_error(path));
+        if symlink(to.as_ptr(), name.as_ptr()) != 0 {
+            if last_code() != EEXIST as u32 || !replace {
+                return Err(last_error(path));
+            }
+            // It takes the place of what is there in one step: some disks take no links, and the old one must not be gone then.
+            static COUNT: AtomicU32 = AtomicU32::new(0);
+            let end = format!(".{}-{}.tmp", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+            let leaf =
+                temporary_name(path.file_name().unwrap_or_default(), &end).ok_or_else(|| refuse(ENAMETOOLONG))?;
+            let beside = name_for(&path.with_file_name(leaf));
+            if symlink(to.as_ptr(), beside.as_ptr()) != 0 {
+                return Err(last_error(path));
+            }
+            if libc::rename(beside.as_ptr(), name.as_ptr()) != 0 {
+                let e = last_error(path);
+                unlink(beside.as_ptr());
+                return Err(e);
+            }
         }
     }
     if let Some(t) = modified {
@@ -378,8 +413,40 @@ pub fn rename(from: &Name, to: &Name, replace: bool) -> core::result::Result<(),
     let mut s = unsafe { core::mem::zeroed() };
     if unsafe { lstat64(to, &mut s) } == 0 { Err(EEXIST as u32) } else { done(unsafe { libc::rename(from, to) }) }
 }
+/// The same for a file that is there. Whether somebody has it `open` only matters on some network drives.
+pub fn replace(from: &Name, to: &Name, _open: bool) -> core::result::Result<(), u32> {
+    rename(from, to, true)
+}
+/// Here the lock stays while an archive is replaced, so nobody has to wait for a turn.
+pub struct Turn;
+impl Turn {
+    pub fn take() -> Self {
+        Self
+    }
+}
+/// Whoever is in the way here does not go away after a moment.
+pub fn patiently(_to: &Name, mut act: impl FnMut() -> core::result::Result<(), u32>) -> core::result::Result<(), u32> {
+    act()
+}
 pub fn delete(name: &Name) {
     unsafe { unlink(name.as_ptr()) };
+}
+/// `rename()` does all of it here.
+pub fn take_place_of(_from: &Name, _to: &Name) -> bool {
+    false
+}
+/// Here it is the folder that decides who may replace a file.
+pub fn unlock(_name: &Name) -> Option<u32> {
+    None
+}
+pub fn lock_again(_name: &Name, _attributes: u32) {}
+/// Whether another file can take the place of what is there, and how large that is. Who has it open does not matter here.
+pub fn can_be_replaced(path: &Path) -> Result<u64> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Err(error_of(EEXIST as u32, path)),
+        Ok(m) => Ok(m.len()),
+        Err(e) => Err(error_of(e.raw_os_error().unwrap_or(EIO) as u32, path)),
+    }
 }
 
 /// Windows marks files that come from the internet. Linux does not.
@@ -398,6 +465,7 @@ fn facts(m: &fs::Metadata) -> Option<Facts> {
         attributes,
         folder,
         go_inside: folder,
+        link: false, // these go into the archive as what they are
     })
 }
 /// Of a file or folder, or of what a link leads to. If that is nothing, there is only the link.
@@ -472,7 +540,10 @@ mod tests {
         fs::set_permissions(at("a"), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(facts_of(&at("a")).unwrap().attributes, ARCHIVE | HAS_MODE | 0o100755 << 16);
         fs::write(at("l"), b"in the way").unwrap();
-        make_link(b"a", &at("l"), Some(134_265_600_000_000_000)).unwrap();
+        let link = |replace| make_link(b"a", &at("l"), Some(134_265_600_000_000_000), replace);
+        assert_eq!(link(false).unwrap_err().code, Errc::AlreadyExists);
+        assert_eq!(fs::read(at("l")).unwrap(), b"in the way");
+        link(true).unwrap();
         let (link, mut target) = (File::open_link(&at("l")).unwrap(), [0; 9]);
         assert_eq!((link.read_at(0, &mut target).unwrap(), target[0]), (1, b'a'));
         assert_eq!(fs::read(at("l")).unwrap(), b"12");
@@ -496,8 +567,12 @@ mod tests {
         assert!(File::open_to_change(&at("a"), false).is_err() && File::open(&at("a")).unwrap().held());
         drop((reader, writer));
         let alone = File::open_to_change(&at("a"), true).unwrap();
-        assert!(!File::open(&at("a")).unwrap().held());
+        assert!(!File::open(&at("a")).unwrap().held() && File::open_to_replace(&at("a")).is_err());
         drop(alone);
+        let old = File::open_to_replace(&at("a")).unwrap();
+        assert!(File::open_to_replace(&at("a")).is_err() && File::open_to_change(&at("a"), false).is_err());
+        assert_eq!((old.identity(), File::open(&at("a")).is_ok()), (identity(&at("a")), true));
+        drop(old);
 
         let (from, to) = (name_for(&at("a")), name_for(&at("b")));
         fs::write(at("b"), b"b").unwrap();

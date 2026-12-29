@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 /// For functions of the system.
 pub type Name = CString;
 
+/// On Windows, what something is really called looks different from what people know.
+pub fn usual_path(path: &Path) -> PathBuf {
+    path.into()
+}
 /// Absolute path for functions of the system, so that the same file has the same name.
 pub fn name_for(path: &Path) -> Name {
     let absolute = if path.is_absolute() { None } else { std::path::absolute(path).ok() };

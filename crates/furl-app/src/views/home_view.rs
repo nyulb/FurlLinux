@@ -81,11 +81,11 @@ impl List for RecentList {
         let mut line = r.inset_by(10.0, 0.0);
         let bands = bands_of(c.theme, &simplify(&item.stripes, 5));
         Roll::fitted(22.0, c.scale).draw_still(c, line.cut_left(30.0, 10.0), &bands, 0.0);
-        let number = Type::Row.end().tabular();
-        c.text(line.cut_right(96.0, 0.0), &format::day(item.opened), Type::Row.end(), c[Tok::Text2]);
-        c.text(line.cut_right(96.0, 0.0), &format::saved_text(item.size, item.packed), number, c[Tok::Text2]);
-        c.text(line.cut_right(84.0, 16.0), &format::size(item.packed), number, c[Tok::Text2]);
-        if r.w >= FOLDER_FROM {
+        let (number, room) = (Type::Row.end().tabular(), c.room());
+        c.text(line.cut_right(96.0 * room, 0.0), &format::day(item.opened), Type::Row.end(), c[Tok::Text2]);
+        c.text(line.cut_right(96.0 * room, 0.0), &format::saved_text(item.size, item.packed), number, c[Tok::Text2]);
+        c.text(line.cut_right(84.0 * room, 16.0), &format::size(item.packed), number, c[Tok::Text2]);
+        if r.w >= FOLDER_FROM * room {
             let place = line.cut_right(line.w * 0.52, 0.0);
             let folder = c.text_engine.fit_middle(&folder_of(&item.path), Type::Row, place.w);
             c.text(place, &folder, Type::Row, c[Tok::Text2]);
@@ -295,9 +295,7 @@ impl Widget for HomeView {
 
         self.recent.show(list);
         let mut area = r.inset_by(24.0, 0.0);
-        if area.w > MOST_WIDTH {
-            area = area.middle(MOST_WIDTH, area.h);
-        }
+        area = area.middle(area.w.min(MOST_WIDTH * self.ui().text().room()), area.h);
         let recent_title = area.cut_top(24.0, 4.0).inset_by(10.0, 0.0);
         area.cut_bottom(12.0, 0.0);
         // Only whole rows; what does not fit is a taller window away.

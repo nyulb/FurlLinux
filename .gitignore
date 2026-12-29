@@ -16,8 +16,9 @@ __pycache__/
 *.pem
 *.pfx
 
-# Reports to other people, may hold private data
+# Reports to other people and audits, may hold private data
 /reports/
+/audits/
 
 # Tools
 /.codegraph/

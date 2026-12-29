@@ -112,7 +112,7 @@ fn check(what: &str, text: &[u8], rng: &mut Rng, space: &mut Workspace) {
     }
 }
 
-/// Cases side by side, each with its own numbers.
+/// Cases side by side, each with its own numbers: most of the time they wait for helpers that come late.
 fn side_by_side(name: &str, cases: usize, f: impl Fn(usize, &mut Rng, &mut Workspace) + Sync) {
     let next = AtomicUsize::new(0);
     let seed = Rng::new(name).number();
@@ -134,19 +134,17 @@ fn side_by_side(name: &str, cases: usize, f: impl Fn(usize, &mut Rng, &mut Works
 
 #[test]
 fn small_blocks() {
-    let (mut rng, mut space) = (Rng::new("small blocks"), Workspace::default());
-    for n in 0..=300 {
-        for _ in 0..or_long(3, 20) {
-            check("small", &hard_content(n, &mut rng), &mut rng, &mut space);
-        }
-    }
+    let each = or_long(3, 20);
+    side_by_side("small blocks", 301 * each, |i, rng, space| {
+        check("small", &hard_content(i / each, rng), rng, space);
+    });
     // all strings of up to 7 characters over three letters, which covers every pattern of ties
-    for n in 1..=7u32 {
-        for code in 0..3usize.pow(n) {
-            let text: Vec<u8> = (0..n).map(|i| (code / 3usize.pow(i) % 3 * 127) as u8).collect();
-            check("every text", &text, &mut rng, &mut space);
-        }
-    }
+    let all: Vec<_> = (1..=7u32).flat_map(|n| (0..3usize.pow(n)).map(move |code| (n, code))).collect();
+    side_by_side("every text", all.len(), |i, rng, space| {
+        let (n, code) = all[i];
+        let text: Vec<u8> = (0..n).map(|i| (code / 3usize.pow(i) % 3 * 127) as u8).collect();
+        check("every text", &text, rng, space);
+    });
 }
 
 #[test]

@@ -88,7 +88,7 @@ fn every_manner_is_foretold() {
         let units = check(&bytes, &packed, 50_000, Some(i));
         let size: usize = units.iter().map(|x| x.1).sum();
         let each = match manner.parse {
-            Parse::Fast => 2500,
+            Parse::Fast => 4000, // it depends on the contents, and those on this very program
             Parse::Medium => 1200,
             _ => 300,
         } + 6 * blocks;

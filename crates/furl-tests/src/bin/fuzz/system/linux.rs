@@ -1,9 +1,9 @@
 //! The calls of a program into the libraries of Linux go through a table that the loader fills in. Here they are led through functions of ours.
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::fs::{self, File};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};
 
@@ -12,6 +12,9 @@ use libc::{
     SA_SIGINFO, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, dirent64, mmap, munmap, off_t, off64_t, pthread_attr_t,
     pthread_t, sigaction, siginfo_t, size_t, ssize_t, stat64,
 };
+
+use furl_engine::base::heap;
+use furl_tests::system::{original, redirect};
 
 use crate::faults::{Op, bad_page_in, hit, instead, is_recording, lied, note_op, note_page_error};
 use crate::watch::die;
@@ -24,66 +27,6 @@ static BAD_PLACE: AtomicPtr<u8> = AtomicPtr::new(null_mut());
 
 fn set_error(e: c_int) {
     unsafe { *libc::__errno_location() = e };
-}
-
-// ---- the table
-
-/// What the loader has read of this program: where it lies, and its own list of tables.
-#[derive(Clone, Copy)]
-struct Program {
-    base: usize,
-    tables: *const [u64; 2],
-}
-unsafe fn this_program() -> Program {
-    unsafe extern "C" fn first(info: *mut libc::dl_phdr_info, _: size_t, out: *mut c_void) -> c_int {
-        let (info, out) = (&*info, &mut *out.cast::<Program>());
-        let heads = std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum.into());
-        let dynamic = heads.iter().find(|h| h.p_type == libc::PT_DYNAMIC).expect("this is no static program");
-        *out = Program { base: info.dlpi_addr as usize, tables: (info.dlpi_addr + dynamic.p_vaddr) as *const _ };
-        1 // the others are libraries
-    }
-    let mut p = Program { base: 0, tables: null() };
-    libc::dl_iterate_phdr(Some(first), (&raw mut p).cast());
-    p
-}
-/// Calls f(place) for every place in the table that holds this function.
-unsafe fn each_place(name: &str, mut f: impl FnMut(*mut *const c_void)) {
-    let p = this_program();
-    let table = |wanted: u64| {
-        let mut t = p.tables;
-        while (*t)[0] != 0 {
-            if (*t)[0] == wanted {
-                return (*t)[1] as usize;
-            }
-            t = t.add(1);
-        }
-        0
-    };
-    let (names, symbols) = (table(5) as *const c_char, table(6) as *const [u32; 6]);
-    // those that are filled in at the beginning, and those of functions
-    for (at, size) in [(table(7), table(8)), (table(23), table(2))] {
-        for r in 0..size / 24 {
-            let [place, info, _] = *(at as *const [u64; 3]).add(r);
-            let (kind, symbol) = (info as u32, (info >> 32) as usize);
-            if matches!(kind, 6 | 7)
-                && CStr::from_ptr(names.add((*symbols.add(symbol))[0] as usize)).to_bytes() == name.as_bytes()
-            {
-                f((p.base + place as usize) as *mut *const c_void);
-            }
-        }
-    }
-}
-unsafe fn original<F: Copy>(name: &str) -> Option<F> {
-    let mut there = null();
-    each_place(name, |place| there = *place);
-    (!there.is_null()).then(|| std::mem::transmute_copy(&there))
-}
-unsafe fn redirect(name: &str, to: *const c_void) {
-    each_place(name, |place| {
-        let page = place as usize / PAGE * PAGE;
-        libc::mprotect(page as *mut c_void, 2 * PAGE, PROT_READ | PROT_WRITE);
-        *place = to;
-    });
 }
 
 /// Functions that fail with a result and an error code when it is their turn. Not every program has all of them.
@@ -140,7 +83,11 @@ unsafe fn lie_about(name: &str, a: &[usize]) -> Option<Vec<u8>> {
 }
 unsafe fn write_down(name: &str, a: &[usize]) {
     note_op(match name {
-        "pwrite64" => Op::Write(a[3] as u64, std::slice::from_raw_parts(a[1] as *const u8, a[2]).to_vec()),
+        "pwrite64" => {
+            let bytes = std::slice::from_raw_parts(a[1] as *const u8, a[2]);
+            // however much that is, it is not the engine that asks for this memory
+            Op::Write(a[3] as u64, heap::prepared(|| bytes.to_vec()))
+        }
         "ftruncate64" => Op::Size(a[1] as u64),
         "fdatasync" => Op::Flush,
         _ => return,

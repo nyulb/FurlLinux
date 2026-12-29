@@ -18,6 +18,8 @@
 //! *versions*    keeps 14 versions; the older ones have fewer files
 //! *quick*       jobs take 0.3 s instead of 4 s
 //! *clean*       jobs without conflicts and skipped files
+//! *outside*     links in what goes into it lead elsewhere
+//! *twice*       and so do others in what these lead to
 //! ```
 //! What `create()` made in this process opens again as the kind it was asked for, with its password.
 use std::collections::HashMap;
@@ -27,6 +29,8 @@ use std::time::{Duration, Instant};
 
 use furl_engine::archive::program::Settings;
 use furl_engine::*;
+
+use crate::base::paths::native;
 
 const DAY: u64 = 864_000_000_000;
 /// A day in December 2025.
@@ -444,10 +448,20 @@ impl Work<'_> {
     /// `name(i)` gives the i-th file; `at_file(i)` may stop the work by returning false.
     fn run(&self, name: impl Fn(u32) -> String, mut at_file: impl FnMut(u32) -> bool) -> bool {
         let (start, mut paused, mut last_file) = (Instant::now(), Duration::ZERO, 0);
+        let mut stood_still = Duration::ZERO; // which the real clock does not count either
+        let mut told = Progress::default();
         loop {
+            let before = Instant::now();
+            // the real one says now and then that nothing has changed
+            while self.stop.paused() && !self.stop.cancelled() {
+                self.progress.iter().for_each(|progress| progress(&told));
+                std::thread::sleep(Duration::from_millis(50));
+            }
             if self.stop.stopped() {
                 return false;
             }
+            stood_still += before.elapsed();
+            paused += before.elapsed();
             let t = ((start.elapsed() - paused).as_secs_f64() / self.seconds).min(1.0);
             let wander = 0.035 * (t * 9.4248).sin() * (1.0 - t) + 0.02 * (t * 25.1327).sin() * (1.0 - t);
             let done = if t >= 1.0 { 1.0 } else { (t + wander).clamp(0.0, 1.0) };
@@ -461,18 +475,17 @@ impl Work<'_> {
                 last_file += 1;
             }
             let bytes_done = (done * self.total as f64) as u64;
-            if let Some(progress) = self.progress {
-                progress(&Progress {
-                    phase: if t >= 1.0 { Phase::Finishing } else { self.phase },
-                    bytes_total: self.total,
-                    bytes_done,
-                    bytes_packed: (bytes_done as f64 * self.ratio) as u64,
-                    files_total: self.files,
-                    files_done: file,
-                    seconds: start.elapsed().as_secs_f64(),
-                    current: if self.files > 0 { name(file.min(self.files - 1)) } else { String::new() },
-                });
-            }
+            told = Progress {
+                phase: if t >= 1.0 { Phase::Finishing } else { self.phase },
+                bytes_total: self.total,
+                bytes_done,
+                bytes_packed: (bytes_done as f64 * self.ratio) as u64,
+                files_total: self.files,
+                files_done: file,
+                seconds: (start.elapsed() - stood_still).as_secs_f64(),
+                current: if self.files > 0 { name(file.min(self.files - 1)) } else { String::new() },
+            };
+            self.progress.iter().for_each(|progress| progress(&told));
             if t >= 1.0 {
                 return true;
             }
@@ -710,6 +723,14 @@ impl MockArchive {
         all.filter(wanted).collect()
     }
 }
+/// A file that begins with "new", as large and as old as the archive says.
+fn write_new(path: &Path, e: &Entry) -> std::io::Result<()> {
+    std::fs::write(path, "new")?;
+    let file = std::fs::File::options().write(true).open(path)?;
+    file.set_len(e.size)?;
+    let since_1970 = Duration::from_nanos((e.modified - 116_444_736_000_000_000) * 100);
+    file.set_modified(std::time::UNIX_EPOCH + since_1970)
+}
 impl Archive for MockArchive {
     fn path(&self) -> &Path {
         &self.path
@@ -752,6 +773,18 @@ impl Archive for MockArchive {
                     |code, why| skipped.push(Skipped { path: target.clone(), reason: error(code, why, &target, 0) });
                 if says(&self.path, "damaged") && e.path == DAMAGED_FILE {
                     skip(Errc::Corrupt, "A checksum does not agree.");
+                }
+                // What is opened afterwards is asked about if it is there indeed, and then really written.
+                let path = destination.join(&e.path);
+                if says(&self.path, "taken") && e.path == settings_of(&self.path).open && path.exists() {
+                    let (destination, existing_size, existing_modified) = (&path, e.size, e.modified);
+                    let conflict = ConflictInfo { destination, existing_size, existing_modified, incoming: e };
+                    let choice = options.on_conflict.map_or(Conflict::Replace, |ask| ask(&conflict));
+                    let to = if choice == Conflict::Rename { path.with_extension("2.exe") } else { path };
+                    if matches!(choice, Conflict::Replace | Conflict::Rename) {
+                        write_new(&to, e).unwrap();
+                    }
+                    return choice != Conflict::Abort;
                 }
                 // Three files are "already there".
                 let there = !clean && total > 8 && (i == total / 5 || i == total / 3 || i == total / 2);
@@ -875,6 +908,34 @@ pub fn settings_of(archive: &Path) -> Settings {
     Settings { open: made.unwrap_or(named.into()) }
 }
 
+/// As the engine does it before it begins to pack. Returns how many files come from there.
+fn ask_about_links(archive: &Path, inputs: &[Input], options: &CreateOptions) -> Result<u32> {
+    let (LinksOutside::Ask(ask), Some(first)) = (&options.links_outside, inputs.first()) else { return Ok(0) };
+    if !says(archive, "outside") {
+        return Ok(0);
+    }
+    let link = |name: &str, to: &str| LinkOutside { path: first.source.join(name), to: to.into() };
+    let first = [
+        link(native!("assets\\Fonts"), native!("C:\\Windows\\Fonts")),
+        link(
+            "notes.txt",
+            native!("C:\\Users\\Kim\\Documents\\Letters and other private things\\Notes for the harbour, 2025.txt"),
+        ),
+        link("Old plans", native!("D:\\Archive\\Plans")),
+    ];
+    match ask(&first, false) {
+        AboutLinks::Follow if says(archive, "twice") => {}
+        AboutLinks::Follow => return Ok(320),
+        AboutLinks::LeaveOut => return Ok(0),
+        AboutLinks::Abort => return cancelled(),
+    }
+    match ask(&[link(native!("Old plans\\Costs"), native!("E:\\Costs"))], true) {
+        AboutLinks::Follow => Ok(420),
+        AboutLinks::LeaveOut => Ok(320),
+        AboutLinks::Abort => cancelled(),
+    }
+}
+
 pub fn create(
     archive: &Path, inputs: &[Input], options: &CreateOptions, progress: Option<ProgressFn<'_>>, stop: &StopToken,
 ) -> Result<Stats> {
@@ -892,6 +953,7 @@ pub fn create(
         let why = format!("{} archives cannot have a password.", kind.name);
         return failed(Errc::Unsupported, &why, archive, 0);
     }
+    let outside = ask_about_links(archive, inputs, options)?;
     let (ratio, pace) = match options.level {
         _ if format == Format::Tar => (1.0, 1.0),
         Level::Fast => (0.27, 0.5),
@@ -900,7 +962,7 @@ pub fn create(
     };
     let (start, names, total) = (Instant::now(), project(), 212 << 20);
     let mut stats = Stats {
-        files: 1284,
+        files: 1284 + outside,
         folders: 96,
         bytes_in: total,
         bytes_packed: (total as f64 * ratio) as u64,
@@ -958,6 +1020,7 @@ pub fn snapshot(
         let code = if options.password.is_empty() { Errc::PasswordRequired } else { Errc::WrongPassword };
         return failed(code, "", archive, 0);
     }
+    let outside = ask_about_links(archive, inputs, options)?;
     let (start, read, names) = (Instant::now(), 903_646, project());
     let work = Work {
         phase: Phase::Compressing,
@@ -975,7 +1038,7 @@ pub fn snapshot(
     Ok(Stats {
         bytes_in: read,
         bytes_packed: v.added,
-        files: 50,
+        files: 50 + outside,
         seconds: start.elapsed().as_secs_f64(),
         archive: archive.into(),
         version: Some(v),
@@ -1000,11 +1063,13 @@ pub fn forget(
 }
 
 pub fn update(
-    archive: &Path, request: &UpdateRequest, _: &CreateOptions, progress: Option<ProgressFn<'_>>, stop: &StopToken,
+    archive: &Path, request: &UpdateRequest, options: &CreateOptions, progress: Option<ProgressFn<'_>>,
+    stop: &StopToken,
 ) -> Result<Stats> {
     if nature_of(archive).format == Format::Other || says(archive, "links") {
         return failed(Errc::Unsupported, "That one can only be read.", archive, 0);
     }
+    ask_about_links(archive, &request.add, options)?;
     let (start, total) = (Instant::now(), (request.add.len() as u64 + 1) * 6_400_000);
     let mut stats = Stats {
         files: (request.add.len() + request.remove.len()) as u32,

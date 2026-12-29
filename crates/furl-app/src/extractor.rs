@@ -53,7 +53,11 @@ fn parse(mut arguments: impl Iterator<Item = OsString>) -> Line {
                 match value {
                     None => line.odd = Some(format!("{switch} needs a value.")),
                     Some(v) if switch == "-p" => line.wishes.password = v.to_string_lossy().into_owned(),
-                    Some(v) => line.wishes.folder = std::path::absolute(PathBuf::from(v)).ok(),
+                    // without a folder it would go somewhere else, and nobody would know
+                    Some(v) => match std::path::absolute(PathBuf::from(&v)) {
+                        Ok(folder) => line.wishes.folder = Some(folder),
+                        Err(_) => line.odd = Some(format!("{switch} needs a folder.")),
+                    },
                 }
             }
             "-y" if alone => line.wishes.at_once = true,
@@ -134,5 +138,7 @@ mod tests {
         assert!(
             of(&["-?"]).help && of(&["-o"]).odd.is_some() && of(&["-yes"]).odd.is_some() && of(&["x"]).odd.is_some()
         );
+        // as from a script in which a variable has no value
+        assert!(of(&["-y", "-o", ""]).odd.is_some());
     }
 }

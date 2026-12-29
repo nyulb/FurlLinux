@@ -1,7 +1,7 @@
 # What was tried
 
-Measured while the format was made, so that nobody has to find it out again. Sizes are relative to the version of that
-moment; a percent here is a percent of the archive.
+These notes record what worked and what did not as the format evolved. Size changes are percentages of the archive made by the version used at the time.
+The [compression dream sheet](DREAM-SHEET.md) lists what to try next and how to judge each trial.
 
 Written while Furl was in C++ (up to version 1.1.1). The Rust version works the same way, and functions kept their names: `direct_encoder.cpp` is
 `archive/direct.rs` now, `optimal.cpp` and `far.cpp` are in `codec/lz`. `tools/same.py` compared what two compilers made; now there is only one.
@@ -412,6 +412,11 @@ Found on the way, while asking why some sets grew:
 
 - **Sizes say nothing about archives.** Copies of previews in photographs came from the wrong place for a day, in every archive of the 36 photos of `media`. Tests, fuzzer and all comparisons of sizes passed: test photos
   had no previews, and `tools/sizes.py` never tested what it had made. It does now.
+- **Made-up files that have nothing in common hide mistakes.** Furl 1.5.0 made archives at `-3` that nobody could open, and said that all went well (found by nyulb, pull request 12 on GitHub). A copy that was taken already reached fewer than 64 bytes into a
+  photo, and another one was put over these bytes. Hundreds of tests and the fuzzer had packed and unpacked photographs, but each one was in one place only. In folders where the same pictures lie in several places, with other neighbours each time, one archive in eight was damaged at
+  `-3` (43 of 360 made-up folders), none at the other levels. `a_folder()` makes such folders now, for `files_in_several_places` and for the stage `folders` of the fuzzer, which finds the old mistake within seconds.
+- **Whoever is lenient hides mistakes as well.** The reader opens those archives now, and with that all tests of whole archives passed without the correction, too. So the packer reads what it has made with the strict rules (`can_be_opened`), before the archive takes its place: for
+  500,000 files and 100,000 copies that took 84 ms. To see whether a test finds something, take the correction out once.
 - **Pages that nobody may touch** behind every block of memory (`tools/fuzz.py --guard`) take 1.5 to 4 times as long. Not with an allocation of its own for every block: 130,000 of them kept Windows busy for minutes after the program had ended. All
   blocks lie in one reserved range of a terabyte instead, and no place is used twice.
 - **`cdb` makes up crashes.** With the debugger of the Windows SDK (10.0.22621.755) on Windows 10.0.26300, one run in 64 to one in 8 died while it packed a single picture, whatever the build, the released 1.4.1 as well, always with contents in memory that belong to another thread. A program
@@ -434,6 +439,9 @@ Found on the way, while asking why some sets grew:
 
 ## Speed
 
+- **Pages of 64 KB cost more than they save** (27 December). Since 1.0 Furl asked Windows for them (`MEM_64K_PAGES`), as new memory costs half as much that way. So it does while a good part of the memory is free. But after some hours files fill it, and then Windows looks for sixteen
+  pages in a row at every touch and finds none. To touch 16 MB of new memory in each of 32 threads took 24.2 ms with ordinary pages and 70.3 with those, while nothing was free; 13.3 and 14.4 ms with 23 GB free. Without them x64.tar, go.tar and py took 14 % less time to pack at `-3` on average on one evening, and 24 % less to
+  unpack, `silesia.tar` with 8 threads even 33 and 39 %. Three hours later, when more memory could be had, it was 5 and 2 %. `-1` and `-2` got 2 to 21 % quicker on that evening and stayed as they were later. It has never cost more than 2 %, but for `-1` with 8 threads (3 and 9 %).
 - Stereo sound packed with either channel first: 0.3 % between them for single files, up to 30 % for a megabyte of a tar file. The filter that predicts
   sounds loses its balance at every header between two of them, and how soon it recovers depends on the order. `-3` tries both.
 - The thorough way holds a group several times over: its bytes, the streams made of them, and what the search over the whole stream
@@ -455,6 +463,25 @@ Found on the way, while asking why some sets grew:
   already: touched as needed 30.5 ms, `PrefetchVirtualMemory` 30.4, `VirtualLock` 65.3, `MEM_RESET` and used again 25.2. So keep it.
 - With all threads at work an eighth of the time goes into fresh pages. Most of that is the memory itself, which is busy; to have
   other threads touch the pages beforehand changes nothing.
+
+### Beside other programs (28 December)
+
+`run_in_background()` puts the whole process into the lowest class for the processor, and its reading and writing behind that of all others. Measured on a PC with 16 cores, while `furl a -3` packs the same
+folder again and again:
+
+| | alone | beside Furl | beside Furl in the background |
+|---|---:|---:|---:|
+| 4 ms of work in each of 8 threads, 60 times a second: done after, 99 of 100 | 6.2 ms | 21.7 | 7.1 |
+| later than the next picture | 0 | 3.4 % | 0 |
+| 64 KB from the same SSD, 99 of 100 | 0.5 ms | 11.0 | 0.9 |
+| a program that keeps 32 threads busy itself: its share of the PC | 100 % | 50 % | 88 % |
+
+- Furl itself takes as long as ever if nobody else wants anything: `silesia.tar`, `go` and `x64` from a RAM disk within 0.2 %. But 410 MB from an SSD that Windows does not have in memory take 0.64 instead of
+  0.42 s. That is the price for the third line of the table.
+- **Fewer threads on top of that** hardly change anything: 6.7 ms with 16, 6.4 with 8. What is left is that others share cores, caches and memory with Furl: `zstd -15` with 16 threads takes 8.9 instead of 4.9 s beside
+  Furl, in the background or not.
+- **Windows has a mode of its own for that** (`PROCESS_MODE_BACKGROUND_BEGIN`). It leaves a process 32 MB of memory at a time: to write to one gigabyte five times took 2.1 s instead of 0.26, with a
+  million page faults. Useless for Furl.
 
 ## The graphics card
 

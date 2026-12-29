@@ -656,8 +656,9 @@ impl Io for Decoder {
             if bits == 15 {
                 bits += self.source.bits_in(2 * lane + 1, 4);
             }
+            // damaged input can have more bits here than there is room for
             let more = ((1 << bits | self.many_bits(2 * lane + 1, bits)) - 1) as i32;
-            q = if symbol != 0 { 7 + more } else { -8 - more };
+            q = if symbol != 0 { more.wrapping_add(7) } else { (-8i32).wrapping_sub(more) };
         }
         let off = ((q as u32) << k | self.many_bits(2 * lane + 1, k)) as i32;
         let place = &self.place.larger;

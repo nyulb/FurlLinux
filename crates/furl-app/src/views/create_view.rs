@@ -109,10 +109,11 @@ impl List for InputList {
         let number = Type::Row.end().tabular();
         let busy = !item.counted && item.totals.files == 0;
         let bytes = if busy { "...".into() } else { format::size(item.totals.bytes) };
-        c.text(line.cut_right(84.0, 12.0), &bytes, number, c[Tok::Text2]);
-        if item.folder && r.w > 430.0 {
+        let room = c.room();
+        c.text(line.cut_right(84.0 * room, 12.0), &bytes, number, c[Tok::Text2]);
+        if item.folder && r.w > 430.0 * room {
             let files = format::plural(item.totals.files.into(), "file", "files");
-            c.text(line.cut_right(104.0, 12.0), if busy { "" } else { &files }, number, c[Tok::Text2]);
+            c.text(line.cut_right(104.0 * room, 12.0), if busy { "" } else { &files }, number, c[Tok::Text2]);
         }
         c.text(line, &name, Type::Row, c[Tok::Text1]);
 
@@ -306,10 +307,12 @@ impl Widget for LevelCards {
             c.ring(dot, 8.0, c[if on { Accent } else { rest }], if on { 5.0 } else { 1.5 });
 
             // Two meters of five blocks; more blocks are better in both.
-            let mut meters = line.cut_right(104.0, 0.0).middle(104.0, 32.0);
+            let label_width = 42.0 * c.room();
+            let mut meters = line.cut_right(label_width + 62.0, 0.0);
+            meters = meters.middle(meters.w, 32.0);
             for (label, value) in [("Speed", speed), ("Saving", saving)] {
                 let mut m = meters.cut_top(16.0, 0.0);
-                c.text(m.cut_left(42.0, 0.0), label, Type::Caption, c[Text2]);
+                c.text(m.cut_left(label_width, 0.0), label, Type::Caption, c[Text2]);
                 for k in 0..5 {
                     let block = rect(m.x + k as f32 * 12.0, m.centre().y - 2.5, 10.0, 5.0);
                     let full = c[if on { Accent } else { Text2 }];
@@ -1060,14 +1063,12 @@ impl Widget for CreateView {
         &self.base
     }
     fn layout(&self) {
-        let mut r = self.rect().inset_by(24.0, 0.0);
-        if r.w > PAGE_WIDTH {
-            r = r.middle(PAGE_WIDTH, r.h);
-        }
+        let (mut r, room) = (self.rect().inset_by(24.0, 0.0), self.ui().text().room());
+        r = r.middle(r.w.min(PAGE_WIDTH * room), r.h);
         r.cut_top(4.0, 0.0);
         let heading = r.cut_top(40.0, 12.0);
         r.cut_bottom(24.0, 0.0);
-        let mut right = r.cut_right(FORM_WIDTH.min(r.w * 0.5), 28.0);
+        let mut right = r.cut_right((FORM_WIDTH * room).min(r.w * 0.5), 28.0);
         self.create.place(right.cut_bottom(36.0, 14.0));
         self.scroll.place(right);
 

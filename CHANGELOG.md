@@ -2,6 +2,86 @@
 
 What is new in each version, for people who use Furl. The app shows these lines when it offers an update.
 
+## 1.5.6
+
+- Important if you use `-p`: a password for something new in a `.furl` archive that has none did nothing. `furl a` and `furl s` stored it openly and did not say so. Now Furl refuses, and leaves the archive as it is.
+  If you have added something with a password to such an archive, make a new one with the password. New archives, those that had a password already, and ZIP and 7z files were never affected.
+- `-p ""`, as from a script whose variable is empty, no longer makes an archive that is open to everybody: `a`, `s` and `m` refuse it.
+- Versions of a folder: if a file had been renamed or moved and later came back under its old name, for example as a copy, Furl could not add another version from then on. It said that it or the disk had made a
+  mistake, and the same happened the next time. Nothing in the archive was lost or damaged. It works now, also in archives that have been made before.
+- Right-click menu: the entry "Furl" is there however many files and folders you select. Until now it was gone as soon as there were more than 100.
+- New: while Furl works, two meters show how much of the processor and of the memory it uses itself, in the small window as well.
+- New: the app asks about links. Those in a folder can lead to something outside of it, which then goes into the archive as well. Now Furl asks before it does that: it shows these links and what they lead to, and you can include
+  what is there or leave it out. If there are links to other places again in what you include, it shows you those as well. The command line goes on as before, but says so, and names one of them; `--links-outside skip` leaves them all out and names each, `--links-outside ask` asks. Files in
+  the cloud (OneDrive) and on volumes with deduplication are no links and are always packed.
+- New: background mode. `Background` stands beside `Pause` while Furl works, in the small window as well: the job goes on, but everything else on the PC gets the processor and the disk first, so that
+  nothing stutters. Another click brings back full speed. On the command line it is `--background`, for backups that run on the side.
+- When a job is done, Furl shows everything that it knows about it: files and folders, sizes, speed, how much of the processor was in use on average and at most, and the most memory.
+- New: "Compact UI" in the settings makes everything smaller, in all windows, so that more fits into them. Text only gets a little smaller, so that it stays easy to read.
+- Maximum could not pack a TAR file or the image of a disc in which photos come after a recording that does not say how long it is, as programs write it that record into a pipe. Furl said that it had made a mistake and
+  kept no archive. Archives that it did make were never affected.
+- Versions of a folder: if a drive or a network folder goes away while Furl is at work, its files no longer count as deleted. The new version keeps their last contents, and `--keep` leaves all earlier versions in place this time.
+- Versions of a folder: if several links lead to the same folder, and a file in there is open in another program just when Furl goes there by another link than the last time, the new version keeps its last contents. Until now the file
+  was missing from it, and `--keep` could delete the versions that had it.
+- An archive never has an older copy of itself in it. Until now that could happen if the archive lies in the folder that is packed, and a link or a second name (hard link) leads to it.
+  On some network drives, and probably on memory sticks, it happened without any link as soon as such an archive was made or changed a second time. Extracting an archive there can no longer replace the archive itself either.
+- `-x` leaves something out also where a folder is missing at the moment and the new version takes its last contents from the one before.
+- Extracting never replaces a file that nobody has been asked about. Until now that happened to one that another program made after Furl had looked and before it wrote its own, also with "Skip" and "Keep both". Now Furl asks about
+  such files, or does with them what was said about all others.
+- Several copies of Furl can no longer undo each other's work: if two of them added something to the same ordinary archive at the same time, both said that it had worked, but only what the last one had added was in there. Now one of them goes first, and
+  the other says that the archive is open. The same goes for two that make an archive of the same name, and for other programs that change it meanwhile. On most disks an archive can also be changed now while another window of Furl has it open.
+- While Furl asks about links, somebody can let one of them lead to another place. Nothing from there gets into the archive any more without a question of its own, whatever the answer was.
+- Archives that unpack themselves only open a file that they have just unpacked. If another one of the same name, size and time was there already and you chose to skip or to keep both, that one was opened.
+- An image of a disk whose table of partitions was damaged in a certain way kept Furl busy for ever.
+- Quicker while Windows has hardly any memory free, as on a PC that has been busy for hours: up to a third less time to pack and to unpack, most at Maximum. Otherwise as quick as before. Furl had asked for memory in a way that only pays while much of it is free.
+- A theme that you choose in one window is there in all others at once. Until now, a window that had been open before could bring the old one back when it was closed.
+
+## 1.5.5
+
+- Important if you pack folders with links to files in them (symbolic links): in `.furl` archives they came out as empty files, in all versions so far, and Furl did not say so. Now what they lead to
+  is packed, as it always was for ZIP and 7z. Archives that have been made before do not have these contents, so pack such folders again. Ordinary files were never affected, nor were
+  shortcuts and files in the cloud.
+- Links to folders are followed as well; until now they became empty folders. Furl names what it leaves out: links that lead to nothing or to a whole drive, and those that lead back to a folder that
+  they lie in, unless that is packed anyway.
+- Versions of a folder: if a file or folder cannot be read, the new version keeps its last contents, also behind a link whose drive is missing. Until now a file could be missing from the first
+  snapshot of an ordinary archive, and a folder could come back from an older version. When that happens, `--keep` leaves all earlier versions in place this time.
+- On Windows, choosing a file by name on the command line could extract, exclude or delete a second file as well, for example both `Maße.txt` and `Maẞe.txt`.
+- Extracting a folder where a file of the same name already stands leaves that file's time and attributes alone and reports the conflict.
+- Command line: `furl t` now uses the number of threads set with `-t`. `furl x` and `furl d` recognise folders by name even when only the files below them are listed in the archive.
+
+## 1.5.4
+
+- New: a pause. While Furl packs, extracts or tests, `Pause` stands beside `Cancel`, in the small window as well. The disk and the processor are free until you press `Resume`, and the time that is
+  left stays right. What Windows has already taken over may still go to the disk for a few seconds.
+
+## 1.5.3
+
+- Archives that keep versions: deleting old versions could fail, also with `--keep`, and in rare cases adding a new one. Furl said that what was written could not be read, or that it had made
+  a mistake, and the same happened the next time. Nothing was lost in either case. It works now, also in archives that have been made before.
+
+## 1.5.2
+
+- Files that are replaced stay until the new ones are complete and have been checked. Until now the old one was deleted first: after a damaged archive, a full disk or a click on
+  Cancel it was gone. For a moment there has to be room for both.
+- Extracting never replaces the archive that is being extracted, if it has something in it with its own name. All other files come out as usual.
+- Versions of a folder: if a folder or a drive that you name is not there, the new version keeps what it had the last time, and `--keep` does not delete any versions then. Until now such a
+  version was empty, and with `--keep 1` it was the only one left.
+- Command line: `furl x` no longer replaces files when nobody can be asked, as in a script or with `-q`. They stay as they are and the exit code is 1; `-y` replaces them. `-v` is only
+  taken by commands that read: `d` with an old version deleted from the latest one. `-x` also goes for files that you name yourself.
+- Extracting and deleting a folder mean the same files now, also in ZIP files from elsewhere that have both "Docs" and "docs".
+- Text fields: the first arrow key moves the caret by one letter, and no longer to the beginning.
+- Archives that have been cut into more than 999 parts can be opened, and if a part is missing Furl says which one.
+- ZIP files in which some files have another password: those are no longer called damaged.
+- Furl takes the libraries of Windows only from Windows' own folder, and cancelling the search for updates is safe.
+
+## 1.5.1
+
+- Important if you use Maximum: Furl 1.5.0 could make an archive that nobody could open again, although it said that all went well. That could happen when the
+  same small pictures lay in several places, for example in a folder and in the image of a disc. It does not happen any more, and Furl 1.5.1 opens those archives:
+  nothing in them is lost.
+- Before Furl says that an archive is done it now reads its table of contents once more, like everybody who opens it. If that ever fails the new archive is not kept,
+  and the one that was there before stays as it was.
+
 ## 1.5.0
 
 - New: archives that keep versions. Choose "Keep versions" for a new archive, or "Versions" in an open one. Whenever you add the folder again, only what has changed is read and

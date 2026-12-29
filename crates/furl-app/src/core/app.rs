@@ -8,12 +8,12 @@ use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use furl_engine::archive::io::{set_web_mark, web_mark};
+use furl_engine::archive::io::{local_path, set_web_mark, web_mark};
 use furl_engine::*;
 
 use super::archive_model::{ArchiveModel, NodeId, ROOT, simplify};
 use super::draft::{Draft, DraftItem, free_name};
-use super::job::{Job, JobKind, JobPlan, Listener, Work};
+use super::job::{Job, JobKind, JobPlan, JobQuestion, Listener, Work};
 use super::names::{bare_name, compare_names};
 use super::scan::name_of;
 use super::settings::{Recent, Settings, ThemeChoice};
@@ -23,6 +23,7 @@ use crate::base::geom::*;
 use crate::base::linux::last_written;
 use crate::base::{SYSTEM, format};
 use crate::gfx::canvas::Canvas;
+use crate::gfx::density;
 use crate::gfx::icons::Icon;
 use crate::gfx::roll::Stripe;
 use crate::gfx::text::TextEngine;
@@ -37,7 +38,7 @@ use crate::ui::widget::*;
 use crate::update::{Stage, UpdateStatus, Updates, Version};
 use crate::views::archive_view::ArchiveView;
 use crate::views::create_view::CreateView;
-use crate::views::dialogs::{confirm, conflict_dialog, error_dialog, password_dialog};
+use crate::views::dialogs::{confirm, conflict_dialog, error_dialog, links_dialog, password_dialog};
 use crate::views::home_view::{HomeView, RecentList};
 use crate::views::job_view::JobView;
 use crate::views::opening_view::OpeningView;
@@ -239,6 +240,7 @@ impl App {
     pub fn new(
         host: &Weak<dyn Host>, text: Rc<TextEngine>, settings: Settings, settings_file: Option<PathBuf>,
     ) -> Rc<Self> {
+        text.use_compact(settings.compact);
         let app = Rc::new_cyclic(|me: &Weak<Self>| Self {
             me: me.clone(),
             host: host.clone(),
@@ -347,6 +349,31 @@ impl App {
             (false, false) => LIGHT.clone(),
         });
         self.host().theme_changed(self.theme().dark);
+    }
+    /// Pixels for one unit of the layout, on a monitor that wants so many of them for everything: 1.5 at 150%.
+    pub fn scale_on(&self, monitor: f32) -> f32 {
+        density::scale(monitor, !EXTRACTOR && self.settings.borrow().compact)
+    }
+    /// Somebody wants all windows to look like this from now on.
+    pub fn choose_look(&self, theme: ThemeChoice, compact: bool) {
+        self.use_look(theme, compact);
+        self.save_settings();
+        self.host().tell_look(theme, compact);
+    }
+    /// It has been chosen here or in another window. That one has saved it, but this one saves its settings as well, later.
+    pub fn use_look(&self, theme: ThemeChoice, compact: bool) {
+        let mut settings = self.settings.borrow_mut();
+        let before = (settings.theme, settings.compact);
+        (settings.theme, settings.compact) = (theme, compact);
+        drop(settings);
+        if before.0 != theme {
+            self.apply_theme();
+        }
+        if before.1 != compact {
+            self.ui.text().use_compact(compact);
+            self.host().scale_changed();
+        }
+        self.ui.relayout();
     }
     pub fn use_theme(&self, theme: Theme) {
         *self.theme.borrow_mut() = Rc::new(theme);
@@ -681,7 +708,9 @@ impl App {
                     view.news(&p);
                 }
                 if p.bytes_total != 0 {
-                    app.host().taskbar(TaskbarState::Normal, p.bytes_done as f64 / p.bytes_total as f64);
+                    let paused = app.job.borrow().as_ref().is_some_and(|c| c.job.paused());
+                    let state = if paused { TaskbarState::Paused } else { TaskbarState::Normal };
+                    app.host().taskbar(state, p.bytes_done as f64 / p.bytes_total as f64);
                 }
             }),
             question: self.told(|app, q| {
@@ -693,14 +722,23 @@ impl App {
                 }
                 app.close_question();
                 let me = app.me.clone();
-                let answer = move |choice, rest| {
+                let answer = move |answer: &dyn Fn(&Job)| {
                     if let Some(app) = me.upgrade()
                         && let Some(current) = &*app.job.borrow()
                     {
-                        current.job.answer(choice, rest);
+                        answer(&current.job);
                     }
                 };
-                app.question.set(app.ui.open(conflict_dialog(q, answer)).id());
+                let dialog = match q {
+                    JobQuestion::Exists(file) => {
+                        conflict_dialog(file, move |choice, rest| answer(&|job| job.answer(choice, rest)))
+                    }
+                    JobQuestion::Links { .. } if EXTRACTOR => return,
+                    JobQuestion::Links { links, more } => {
+                        links_dialog(&links, more, move |choice| answer(&|job| job.answer_about_links(choice)))
+                    }
+                };
+                app.question.set(app.ui.open(dialog).id());
             }),
             done: self.told(|app, result| app.job_done(result)),
         };
@@ -733,6 +771,17 @@ impl App {
             current.job.cancel();
         }
     }
+    #[cfg(feature = "mock")]
+    pub fn job_is_free(&self) -> bool {
+        self.job.borrow().as_ref().is_some_and(|c| c.job.is_free())
+    }
+    /// Or lets it go on. `done`: the share that is.
+    pub fn pause_job(&self, on: bool, done: f64) {
+        if let Some(current) = &*self.job.borrow() {
+            current.job.pause(on);
+            self.host().taskbar(if on { TaskbarState::Paused } else { TaskbarState::Normal }, done);
+        }
+    }
     fn show_job_view(&self) {
         self.ui.cancel_timers(self.job_timer);
         self.close_shield();
@@ -754,9 +803,13 @@ impl App {
     fn job_done(&self, result: Result<Stats>) {
         let Some(current) = self.job.take() else { return };
         let Current { job, kind, stripes, quiet, failure, sources, then, .. } = current;
+        if job.another_stays() {
+            self.open_after.take();
+        }
         drop(job); // its thread has nothing left to do
         let host = self.host();
         host.set_busy(false);
+        host.run_in_background(false);
         self.updates_changed();
         self.ui.cancel_timers(self.job_timer);
         self.close_question();
@@ -829,7 +882,7 @@ impl App {
         }
         if let Some(shown) = shown {
             shown.done(&result);
-            self.ui.announce(&shown.label());
+            self.ui.announce(&shown.outcome());
         }
         self.title_bar.refresh();
         let seconds = result.as_ref().map_or(LONG_JOB + 1.0, |s| s.seconds);
@@ -859,6 +912,11 @@ impl App {
     }
     pub fn went_well(&self) -> bool {
         self.went_well.get()
+    }
+    /// Whether jobs show what they take of the PC. Whoever has only got an archive that unpacks itself has other things on
+    /// their mind.
+    pub fn has_meters(&self) -> bool {
+        !EXTRACTOR && !self.unpacks_itself()
     }
     pub fn unpacks_itself(&self) -> bool {
         self.wishes.borrow().is_some()
@@ -892,7 +950,9 @@ impl App {
         }
         let on_disk = |path: &str| path.split('/').fold(folder.to_path_buf(), |at, name| at.join(name));
         let entry = self.opened_afterwards(&archive, &model).filter(|_| open);
-        *self.open_after.borrow_mut() = entry.map(|e| (on_disk(&e.path), e.size, e.modified));
+        let opens = entry.as_ref().map_or(String::new(), |e| e.path.clone());
+        // as the engine calls it: Windows takes "a.exe." for "a.exe", which can be another file
+        *self.open_after.borrow_mut() = entry.map(|e| (local_path(folder, &e.path), e.size, e.modified));
         let result = match model.children(ROOT) {
             &[one] => on_disk(model.name(one)),
             _ => folder.to_path_buf(),
@@ -907,13 +967,14 @@ impl App {
                 source: Some(model),
                 destination: folder.into(),
                 replace: self.wishes.borrow().as_ref().is_some_and(|w| w.at_once),
+                opens,
                 ..Default::default()
             },
             ..Default::default()
         });
         self.ui.on_structure.call();
     }
-    /// Only what has just been unpacked: something else may have been there under that name, and have been kept.
+    /// Only what has just been unpacked. If something else was there under that name and has been kept, there is nothing to open (`Job::another_stays`): it can have the same size and time.
     fn open_unpacked(&self) -> bool {
         let Some((file, size, modified)) = self.open_after.take() else { return false };
         let is_it = std::fs::metadata(&file).is_ok_and(|m| m.len() == size && last_written(&m) == modified);
@@ -1075,14 +1136,19 @@ impl App {
         let base = std::env::temp_dir().join("Furl");
         let count = self.temporary_count.get();
         if count == 0 {
-            // Left over from earlier runs: whatever is older than a day is not being looked at any more.
+            // Left over from earlier runs: whatever is older than a day is not being looked at any more. That can be a lot,
+            // and nobody has to wait for it.
             const DAY: Duration = Duration::from_secs(24 * 3600);
-            for old in std::fs::read_dir(&base).into_iter().flatten().flatten() {
-                let modified = old.metadata().and_then(|m| m.modified()).ok();
-                if modified.and_then(|m| m.elapsed().ok()).is_some_and(|age| age > DAY) {
-                    _ = std::fs::remove_dir_all(old.path());
+            let base = base.clone();
+            let clear_up = move || {
+                for old in std::fs::read_dir(&base).into_iter().flatten().flatten() {
+                    let modified = old.metadata().and_then(|m| m.modified()).ok();
+                    if modified.and_then(|m| m.elapsed().ok()).is_some_and(|age| age > DAY) {
+                        _ = std::fs::remove_dir_all(old.path());
+                    }
                 }
-            }
+            };
+            _ = std::thread::Builder::new().name("furl clears up".into()).spawn(clear_up);
         }
         self.temporary_count.set(count + 1);
         let random = RandomState::new().build_hasher().finish() as u32;
@@ -1417,11 +1483,12 @@ impl App {
             self.grown.set(self.grown.get().max(more.h));
             more.h = self.grown.get();
         }
-        let base = size(JobView::SMALL.w + more.w, JobView::SMALL.h + TitleBar::HEIGHT + more.h);
+        let meters = if self.has_meters() { JobView::SMALL_METERS } else { 0.0 };
+        let base = size(JobView::SMALL.w + more.w, JobView::SMALL.h + meters + TitleBar::HEIGHT + more.h);
         let top = self.ui.top().map(|o| o as Rc<dyn Widget>);
         let dialog = top.as_ref().and_then(|w| w.as_a::<Dialog>());
         dialog.map_or(base, |d| {
-            let card = d.wanted_size(base.w.max(540.0));
+            let card = d.wanted_size(base.w.max(540.0 * self.ui.text().room()));
             size(base.w.max(card.w + 40.0), base.h.max(card.h + TitleBar::HEIGHT + 32.0))
         })
     }

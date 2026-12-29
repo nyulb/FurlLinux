@@ -11,11 +11,14 @@ use furl_engine::{Errc, Phase, Progress, Result, Skipped, Stats};
 
 use super::View;
 use super::dialogs::{Details, error_details};
+use super::meter::Meter;
+use crate::EXTRACTOR;
 use crate::base::format;
 use crate::base::geom::*;
 use crate::core::app::App;
 use crate::core::job::{JobKind, JobPlan};
 use crate::core::scan::name_of;
+use crate::core::usage::Usage;
 use crate::gfx::canvas::{Canvas, Shape};
 use crate::gfx::icons::Icon;
 use crate::gfx::roll::*;
@@ -28,47 +31,62 @@ use crate::ui::list::{List, ListState, RowLook};
 use crate::ui::widget::*;
 
 const COLUMN: f32 = 560.0;
+/// One number about a job that is done.
+const STAT: f32 = 112.0;
 const ROLL: f32 = 220.0;
 const SMALL_ROLL: f32 = 76.0;
 const RIPPLE: f32 = 3.2;
 const GRAPH_SECONDS: f64 = 30.0;
+const PAUSE: &str = "Leaves the disk and the processor to others until you resume";
+const BACKGROUND: &str = "Goes on, but lets everything else on this PC go first";
+const FULL_SPEED: &str = "Takes all that it can get again";
 
-// ---- skipped files
+// ---- files, and something about each of them
 
-struct SkippedList {
+/// Why files were skipped, or what links lead to.
+pub struct FileList {
     base: Base,
     list: ListState,
-    /// Names and reasons.
+    label: &'static str,
+    /// What is said about them ends with a path, of which the end matters as well.
+    has_paths: bool,
     rows: RefCell<Vec<(String, String)>>,
-    /// Width of the widest name, so the reasons line up.
-    names: Cell<f32>,
+    /// Width of the widest name in the normal look, so that what is said about them lines up.
+    names: Cell<Option<f32>>,
 }
-impl SkippedList {
-    fn new() -> Rc<Self> {
+impl FileList {
+    pub const ROW: f32 = 32.0;
+
+    pub fn new(label: &'static str, has_paths: bool, rows: Vec<(String, String)>) -> Rc<Self> {
         let list = Rc::new_cyclic(|me: &Weak<Self>| Self {
             base: Base::new(me),
-            list: ListState::new(32.0, false, false),
-            rows: RefCell::default(),
+            list: ListState::new(Self::ROW, false, false),
+            label,
+            has_paths,
+            rows: RefCell::new(rows),
             names: Cell::default(),
         });
         let me: Weak<dyn List> = Rc::downgrade(&list) as _;
         list.set_up(me);
         list
     }
-    fn set(&self, skipped: &[Skipped]) {
-        let reason =
-            |s: &Skipped| if s.reason.detail.is_empty() { s.reason.to_string() } else { s.reason.detail.clone() };
-        *self.rows.borrow_mut() = skipped.iter().map(|s| (name_of(&s.path), reason(s))).collect();
-        // Measuring a few hundred is plenty; longer names are cut in the middle anyway.
-        let ui = self.ui();
-        let rows = self.rows.borrow();
-        let widest = rows.iter().take(300).fold(0f32, |w, row| w.max(ui.text().measure(&row.0, Type::Row).w));
-        self.names.set(widest);
-        drop(rows);
+    fn set(&self, rows: Vec<(String, String)>) {
+        *self.rows.borrow_mut() = rows;
+        self.names.take();
         self.rows_changed(false);
     }
+    fn names_width(&self, c: &Canvas) -> f32 {
+        let widest = self.names.get().unwrap_or_else(|| {
+            // Measuring a few hundred is plenty; longer names are cut in the middle anyway.
+            let rows = self.rows.borrow();
+            let widest = rows.iter().take(300).fold(0f32, |w, row| w.max(c.measure(&row.0, Type::Row).w));
+            widest / c.room()
+        });
+        self.names.set(Some(widest));
+        widest * c.room()
+    }
 }
-impl List for SkippedList {
+impl List for FileList {
     fn list(&self) -> &ListState {
         &self.list
     }
@@ -85,16 +103,17 @@ impl List for SkippedList {
         }
         let (name, reason) = &self.rows.borrow()[row];
         let mut line = r.inset_by(14.0, 0.0);
-        let left = line.cut_left((line.w * 0.36).min(self.names.get() + 4.0), 20.0);
+        let left = line.cut_left((line.w * 0.36).min(self.names_width(c) + 4.0), 20.0);
         c.text(left, &c.text_engine.fit_middle(name, Type::Row, left.w), Type::Row, c[Tok::Text1]);
-        c.text(line, reason, Type::Row, c[Tok::Text2]);
+        let cut = self.has_paths.then(|| c.text_engine.fit_middle(reason, Type::Row, line.w));
+        c.text(line, cut.as_deref().unwrap_or(reason), Type::Row, c[Tok::Text2]);
     }
     fn row_label(&self, row: usize) -> String {
         let (name, reason) = &self.rows.borrow()[row];
         format!("{name}. {reason}")
     }
 }
-impl Widget for SkippedList {
+impl Widget for FileList {
     fn base(&self) -> &Base {
         &self.base
     }
@@ -102,7 +121,7 @@ impl Widget for SkippedList {
         Behaviour::List(self)
     }
     fn label(&self) -> String {
-        "Skipped files".into()
+        self.label.into()
     }
 }
 
@@ -129,6 +148,10 @@ struct Texts {
     spoken: String,
     /// Speed, elapsed, left, and how much.
     facts: [String; 4],
+    /// When it is done, whatever neither the headline nor the summary says: numbers, and what they are.
+    stats: Vec<(String, &'static str)>,
+    /// The same in two lines.
+    stats_told: String,
     phase: Phase,
     file: String,
 }
@@ -141,6 +164,7 @@ struct Places {
     facts: Rect,
     file: Rect,
     summary: Rect,
+    stats: Rect,
     skipped_title: Rect,
     skipped_card: Rect,
     /// In the small window.
@@ -178,21 +202,31 @@ pub struct JobView {
     flat: Cell<Fade>,
     finish_from: Cell<f32>,
     cancelling: Cell<bool>,
+    paused: Cell<bool>,
+    in_background: Cell<bool>,
     /// Until the window closes, from 1 to 0.
     closing: Cell<Fade>,
     /// Somebody wants to read on or to press a button.
     held: Cell<bool>,
     last_mouse: Cell<Option<Point>>,
 
+    usage: Cell<Usage>,
+    /// Processors and memory, if there are any.
+    meters: Option<[Rc<Meter>; 2]>,
+
+    background: Rc<Button>,
+    pause: Rc<Button>,
     cancel: Rc<Button>,
     buttons: RefCell<Vec<Rc<Button>>>,
-    skipped: Rc<SkippedList>,
+    skipped: Rc<FileList>,
     details: RefCell<Option<Rc<Details>>>,
     places: Cell<Places>,
 }
 impl JobView {
     /// What the small window has below its title bar.
     pub const SMALL: Size = size(460.0, 168.0);
+    /// And with meters.
+    pub const SMALL_METERS: f32 = 8.0 + Meter::HEIGHT;
     pub fn new(app: &Weak<App>, plan: &JobPlan, small: bool) -> Rc<Self> {
         let w = &plan.work;
         let (verb, spoken) = match w.kind {
@@ -234,19 +268,60 @@ impl JobView {
             flat: Cell::default(),
             finish_from: Cell::default(),
             cancelling: Cell::default(),
+            paused: Cell::default(),
+            in_background: Cell::default(),
             closing: Cell::default(),
             held: Cell::default(),
             last_mouse: Cell::default(),
+            usage: Cell::default(),
+            meters: app
+                .upgrade()
+                .filter(|app| app.has_meters())
+                .map(|_| [Meter::new("CPU", "100%"), Meter::new("RAM", "999 MB")]),
+            background: Button::changing(["Background", "Full speed"]),
+            pause: Button::changing(["Pause", "Resume"]),
             cancel: Button::plain("Cancel"),
             buttons: RefCell::default(),
-            skipped: SkippedList::new(),
+            skipped: FileList::new("Skipped files", false, Vec::new()),
             details: RefCell::default(),
             places: Cell::default(),
         });
+        view.add(view.background.clone()).set_tag("background");
+        view.background.set_tooltip(BACKGROUND);
+        view.background.on_click(when(&view.me, |view: &Self| view.set_in_background(!view.in_background.get())));
+        view.add(view.pause.clone()).set_tag("pause");
+        view.pause.set_tooltip(PAUSE);
+        view.pause.on_click(when(&view.me, |view: &Self| view.set_paused(!view.paused.get())));
         view.add(view.cancel.clone()).set_tag("cancel");
         view.cancel.on_click(when(&view.me, Self::cancel));
         view.add(view.skipped.clone()).show(false);
+        if let Some([processors, memory]) = view.meters() {
+            let load = view.app().host().load();
+            view.add(processors.clone()).set_tag("cpu");
+            processors.set_tooltip(format!("What Furl uses of all {} processor threads", load.processors));
+            view.add(memory.clone()).set_tag("ram");
+            memory.set_tooltip(format!("What Furl uses of the {} in this PC", format::size_round(load.memory_total)));
+            view.look_at_usage();
+        }
         view
+    }
+    /// The compiler has to see that the extractor has none, to leave out all that belongs to them.
+    fn meters(&self) -> Option<&[Rc<Meter>; 2]> {
+        self.meters.as_ref().filter(|_| !EXTRACTOR)
+    }
+    /// What the job takes of the PC right now.
+    pub fn look_at_usage(&self) {
+        let Some([processors, memory]) = self.meters() else { return };
+        let (mut usage, host) = (self.usage.get(), self.app().host());
+        let load = host.load();
+        let news = usage.look(host.now(), load, self.paused.get());
+        self.usage.set(usage);
+        if news && self.running() {
+            if let Some(share) = usage.processors {
+                processors.set(share, format!("{:.0}%", share * 100.0));
+            }
+            memory.set(usage.memory as f64 / load.memory_total.max(1) as f64, format::size_round(usage.memory));
+        }
     }
     fn app(&self) -> Rc<App> {
         self.app.upgrade().expect("the app outlives its views")
@@ -267,9 +342,44 @@ impl JobView {
     pub fn cancel(&self) {
         if self.running() && !self.cancelling.replace(true) {
             self.cancel.set_text("Cancelling...");
-            self.cancel.enable(false);
+            [&self.cancel, &self.pause, &self.background].into_iter().for_each(|button| button.enable(false));
+            if self.paused.replace(false) {
+                self.entitle();
+            }
+            if self.in_background.replace(false) {
+                self.app().host().run_in_background(false); // it has to clear up, and somebody waits for that
+            }
             self.app().cancel_job();
+            self.repaint();
         }
+    }
+    fn set_paused(&self, on: bool) {
+        if !self.running() || self.cancelling.get() || self.paused.replace(on) == on {
+            return;
+        }
+        self.app().pause_job(on, self.roll.get().target());
+        self.pause.set_text(if on { "Resume" } else { "Pause" });
+        self.pause.set_tooltip(if on { "" } else { PAUSE });
+        self.texts.borrow_mut().facts[0] = "-".into(); // the speed, until there are news
+        self.entitle();
+        self.ui().announce(if on { "Paused" } else { "Resumed" });
+        self.repaint();
+    }
+    /// It goes on, but only takes what nobody else wants, or no longer.
+    fn set_in_background(&self, on: bool) {
+        if !self.running() || self.cancelling.get() || self.in_background.replace(on) == on {
+            return;
+        }
+        self.app().host().run_in_background(on);
+        self.background.set_text(if on { "Full speed" } else { "Background" });
+        self.background.set_tooltip(if on { FULL_SPEED } else { BACKGROUND });
+        self.ui().announce(if on { "In the background" } else { "At full speed" });
+        self.repaint();
+    }
+    /// For the taskbar and Alt+Tab.
+    fn entitle(&self) {
+        let paused = if self.paused.get() { "Paused, " } else { "" };
+        self.app().host().set_title(&format!("{paused}{} {} - Furl", self.headline(), self.subject));
     }
     fn leave(&self) {
         let app = self.app();
@@ -298,13 +408,20 @@ impl JobView {
         if !self.running() {
             return;
         }
-        let share = if p.bytes_total != 0 { p.bytes_done as f64 / p.bytes_total as f64 } else { 0.0 };
-        self.glide(&self.roll, |roll| roll.to(share.clamp(0.0, 1.0)));
+        self.look_at_usage();
+        // files can grow while they are read
+        let share = if p.bytes_total != 0 { (p.bytes_done as f64 / p.bytes_total as f64).min(1.0) } else { 0.0 };
+        self.glide(&self.roll, |roll| roll.to(share));
         self.seconds.set(p.seconds);
         let headline = format!("{}%", (share * 100.0) as u32);
-        if self.texts.borrow().headline != headline {
-            // for the taskbar and Alt+Tab
-            self.app().host().set_title(&format!("{headline} {} - Furl", self.subject));
+        if self.headline() != headline {
+            self.texts.borrow_mut().headline = headline;
+            self.entitle();
+        }
+        if self.paused.get() {
+            // What the threads have just completed took them no time by the clock of the job. It must not count as speed later.
+            self.last_seconds.set(p.seconds);
+            self.last_bytes.set(p.bytes_done);
         }
 
         // Speed over the last tenth of a second or more, smoothed; single callbacks are far too jumpy.
@@ -335,9 +452,8 @@ impl JobView {
         let (done, total, packed) =
             (format::size_round(p.bytes_done), format::size_round(p.bytes_total), format::size_round(p.bytes_packed));
         let mut t = self.texts.borrow_mut();
-        t.headline = headline;
         t.facts = [
-            if self.speed.get() > 0.0 { format::speed(self.speed.get()) } else { "-".into() },
+            if self.speed.get() > 0.0 && !self.paused.get() { format::speed(self.speed.get()) } else { "-".into() },
             format::clock(p.seconds),
             if average > 0.0 && p.bytes_total != 0 { format::clock(left.ceil()) } else { "-".into() },
             match self.kind {
@@ -376,7 +492,9 @@ impl JobView {
     pub fn done(&self, result: &Result<Stats>) {
         let at = self.roll.get().value();
         self.finish_from.set(at as f32);
-        self.cancel.show(false);
+        self.look_at_usage();
+        [&self.cancel, &self.pause, &self.background].into_iter().for_each(|button| button.show(false));
+        self.meters().into_iter().flatten().for_each(|meter| meter.show(false));
         self.facts_out.go(1.0, self.now(), HOVER);
         match result {
             Err(e) => {
@@ -505,13 +623,49 @@ impl JobView {
         }
         let mut t = self.texts.borrow_mut();
         (t.headline, t.spoken, t.summary) = (headline, spoken, summary);
+        if self.meters().is_some() {
+            (t.stats, t.stats_told) = self.stats(s);
+        }
         drop(t);
         if !s.skipped.is_empty() {
-            self.skipped.set(&s.skipped);
+            let reason =
+                |s: &Skipped| if s.reason.detail.is_empty() { s.reason.to_string() } else { s.reason.detail.clone() };
+            self.skipped.set(s.skipped.iter().map(|s| (name_of(&s.path), reason(s))).collect());
             self.skipped.show(true);
         } else {
             self.close_soon();
         }
+    }
+
+    /// Whatever there is to know about a job that is done and neither its headline nor its summary says.
+    fn stats(&self, s: &Stats) -> (Vec<(String, &'static str)>, String) {
+        let creates = self.kind.creates();
+        // of an archive with versions the summary only says what is new, and most of the files are not even read
+        let next = s.version.as_ref().is_some_and(|v| v.number > 1);
+        let [files, folders] = [("file", "files", s.files), ("folder", "folders", s.folders)]
+            .map(|(one, many, n)| (format::count(n.into()), if n == 1 { one } else { many }));
+        let mut all = Vec::new();
+        let mut add = |there: bool, stat: (String, &'static str)| all.extend(there.then_some(stat));
+        add(creates, files);
+        add(s.folders > 0, folders);
+        add(self.kind == JobKind::Test || next, (format::size_round(s.bytes_in), "unpacked"));
+        add(!creates || next, (format::size_round(s.bytes_packed), "archive"));
+        add(!next && s.bytes_in > 0, (format::speed(s.bytes_in as f64 / s.seconds.max(1e-3)), "speed"));
+        // two of them go without a name
+        let named = |(value, what): &(String, &str)| {
+            if ["speed", "unpacked"].contains(what) { value.clone() } else { format!("{value} {what}") }
+        };
+        let mut told = all.iter().map(named).collect::<Vec<_>>().join(", ") + "\n";
+        let usage = self.usage.get();
+        if let Some((average, most)) = usage.in_all(s.seconds) {
+            let [average, most] = [average, most].map(|share| format!("{:.0}%", share * 100.0));
+            told += &format!("CPU {average}, at most {most}. ");
+            all.extend([(average, "CPU on average"), (most, "CPU at most")]);
+        }
+        let memory = format::size_round(usage.most_memory);
+        told += &format!("RAM at most {memory}");
+        all.push((memory, "RAM at most"));
+        (all, told)
     }
 
     // ---- closing by itself, when Explorer has started us for this one job
@@ -546,12 +700,34 @@ impl JobView {
         }
     }
 
+    /// Beside the small roll, when the job is done: the height of the summary, and of the numbers under it.
+    fn words(&self, width: f32) -> (f32, f32) {
+        let (ui, told) = (self.ui(), &self.texts.borrow().stats_told);
+        let summary = ui.text().measure_in(&self.whole_summary(), Type::Row.wrapped(), width).h;
+        let stats = ui.text().measure_in(told, Type::Caption.wrapped(), width).h;
+        (summary, if told.is_empty() { 0.0 } else { 6.0 + stats })
+    }
+    /// In the small window: what was left out, or the details of an error.
+    fn below(&self) -> Size {
+        const MOST: usize = 6;
+        const WIDER: f32 = 120.0;
+        if self.running() {
+            return Size::default();
+        }
+        if let Some(details) = &*self.details.borrow() {
+            return size(0.0, details.measure(Self::SMALL.w - 40.0).h + 8.0);
+        }
+        match self.skipped.count().min(MOST) {
+            0 => Size::default(),
+            rows => size(WIDER, rows as f32 * 32.0 + 8.0 + 14.0),
+        }
+    }
     fn layout_small(&self) {
         let mut r = self.rect().inset_by(20.0, 0.0);
         r.cut_bottom(16.0, 0.0);
         let mut row = r.cut_bottom(32.0, 0.0);
         let mut p = Places::default();
-        let mut more = r.cut_bottom(self.wants_more().h, 0.0);
+        let mut more = r.cut_bottom(self.below().h, 0.0);
         more.cut_bottom(if more.h > 0.0 { 14.0 } else { 0.0 }, 0.0);
         if let Some(details) = &*self.details.borrow() {
             details.place(rect(more.x, more.y, more.w, details.measure(more.w).h));
@@ -561,18 +737,26 @@ impl JobView {
         }
         let mut upper = r;
         p.stage = upper.cut_left(SMALL_ROLL + 30.0, 14.0).middle(SMALL_ROLL + 30.0, SMALL_ROLL);
-        let running = self.running();
-        let mut words = upper.middle(upper.w, 84.0);
-        if running {
+        if self.running() {
+            let meters = if self.meters().is_some() { Self::SMALL_METERS } else { 0.0 };
+            let mut words = upper.middle(upper.w, 84.0 + meters);
             p.subject = words.cut_top(24.0, 2.0);
             p.percent = words.cut_top(20.0, 4.0);
             p.file = words.cut_top(18.0, 8.0);
-            p.bar = words.cut_top(6.0, 0.0);
-            self.cancel.place(row.cut_right(self.cancel.measure(0.0).w.max(96.0), 12.0));
+            p.bar = words.cut_top(6.0, 8.0);
+            if let Some(meters) = self.meters() {
+                Meter::place_both(meters, words.cut_top(Meter::HEIGHT, 0.0), 20.0);
+            }
+            for (button, gap) in [(&self.cancel, 8.0), (&self.pause, 8.0), (&self.background, 12.0)] {
+                button.place(row.cut_right(button.measure(0.0).w.max(96.0), gap));
+            }
             p.facts = row;
         } else {
+            let (summary, stats) = self.words(upper.w);
+            let mut words = upper.middle(upper.w, (24.0 + 4.0 + summary + stats).min(upper.h));
             p.subject = words.cut_top(24.0, 4.0);
-            p.summary = words;
+            p.summary = words.cut_top(summary, 6.0);
+            p.stats = words;
             for button in self.buttons.borrow().iter().rev() {
                 button.place(row.cut_right(button.measure(0.0).w.max(96.0), 8.0));
             }
@@ -584,20 +768,28 @@ impl JobView {
         let mut r = self.rect();
         let mut p = Places::default();
         // Everything under the roll has a fixed height; the roll takes what is left, up to its full size.
-        const BELOW: f32 = 10.0 + 66.0 + 24.0 + 14.0 + 56.0 + 14.0 + 40.0 + 10.0 + 22.0 + 14.0 + 32.0;
+        const METERS: f32 = Meter::HEIGHT + 12.0;
+        const BELOW: f32 = 10.0 + 66.0 + 24.0 + 14.0 + 56.0 + 14.0 + 40.0 + 12.0 + METERS + 22.0 + 14.0 + 32.0;
         let roll = (r.h - BELOW - 40.0).clamp(96.0, ROLL);
         r.cut_top((r.h - BELOW - roll).max(0.0) * 0.42, 0.0);
         p.stage = r.cut_top(roll, 10.0);
-        let column = r.middle(COLUMN.min(r.w - 48.0), r.h);
+        let room = self.ui().text().room();
+        let column = r.middle((COLUMN * room).min(r.w - 48.0), r.h);
         let mut col = column;
         p.percent = col.cut_top(66.0, 0.0);
         if self.running() {
             p.subject = col.cut_top(24.0, 14.0);
             p.graph = col.cut_top(56.0, 14.0);
-            p.facts = col.cut_top(40.0, 10.0);
+            p.facts = col.cut_top(40.0, 12.0);
+            let row = col.cut_top(Meter::HEIGHT, 12.0);
+            if let Some(meters) = self.meters() {
+                Meter::place_both(meters, row.middle(row.w - 40.0, row.h), 32.0);
+            }
             p.file = col.cut_top(22.0, 14.0);
-            let w = self.cancel.measure(0.0).w.max(104.0);
-            self.cancel.place(col.cut_top(32.0, 0.0).middle(w, 32.0));
+            let buttons = [&self.background, &self.pause, &self.cancel];
+            let widths = buttons.map(|b| b.measure(0.0).w.max(104.0));
+            let mut row = col.cut_top(32.0, 0.0).middle(widths.iter().sum::<f32>() + 2.0 * 8.0, 32.0);
+            buttons.into_iter().zip(widths).for_each(|(b, w)| b.place(row.cut_left(w, 8.0)));
             return self.places.set(p);
         }
         p.percent.h = 42.0;
@@ -605,6 +797,10 @@ impl JobView {
         col.cut_top(42.0, 0.0);
         let summary = self.ui().text().measure_in(&self.summary(), Type::Body.centre().wrapped(), col.w).h;
         p.summary = col.cut_top((summary + 4.0).max(24.0), 18.0);
+        let stats = self.texts.borrow().stats.len() as f32;
+        if stats > 0.0 {
+            p.stats = col.cut_top(40.0, 22.0).middle((stats * STAT * room).min(r.w - 48.0), 40.0);
+        }
         let buttons = self.buttons.borrow().clone();
         let widths: Vec<f32> = buttons.iter().map(|b| b.measure(0.0).w.max(104.0)).collect();
         let all = widths.iter().sum::<f32>() + 8.0 * (widths.len() - 1) as f32;
@@ -731,6 +927,7 @@ impl JobView {
     fn file_line(&self, c: &Canvas, width: f32) -> String {
         let t = self.texts.borrow();
         match t.phase {
+            _ if self.paused.get() => "Paused".into(),
             Phase::Scanning => "Looking at the files...".into(),
             Phase::Finishing => "Finishing...".into(),
             _ => c.text_engine.fit_middle(&t.file, Type::Caption, width),
@@ -746,14 +943,17 @@ impl JobView {
             let subject = format!("{} {}", self.verb, self.subject);
             let subject = c.text_engine.fit_middle(&subject, Type::BodyStrong, p.subject.w);
             c.text(p.subject, &subject, Type::BodyStrong, c[Tok::Text1]);
-            let done = if t.facts[3] == "-" { t.headline.clone() } else { format!("{}, {}", t.headline, t.facts[3]) };
-            c.text(p.percent, &done, Type::Row.tabular(), c[Tok::Text1]);
+            let [speed, _, left, so_far] = &t.facts;
+            let known: Vec<&str> =
+                [&t.headline, so_far, speed].into_iter().map(|x| &x[..]).filter(|x| *x != "-").collect();
+            c.text(p.percent, &known.join(", "), Type::Row.tabular(), c[Tok::Text1]);
             c.fill(p.bar, c[Tok::Text3].alpha(0.28), 3.0);
             if progress > 0.0 {
                 c.fill(rect(p.bar.x, p.bar.y, (p.bar.w * progress).max(6.0), p.bar.h), c[Tok::Accent], 3.0);
             }
-            let left = if t.facts[2] == "-" { String::new() } else { format!("{} left, {}", t.facts[2], t.facts[0]) };
-            c.text(p.facts, &left, Type::Caption.tabular(), c[Tok::Text2]);
+            if left != "-" {
+                c.text(p.facts, &format!("{left} left"), Type::Caption.tabular(), c[Tok::Text2]);
+            }
             drop(t);
             c.text(p.file, &self.file_line(c, p.file.w), Type::Caption, c[Tok::Text2]);
         } else {
@@ -764,7 +964,8 @@ impl JobView {
             let mut line = p.subject;
             c.icon(line.cut_left(18.0, 8.0), icon, c[ink]);
             c.text(line, &self.headline(), Type::BodyStrong.tabular(), c[Tok::Text1]);
-            c.text_top(p.summary, &self.whole_summary(), Type::Row.wrapped().tabular(), c[Tok::Text2]);
+            c.text_top(p.summary, &self.whole_summary(), Type::Row.wrapped().tabular(), c[Tok::Text1]);
+            c.text_top(p.stats, &self.texts.borrow().stats_told, Type::Caption.wrapped().tabular(), c[Tok::Text2]);
             if p.skipped_card.h > 0.0 {
                 c.fill(p.skipped_card, c[Tok::Surface1], 10.0);
                 c.stroke(p.skipped_card, c[Tok::Line], 10.0);
@@ -776,6 +977,10 @@ impl JobView {
             }
         }
         self.paint_children(c);
+    }
+    /// How it went, for everybody who does not see it.
+    pub fn outcome(&self) -> String {
+        format!("{}. {}", self.texts.borrow().spoken, self.whole_summary())
     }
     fn whole_summary(&self) -> String {
         match self.skipped.count() as u64 {
@@ -792,18 +997,12 @@ impl JobView {
             c.text(p.percent, &t.headline, Type::Huge.centre().tabular(), c[Tok::Text1]);
             c.text(p.subject, &format!("{} {}", self.verb, self.subject), Type::Body.centre(), c[Tok::Text2]);
             self.paint_graph(c);
-            let mut row = p.facts;
-            let w = row.w / 4.0;
             let amount = match self.kind {
                 JobKind::Test => "checked",
                 JobKind::Extract => "unpacked",
                 _ => "packed",
             };
-            for (fact, label) in t.facts.iter().zip(["speed", "elapsed", "left", amount]) {
-                let mut cell = row.cut_left(w, 0.0);
-                c.text(cell.cut_top(21.0, 0.0), fact, Type::BodyStrong.centre().tabular(), c[Tok::Text1]);
-                c.text(cell, label, Type::Caption.centre(), c[Tok::Text2]);
-            }
+            numbers(c, p.facts, t.facts.iter().zip(["speed", "elapsed", "left", amount]));
             drop(t);
             c.text(p.file, &self.file_line(c, p.file.w), Type::Caption.centre(), c[Tok::Text2]);
             return self.paint_children(c);
@@ -811,6 +1010,7 @@ impl JobView {
         let _fade = c.layer(c.follow(&self.facts_out), self.rect());
         c.text(p.percent, &self.headline(), Type::Title.centre().tabular(), c[Tok::Text1]);
         c.text(p.summary, &self.summary(), Type::Body.centre().wrapped().tabular(), c[Tok::Text2]);
+        numbers(c, p.stats, self.texts.borrow().stats.iter().map(|(number, what)| (number, *what)));
         let skipped = self.skipped.count() as u64;
         if skipped > 0 {
             let card = p.skipped_card;
@@ -859,20 +1059,16 @@ impl View for JobView {
             _ => name_of(&self.archive.borrow()),
         }
     }
-    /// To show what was left out, or the details of an error.
+    /// To show what was left out, the details of an error, or a summary with a very long name in it.
     fn wants_more(&self) -> Size {
-        const MOST: usize = 6;
-        const WIDER: f32 = 120.0;
         if !self.small || self.running() {
             return Size::default();
         }
-        if let Some(details) = &*self.details.borrow() {
-            return size(0.0, details.measure(Self::SMALL.w - 40.0).h + 8.0);
-        }
-        match self.skipped.count().min(MOST) {
-            0 => Size::default(),
-            rows => size(WIDER, rows as f32 * 32.0 + 8.0 + 14.0),
-        }
+        let below = self.below();
+        let (summary, stats) = self.words(Self::SMALL.w + below.w - 40.0 - (SMALL_ROLL + 30.0) - 14.0);
+        // of the height the buttons take 48, and they need a gap above them
+        let there = Self::SMALL.h + if self.meters().is_some() { Self::SMALL_METERS } else { 0.0 } - 48.0 - 8.0;
+        size(below.w, below.h + (24.0 + 4.0 + summary + stats - there).max(0.0))
     }
     fn has_back(&self) -> bool {
         self.finished()
@@ -886,6 +1082,15 @@ impl View for JobView {
         } else {
             self.cancel();
         }
+    }
+}
+/// Each over what it is, in columns of the same width.
+fn numbers<'a>(c: &Canvas, mut row: Rect, all: impl ExactSizeIterator<Item = (&'a String, &'a str)>) {
+    let w = row.w / all.len() as f32;
+    for (number, what) in all {
+        let mut cell = row.cut_left(w, 0.0);
+        c.text(cell.cut_top(21.0, 0.0), number, Type::BodyStrong.centre().tabular(), c[Tok::Text1]);
+        c.text(cell, what, Type::Caption.centre(), c[Tok::Text2]);
     }
 }
 impl Widget for JobView {
@@ -915,14 +1120,18 @@ impl Widget for JobView {
         Role::Progress
     }
     fn label(&self) -> String {
-        let spoken = self.texts.borrow().spoken.clone();
-        if self.running() {
-            format!("{spoken} {}", self.subject)
-        } else {
-            format!("{spoken}. {}", self.whole_summary())
+        let t = self.texts.borrow();
+        match t.stats_told.as_str() {
+            _ if self.running() => format!("{} {}", t.spoken, self.subject),
+            "" => self.outcome(),
+            stats => format!("{}\n{stats}", self.outcome()),
         }
     }
     fn value(&self) -> String {
-        self.headline()
+        match () {
+            () if self.paused.get() => format!("{}, paused", self.headline()),
+            () if self.in_background.get() => format!("{}, in the background", self.headline()),
+            () => self.headline(),
+        }
     }
 }

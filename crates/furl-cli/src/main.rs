@@ -4,8 +4,8 @@ use std::fmt;
 use std::io::{Write, stderr, stdout};
 use std::path::{Path, PathBuf};
 use std::process::exit;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use console::answer;
 use furl_engine::base::trace;
@@ -41,13 +41,17 @@ Options
   -p <password>   encrypt (.furl, .furl.exe, .zip, .7z), or open an encrypted archive
   -o <folder>     where to extract to (default: current folder)
   -t <threads>    how many threads to use (default: all)
-  -x <pattern>    leave out matching names, e.g. -x *.tmp
+  -x <pattern>    leave out matching names, also of files named here, e.g. -x *.tmp
   -c <text>       comment
   -v <number>     another version than the latest one, for x, l, t and i
   --keep <n>      forget all but the last n versions, for s, m and f
   --read-all      read all files for a snapshot, also those whose size and date are as before
+  --links-outside <what>
+                  links that lead out of what is named here: follow (default) packs what they lead to as well, skip
+                  leaves them out and names them, ask waits for an answer
   -sfx            make an archive that unpacks itself, whatever its name
   --open <name>   a file in there that is to be opened when it has unpacked itself, for example setup.exe
+  --background    let everything else go first that needs the processor or the disk
   -y              replace existing files without asking
   -s              skip existing files
   --no-card       do without the graphics card, which helps to extract a gigabyte of text and more
@@ -114,10 +118,14 @@ struct Options {
     create: CreateOptions,
     /// A password that somebody was asked for. Whatever comes after that needs it as well.
     typed: OnceLock<String>,
+    /// Somebody has given one that is empty.
+    empty_password: bool,
     replace: bool,
     skip: bool,
     quiet: bool,
     comment: bool,
+    /// Somebody has said what becomes of links that lead outside.
+    knows_links: bool,
     unpacks_itself: bool,
     no_card: bool,
     terminal: bool,
@@ -210,6 +218,49 @@ fn report_skipped(skipped: &[Skipped]) {
     }
 }
 
+fn links(n: usize) -> String {
+    if n == 1 { "1 link leads".into() } else { format!("{n} links lead") }
+}
+/// About those that lead out of what was named. Nobody should pass on more than intended without knowing.
+fn report_links(o: &Options, all: &[LinkOutside]) {
+    match (all, &o.create.links_outside) {
+        _ if o.quiet || all.is_empty() => {}
+        (_, LinksOutside::LeaveOut) => all.iter().for_each(|x| {
+            say!("left out: {}: a link to {}", path_of(&x.path), path_of(&x.to));
+        }),
+        ([first, ..], LinksOutside::Follow) if !o.knows_links => {
+            let count = links(all.len());
+            let such = if all.len() == 1 { "" } else { "such as " };
+            say!(
+                "{count} out of what was named here ({such}{}). What is there was packed as well.",
+                path_of(&first.path)
+            );
+            say!("--links-outside skip leaves it out.");
+        }
+        _ => {}
+    }
+}
+/// The same answer counts for all of them. `more`: they were found behind others that somebody has just agreed to.
+fn ask_about_links(all: &[LinkOutside], more: bool) -> AboutLinks {
+    const SHOWN: usize = 10;
+    let _screen = SCREEN.lock();
+    show!("\r{:70}\r", "");
+    match more {
+        false => say!("{} out of what was named here:", links(all.len())),
+        true => say!("Behind these, {} somewhere else again:", links(all.len())),
+    }
+    all.iter().take(SHOWN).for_each(|x| say!("  {} -> {}", path_of(&x.path), path_of(&x.to)));
+    if all.len() > SHOWN {
+        say!("  and {} more", all.len() - SHOWN);
+    }
+    show!("Pack what is there as well? [y]es, [n]o, [c]ancel? ");
+    match answer(false).unwrap_or_default().trim().chars().next() {
+        Some('y' | 'Y') => AboutLinks::Follow,
+        Some('n' | 'N') => AboutLinks::LeaveOut,
+        _ => AboutLinks::Abort,
+    }
+}
+
 /// Names on the command line may be paths inside the archive or patterns. Also returns whether some are missing.
 fn select(a: &dyn Archive, names: &[OsString]) -> (Vec<u32>, bool) {
     let (mut found, mut missing) = (Vec::new(), false);
@@ -218,8 +269,15 @@ fn select(a: &dyn Archive, names: &[OsString]) -> (Vec<u32>, bool) {
         let name = pattern_for(name);
         let name = name.trim_end_matches('/');
         let before = found.len();
-        let fits = a.entries().iter().enumerate().filter(|(_, e)| matches(name, &e.path));
-        found.extend(fits.map(|(i, _)| i as u32));
+        let select = |pattern: &str, found: &mut Vec<u32>| {
+            let fits = a.entries().iter().enumerate().filter(|(_, e)| matches(pattern, &e.path));
+            found.extend(fits.map(|(i, _)| i as u32));
+        };
+        select(name, &mut found);
+        // A ZIP may list "Docs/a" and "Docs/b" without any entry for "Docs" itself.
+        if found.len() == before && !name.is_empty() && !name.contains(['*', '?']) {
+            select(&format!("{name}/*"), &mut found);
+        }
         if found.len() == before {
             complain!("furl: nothing in the archive is called {}", plain(&shown));
             missing = true;
@@ -253,7 +311,9 @@ fn add(o: &Options) -> Code {
     let inputs: Vec<Input> = o.names[1..].iter().map(|n| PathBuf::from(n).into()).collect();
     let r = o.watch(|progress| {
         if !archive.exists() {
-            return create(archive, &inputs, &o.create, progress, stop());
+            // somebody else may be doing the same
+            let options = CreateOptions { only_new: true, ..o.create.clone() };
+            return create(archive, &inputs, &options, progress, stop());
         }
         let comment = o.comment.then(|| o.create.comment.clone());
         update(archive, &UpdateRequest { add: inputs, comment, ..Default::default() }, &o.create, progress, stop())
@@ -263,6 +323,7 @@ fn add(o: &Options) -> Code {
         Err(e) => return fail(e),
     };
     report_skipped(&r.skipped);
+    report_links(o, &r.links_outside);
     let kind = find_format(format_of(archive).unwrap_or_default());
     if let Some(kind) = kind.filter(|k| o.comment && !k.comments) {
         complain!("furl: {} archives cannot hold a comment, so it was left out", kind.name);
@@ -332,13 +393,23 @@ fn snapshots(o: &Options, of_drives: bool) -> Code {
         Err(e) => return fail(e),
     };
     report_skipped(&r.skipped);
+    report_links(o, &r.links_outside);
     if !o.quiet {
         images.iter().for_each(tell_image);
     }
     if !o.quiet {
         tell_version(archive, &r);
     }
-    let kept = if o.keep.is_some() { forget_some(o, archive, &[]) } else { 0 };
+    // A drive that is missing, or a single file that cannot be read any more, is reason to keep the earlier backups. What has never been in the archive
+    // is none, like links that lead to nothing, or nothing would ever be forgotten.
+    let kept = match (o.keep, &r.stale) {
+        (None, _) => 0,
+        (_, None) => forget_some(o, archive, &[]),
+        (_, Some(path)) => {
+            complain!("furl: all versions are kept this time, because {} could not be read", path_of(path));
+            1
+        }
+    };
     kept.max(Code::from(!r.skipped.is_empty()))
 }
 /// These versions, or all but the last ones.
@@ -439,7 +510,13 @@ fn extract(o: &Options) -> Code {
     let ask = o.terminal && !o.replace && !o.skip && !o.quiet;
     // what has been said about all of them
     let all = Mutex::new(o.skip.then_some(Conflict::Skip));
+    let left = AtomicU32::new(0);
     let on_conflict = |c: &ConflictInfo| {
+        if !ask && !o.skip {
+            // nobody can be asked, and nobody has said that files may be replaced
+            left.fetch_add(1, Ordering::Relaxed);
+            return Conflict::Skip;
+        }
         let mut all = all.lock().unwrap();
         if let Some(all) = *all {
             return all;
@@ -459,7 +536,7 @@ fn extract(o: &Options) -> Code {
     };
     let options = ExtractOptions {
         threads: o.create.threads,
-        on_conflict: if o.skip || ask { Some(&on_conflict) } else { None },
+        on_conflict: if o.replace && !o.skip { None } else { Some(&on_conflict) },
         ..Default::default()
     };
     let to = if o.folder.as_os_str().is_empty() { Path::new(".") } else { &o.folder };
@@ -468,10 +545,14 @@ fn extract(o: &Options) -> Code {
         Err(e) => return fail(e),
     };
     report_skipped(&r.skipped);
+    let left = left.into_inner();
+    if left != 0 {
+        complain!("furl: {left} files were there already and stay as they are; -y replaces them");
+    }
     if !o.quiet {
         say!("{} files, {}, {}", r.files, bytes(r.bytes_in), speed(&r));
     }
-    Code::from(!r.skipped.is_empty() || missing)
+    Code::from(!r.skipped.is_empty() || missing || left != 0)
 }
 
 fn list(o: &Options) -> Code {
@@ -502,7 +583,7 @@ fn test(o: &Options) -> Code {
         Ok(a) => a,
         Err(e) => return fail(e),
     };
-    let r = match o.watch(|progress| a.test(progress, stop())) {
+    let r = match o.watch(|progress| a.test_with_threads(o.create.threads, progress, stop())) {
         Ok(r) => r,
         Err(e) => {
             if let Some(last) = a.info().versions.last().filter(|_| a.info().damaged) {
@@ -639,6 +720,24 @@ fn parse(o: &mut Options, mut arguments: impl Iterator<Item = OsString>) -> Opti
             "-sfx" | "--sfx" => o.unpacks_itself = true,
             "--no-card" => o.no_card = true,
             "--read-all" => o.create.read_all = true,
+            "--background" => run_in_background(true), // at once: on Linux it only counts for threads that come later
+            "--links-outside" => {
+                let Some(v) = value() else { return Some(2) };
+                o.create.links_outside = match &text(v)[..] {
+                    "follow" => LinksOutside::Follow,
+                    "skip" => LinksOutside::LeaveOut,
+                    "ask" if o.terminal => LinksOutside::Ask(Arc::new(ask_about_links)),
+                    "ask" => {
+                        complain!("furl: --links-outside ask is only for a terminal, where somebody can answer");
+                        return Some(2);
+                    }
+                    _ => {
+                        complain!("furl: --links-outside needs follow, skip or ask");
+                        return Some(2);
+                    }
+                };
+                o.knows_links = true;
+            }
             "-v" | "--keep" => {
                 let Some(v) = value() else { return Some(2) };
                 let Some(n) = text(v).trim().parse().ok().filter(|n| *n != 0) else {
@@ -650,9 +749,18 @@ fn parse(o: &mut Options, mut arguments: impl Iterator<Item = OsString>) -> Opti
             "-p" | "-o" | "-t" | "-x" | "-c" | "--open" => {
                 let Some(v) = value() else { return Some(2) };
                 match &a[..] {
-                    "-p" => o.create.password = text(v),
+                    "-p" => {
+                        o.create.password = text(v);
+                        o.empty_password = o.create.password.is_empty();
+                    }
                     "-o" => o.folder = v.into(),
-                    "-t" => o.create.threads = text(v).trim().parse().unwrap_or(0),
+                    "-t" => {
+                        let Ok(n) = text(v).trim().parse() else {
+                            complain!("furl: -t needs a number");
+                            return Some(2);
+                        };
+                        o.create.threads = n;
+                    }
                     "-x" => o.create.exclude.push(pattern_for(&v)),
                     "--open" => o.create.open_after = text(v),
                     _ => {
@@ -680,6 +788,18 @@ fn parse(o: &mut Options, mut arguments: impl Iterator<Item = OsString>) -> Opti
         let help = console::IN_HELP.iter().fold(HELP.replace("{version}", VERSION), here);
         show!("{help}");
         return Some(if matches!(&o.command[..], "" | "help") { 0 } else { 2 });
+    }
+    let reads = ["x", "extract", "unfurl", "l", "list", "t", "test", "i", "info"];
+    if o.version.is_some() && !reads.contains(&&o.command[..]) {
+        // earlier versions stay as they are: whoever wants to delete from one would lose something in the latest
+        complain!("furl: -v is only for x, l, t and i");
+        return Some(2);
+    }
+    let packs = ["a", "add", "create", "s", "snapshot", "m", "image"];
+    if o.empty_password && packs.contains(&&o.command[..]) {
+        // most likely a script whose variable has nothing in it: what it makes would be open to everybody
+        complain!("furl: the password after -p is empty. Leave -p out for an archive without one");
+        return Some(2);
     }
     None
 }

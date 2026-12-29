@@ -193,31 +193,7 @@ impl Container {
             let detail = format!("There is no version {n}: this archive does not keep any.");
             return Err(Error::new(Errc::InvalidArgument, detail, path).into());
         }
-        // the checksum covers the stored bytes, so damage and a wrong password can be told apart
-        let mut packed = Buffer::<u8>::with_size(size as usize);
-        let n = file.read_at(start + at, &mut packed)?;
-        if n != packed.len() || hash_leaf(&packed, 0) != header.index_check {
-            return Err(corrupt(path));
-        }
-        if let Some(cipher) = &cipher {
-            let Some(plain_size) = n.checked_sub(Cipher::OVERHEAD) else { return Err(corrupt(path)) };
-            let mut plain = Buffer::<u8>::with_size(plain_size);
-            if !cipher.open(&packed, INDEX_CONTEXT, &mut plain) {
-                return Err(error(Errc::WrongPassword, path));
-            }
-            packed = plain;
-        }
-        if stop.stopped() {
-            return Err(Fault::Cancelled);
-        }
-        let parse = || {
-            let (first, rest) = packed.split_first_chunk::<4>()?;
-            let (groups, items) = rest.split_at_checked(u32::from_le_bytes(*first) as usize)?;
-            let packed_items = items.len() as u64;
-            let unpack = if header.version == FIRST_VERSION { unpack_small } else { unpack_parts };
-            Index::parse(&unpack(groups)?, &unpack(items)?, at, packed_items, header.version)
-        };
-        let Some(index) = parse() else { return Err(corrupt(path)) };
+        let index = read_index(&file, start, &header, cipher.as_deref(), true, stop)?;
         Ok(Self { start, header, file_size, cipher, index, book: None, versions, file: file.clone() })
     }
     /// Nothing but groups, whose payloads nobody asks for.
@@ -265,6 +241,39 @@ impl Container {
         }
         Ok(done == to.len())
     }
+}
+
+/// The index of an archive that keeps no versions, with everything that whoever opens it looks at. `start`: of the archive in the file. `overlaps`: see
+/// `Index::parse`.
+pub fn read_index(
+    file: &File, start: u64, header: &Header, cipher: Option<&Cipher>, overlaps: bool, stop: &StopToken,
+) -> Res<Index> {
+    let path = file.path();
+    // the checksum covers the stored bytes, so damage and a wrong password can be told apart
+    let mut packed = Buffer::<u8>::with_size(header.index_size as usize);
+    let n = file.read_at(start + header.index_at, &mut packed)?;
+    if n != packed.len() || hash_leaf(&packed, 0) != header.index_check {
+        return Err(corrupt(path));
+    }
+    if let Some(cipher) = cipher {
+        let Some(plain_size) = n.checked_sub(Cipher::OVERHEAD) else { return Err(corrupt(path)) };
+        let mut plain = Buffer::<u8>::with_size(plain_size);
+        if !cipher.open(&packed, INDEX_CONTEXT, &mut plain) {
+            return Err(error(Errc::WrongPassword, path));
+        }
+        packed = plain;
+    }
+    if stop.stopped() {
+        return Err(Fault::Cancelled);
+    }
+    let parse = || {
+        let (first, rest) = packed.split_first_chunk::<4>()?;
+        let (groups, items) = rest.split_at_checked(u32::from_le_bytes(*first) as usize)?;
+        let packed_items = items.len() as u64;
+        let unpack = if header.version == FIRST_VERSION { unpack_small } else { unpack_parts };
+        Index::parse(&unpack(groups)?, &unpack(items)?, header.index_at, packed_items, header.version, overlaps)
+    };
+    parse().ok_or_else(|| corrupt(path))
 }
 
 // Encrypted payloads are longer than the block says; blocks lie one behind the other.

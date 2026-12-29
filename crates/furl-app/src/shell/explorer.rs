@@ -63,6 +63,10 @@ impl RegistryValue {
     fn is_ours(&self) -> bool {
         self.key.split('\\').any(|part| part == "Furl" || part.starts_with("Furl.")) || self.name.starts_with("Furl")
     }
+    /// What is started, and so which copy of Furl has written this.
+    fn is_command(&self) -> bool {
+        self.key.ends_with(COMMAND) && self.name.is_empty()
+    }
 }
 
 /// The registry as these functions need it, so that tests can use a pretend one.
@@ -86,6 +90,10 @@ fn other_extensions() -> impl Iterator<Item = &'static str> {
 /// The one right-click entry, "Furl", which opens to these. All menus have it under the same name: then Windows shows only that of the
 /// extension on an archive, and not that of all files as well. So it needs everything that can be done with the file.
 const ENTRY: &str = "Furl";
+/// Windows takes an entry away as soon as more than 100 files or folders are selected, because it would start a program for each of them. That does not go for
+/// entries that are COM objects, and one passes for that if it names a class. Nobody ever starts this one, as it only opens to the others, so there
+/// is no such class. What is in there comes with it, however many are selected.
+const FOR_ANY_NUMBER: &str = "{00E36403-C5F9-45DF-A98B-665020582836}";
 /// Name, text, argument, and whether it takes any number of files. Windows sorts by the names.
 pub type Command = (&'static str, &'static str, &'static str, bool);
 pub const EXTRACT: [Command; 2] =
@@ -171,7 +179,7 @@ impl Out {
         self.class(&format!("{id}\\DefaultIcon"), "", &format!("\"{}\",-2", self.exe));
         self.class(&format!("{id}\\shell\\open\\command"), "", &format!("\"{}\" \"%1\"", self.exe));
     }
-    /// `many`: for more than 15 selected files, too. Each arrives in its own process, which hands it to the first one.
+    /// `many`: for more than 15 selected files, too. Each arrives in a process of its own, which hands it to the first one.
     fn entry(&mut self, key: &str, text: &str, many: bool) {
         self.class(key, "MUIVerb", text);
         self.class(key, "Icon", &format!("\"{}\",0", self.exe));
@@ -187,6 +195,11 @@ impl Out {
         let key = format!("{shell}{ENTRY}");
         self.entry(&key, "Furl", true);
         self.class(&key, "SubCommands", ""); // they are in the key itself
+        // Not on archives: each of hundreds would be extracted in a window of its own, all at the same time. For so many of them Windows shows the
+        // entry of all files instead, which has only what takes them together.
+        if commands.iter().all(|c| c.3) {
+            self.class(&format!("{key}{COMMAND}"), "DelegateExecute", FOR_ANY_NUMBER);
+        }
         for (name, text, argument, many) in commands {
             self.verb(&format!("{key}\\shell\\{name}"), text, argument, *many);
         }
@@ -205,7 +218,7 @@ fn command_of(part: Part, key: &str, values: &[RegistryValue]) -> String {
         let name = at + VERB.len();
         let end = key[name..].find('\\').map_or(key.len(), |i| name + i);
         let entry = format!("{}\\", &key[..end]);
-        let command = values.iter().find(|v| v.key.starts_with(&entry) && v.key.ends_with(COMMAND));
+        let command = values.iter().find(|v| v.key.starts_with(&entry) && v.is_command());
         return command.map_or_else(String::new, |v| v.key.clone());
     }
     let program = if matches!(part, Part::OpenFiles | Part::Menu) { PROGRAM } else { OTHER_PROGRAM };
@@ -263,12 +276,15 @@ pub fn state_of_any_version(store: &dyn RegistryStore, exe: &Path) -> ExplorerWi
 }
 /// Only commands tell which copy has written them.
 fn has_command(store: &dyn RegistryStore, values: &[RegistryValue]) -> bool {
-    let mut commands = values.iter().filter(|v| v.key.ends_with(COMMAND));
+    let mut commands = values.iter().filter(|v| v.is_command());
     commands.any(|v| store.read(&v.key, &v.name).as_ref() == Some(&v.data))
 }
 /// Gives the entries of an earlier version the form they have now. False if there are none.
 pub fn renew(store: &mut dyn RegistryStore, exe: &Path) -> bool {
-    let former = has_command(store, &former_values_of(Part::Menu, exe));
+    let now = values_of(Part::Menu, exe);
+    // up to 1.5.5 they were not there for more than 100 files
+    let is_older = has_command(store, &now) && !is_there(store, &now);
+    let former = is_older || has_command(store, &former_values_of(Part::Menu, exe));
     if former {
         let wish = state_of_any_version(store, exe);
         apply(store, wish, exe);
@@ -615,6 +631,55 @@ mod tests {
             assert!(renew(&mut store, exe()) && store == fresh);
             assert!(!renew(&mut store, exe()) && store == fresh, "once is enough");
         }
+    }
+
+    /// Up to 1.5.5 the entry was not there for more than 100 selected files or folders.
+    #[test]
+    fn entries_for_any_number() {
+        let elsewhere = Path::new("D:\\old\\FurlApp.exe");
+        for wish in [ALL, ExplorerWish { others: false, ..ALL }, ExplorerWish { open: false, ..ALL }] {
+            let mut fresh = Pretend::default();
+            assert!(apply(&mut fresh, wish, exe()));
+            let mut store = fresh.clone();
+            for v in values_of(Part::Menu, exe()).iter().filter(|v| v.data == FOR_ANY_NUMBER) {
+                store.erase(&v.key, &v.name);
+                store.prune(&v.key);
+            }
+            assert!(store != fresh && !state(&store, exe()).menu);
+            assert!(values_of(Part::MenuOthers, exe()).iter().all(|v| v.data != FOR_ANY_NUMBER));
+            assert_eq!(state_of_any_version(&store, exe()), wish, "an update keeps what was switched on");
+            assert_eq!(state_of_any_version(&fresh, elsewhere), ExplorerWish::default(), "nobody else has that class");
+            let before = store.clone();
+            assert!(!renew(&mut store, elsewhere) && store == before, "those of another copy are not ours to change");
+            let mut off = store.clone();
+            assert!(apply(&mut off, ExplorerWish::default(), exe()) && off.keys.is_empty(), "{:?}", off.keys);
+            assert!(renew(&mut store, exe()) && store == fresh);
+            assert!(!renew(&mut store, exe()) && store == fresh, "once is enough");
+        }
+    }
+    /// What Windows itself makes of it, in a part of the registry that Explorer never looks at.
+    #[cfg(windows)]
+    #[test]
+    fn windows_shows_it_for_any_number() {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+        use windows::core::HSTRING;
+        let base = std::env::temp_dir().join(format!("furl-menu-{}", std::process::id()));
+        let below = format!("Software\\FurlTest{}", std::process::id());
+        let mut store = Software::of_user().below(Some(&below));
+        assert!(apply(&mut store, ExplorerWish { menu: true, ..Default::default() }, exe()));
+        let folders: Vec<_> = (0..101).map(|i| base.join(format!("{i}"))).collect();
+        folders.iter().for_each(|folder| std::fs::create_dir_all(folder).unwrap());
+        let names: Vec<_> = folders.iter().map(|f| format!("'{}'", f.display())).collect();
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\..\\installer\\menu.ps1");
+        let ask = format!("& '{script}' 'HKCU:\\{below}\\Classes' {}", names.join(","));
+        let said = std::process::Command::new("pwsh").args(["-NoProfile", "-STA", "-Command", &ask]).output();
+        apply(&mut store, ExplorerWish::default(), exe());
+        assert_eq!(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&below)) }, ERROR_SUCCESS);
+        std::fs::remove_dir_all(&base).unwrap();
+        let Ok(said) = said else { return println!("There is no PowerShell 7 here to ask with") };
+        let lines = String::from_utf8_lossy(&said.stdout).replace('\r', "");
+        assert!(lines.contains("Furl\n    Furl here\n    Furl into an archive...\n"), "{lines}");
     }
 
     #[cfg(windows)] // it needs a program that is there

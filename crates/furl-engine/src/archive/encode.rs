@@ -107,10 +107,11 @@ pub fn encode_group(
         });
         let mut borders: Vec<Border> = heap::gather(ends);
         borders.sort_unstable();
-        let sounds = match level {
+        let mut sounds = match level {
             Level::Store => Vec::new(),
             _ => sounds::find(raw, files, &members, &live, from.thorough, &job)?,
         };
+        sounds::end_at_photos(&mut sounds, &photos, &live);
         let (left, photos, sounds, borders) = (&found.left[..], &photos[..], &sounds[..], &borders[..]);
         let pieces = Pieces { raw, files, live, job, sequence: &sequence, left, photos, sounds, borders };
         if level == Level::Store {

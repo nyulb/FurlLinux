@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::base::geom::Rect;
+use crate::core::settings::ThemeChoice;
 use crate::shell::explorer::ExplorerWish;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -30,6 +31,18 @@ pub enum Command {
     Minimize,
     MaximizeOrRestore,
     Close,
+}
+
+/// What this program takes of the PC.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Load {
+    /// Seconds that all processors together have worked for it so far.
+    pub worked: f64,
+    pub processors: u32,
+    /// Bytes that it has for itself.
+    pub memory: u64,
+    /// Bytes that the PC has.
+    pub memory_total: u64,
 }
 
 /// Runs something in the thread of the window; can be called from any other.
@@ -63,6 +76,10 @@ pub trait Host {
 
     fn set_title(&self, _: &str) {}
     fn theme_changed(&self, _dark: bool) {}
+    /// `App::scale_on` says something else now.
+    fn scale_changed(&self) {}
+    /// What somebody has chosen in this window is meant for all of them.
+    fn tell_look(&self, _: ThemeChoice, _compact: bool) {}
     fn window_command(&self, _: Command) {}
     /// No questions asked.
     fn close_window(&self) {}
@@ -72,6 +89,9 @@ pub trait Host {
         true
     }
     fn taskbar(&self, _: TaskbarState, _progress: f64) {}
+    fn load(&self) -> Load {
+        Load::default()
+    }
 
     // ---- pickers. Nothing when cancelled.
 
@@ -104,6 +124,8 @@ pub trait Host {
     }
     /// In the browser.
     fn open_page(&self, _: &str) {}
+    /// Everything that goes on in this program lets others go first, as long as they need the processor or the disk.
+    fn run_in_background(&self, _: bool) {}
     /// Several windows of Furl know nothing of each other, except whether one is in the middle of a job.
     fn set_busy(&self, _: bool) {}
     fn others_busy(&self) -> bool {

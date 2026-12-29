@@ -1,8 +1,9 @@
 //! Folders full of files, and what became of them.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use furl_engine::archive::io::archive_name;
 use furl_engine::*;
@@ -10,6 +11,11 @@ use furl_engine::*;
 use crate::system::{attributes_of, modified, unlock};
 use crate::{Content, start};
 
+/// The folders of tests that are running.
+static TAKEN: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+fn taken() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    TAKEN.lock().unwrap_or_else(|e| e.into_inner())
+}
 /// A private folder for one test. It goes with it.
 pub struct Scratch {
     path: PathBuf,
@@ -19,6 +25,9 @@ impl Scratch {
     pub fn new(name: &str) -> Self {
         start();
         let path = std::env::temp_dir().join(format!("furl-test-{}-{name}", std::process::id()));
+        // or one would clear it away while the other is at work, now and then
+        let is_free = taken().insert(path.clone());
+        assert!(is_free, "two tests want the folder \"{name}\"");
         // a program that had this number before may have crashed and left its files here
         _ = remove_all(&path);
         fs::create_dir_all(&path).unwrap();
@@ -42,6 +51,7 @@ impl Drop for Scratch {
         if let Err(e) = remove_all(&self.path) {
             println!("{} stays behind: {e}", self.path.display());
         }
+        taken().remove(&self.path);
     }
 }
 /// With files that are read-only.

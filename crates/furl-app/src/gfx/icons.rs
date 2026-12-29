@@ -58,6 +58,7 @@ impl Icon {
     pub const More: Icon = Icon(0xE712);
     pub const Speed: Icon = Icon(0xEC4A);
     pub const History: Icon = Icon(0xE81C);
+    pub const Link: Icon = Icon(0xE71B);
 
     pub fn of(kind: Kind) -> Icon {
         match kind {

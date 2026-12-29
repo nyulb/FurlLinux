@@ -14,7 +14,8 @@ use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use super::wayland::{APP_ID, files_of, uri_of};
-use crate::ui::host::TaskbarState;
+use crate::core::settings::ThemeChoice;
+use crate::ui::host::{Load, TaskbarState};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -244,6 +245,143 @@ pub fn finish_errands(most: Duration) {
     }
 }
 
+// ---- other windows of Furl
+
+const FURL_PATH: &str = "/furl/look";
+const FURL: &str = "furl.Look";
+const CHOSEN: &str = "Chosen";
+
+/// Tells all other windows of the same `family` how they are to look.
+pub fn tell_look(family: String, theme: ThemeChoice, compact: bool) {
+    later(move || {
+        if let Some(bus) = bus() {
+            _ = bus.emit_signal(None::<&str>, FURL_PATH, FURL, CHOSEN, &(family, theme as u32, compact));
+        }
+    });
+}
+/// Says it whenever another window has told it, for ever.
+pub fn hear_look(family: String, told: impl Fn((ThemeChoice, bool)) + Send + 'static) {
+    std::thread::spawn(move || {
+        let messages = || {
+            let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal);
+            let rule = rule.path(FURL_PATH).ok()?.interface(FURL).ok()?.member(CHOSEN).ok()?.build();
+            zbus::blocking::MessageIterator::for_match_rule(rule, bus()?, None).ok()
+        };
+        for message in messages().into_iter().flatten().flatten() {
+            let own = bus().and_then(|bus| bus.unique_name());
+            if message.header().sender().is_some_and(|sender| own.is_some_and(|own| sender == own.inner())) {
+                continue;
+            }
+            let Ok((of, theme, compact)) = message.body().deserialize::<(String, u32, bool)>() else { continue };
+            if let Some(&theme) = ThemeChoice::ALL.get(theme as usize).filter(|_| of == family) {
+                told((theme, compact));
+            }
+        }
+    });
+}
+
+// ---- what this program takes of the computer
+
+/// Without files that are only mapped, which can be larger than all memory there is.
+pub fn load() -> Load {
+    let mut used: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut used) };
+    let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    let system = |what| u64::try_from(unsafe { libc::sysconf(what) }).unwrap_or(0);
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let own = status.lines().find_map(|line| line.strip_prefix("RssAnon:"));
+    let own = own.and_then(|line| line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
+    Load {
+        worked: seconds(used.ru_utime) + seconds(used.ru_stime),
+        processors: system(libc::_SC_NPROCESSORS_ONLN).max(1) as u32,
+        memory: own.unwrap_or(0) * 1024,
+        memory_total: system(libc::_SC_PHYS_PAGES) * system(libc::_SC_PAGE_SIZE),
+    }
+}
+
+// ---- background mode
+
+const SYSTEMD: &str = "org.freedesktop.systemd1";
+const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
+const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+
+/// Everything in this process lets others go first, or no longer.
+///
+/// `nice` would not do: nobody but an administrator can take it back on most systems, and it says nothing to programs in other groups of processes, which
+/// is what every program of a desktop has. So the group is what waits, and systemd, which runs these groups for the user, changes that both ways.
+/// Without systemd only the disk is left to others.
+pub fn run_in_background(on: bool) {
+    static NOW: Mutex<bool> = Mutex::new(false);
+    // The last one that was asked for counts, whichever of these threads comes first.
+    static WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WANTED.swap(on, std::sync::atomic::Ordering::SeqCst) == on {
+        return;
+    }
+    later(|| {
+        let mut now = NOW.lock().unwrap_or_else(|e| e.into_inner());
+        let on = WANTED.load(std::sync::atomic::Ordering::SeqCst);
+        if *now != on {
+            *now = on;
+            disk_waits(on);
+            _ = group_waits(on);
+        }
+    });
+}
+/// Counts for each thread, and for those that it starts later on.
+fn disk_waits(on: bool) {
+    const OF_THREAD: i32 = 1;
+    const ONLY_WHEN_IDLE: i32 = 3 << 13;
+    let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten();
+    for thread in threads.filter_map(|t| t.file_name().to_str()?.parse::<i32>().ok()) {
+        unsafe { libc::syscall(libc::SYS_ioprio_set, OF_THREAD, thread, if on { ONLY_WHEN_IDLE } else { 0 }) };
+    }
+}
+/// The group of processes that this one is in: its folder, and how systemd calls it.
+fn own_group() -> Option<(PathBuf, String)> {
+    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = groups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    let unit = path.rsplit('/').next()?.to_string();
+    Some((Path::new("/sys/fs/cgroup").join(path), unit))
+}
+fn group_waits(on: bool) -> Option<()> {
+    let manager = Proxy::new(bus()?, SYSTEMD, SYSTEMD_PATH, MANAGER).ok()?;
+    let me = std::process::id();
+    let alone = |(folder, unit): &(PathBuf, String)| {
+        let all = std::fs::read_to_string(folder.join("cgroup.procs")).unwrap_or_default();
+        all.trim() == me.to_string() && (unit.ends_with(".scope") || unit.ends_with(".service"))
+    };
+    let mut group = own_group()?;
+    if !alone(&group) {
+        if !on {
+            return None; // it never was in one of its own
+        }
+        // Whoever has started this program, a terminal for example, must not wait as well.
+        let name = format!("app-furl-{me}.scope");
+        let about = vec![
+            ("Description", Value::from("Furl")),
+            ("PIDs", Value::from(vec![me])),
+            ("Slice", Value::from("app.slice")),
+        ];
+        let others: Vec<(&str, Vec<(&str, Value)>)> = Vec::new();
+        manager.call::<_, _, OwnedObjectPath>("StartTransientUnit", &(&name, "fail", about, others)).ok()?;
+        let start = Instant::now();
+        loop {
+            group = own_group()?;
+            if group.1 == name {
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(3) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // 0 means: only while nobody else wants the processor
+    let (processor, disk) = if on { (0u64, 1u64) } else { (100, 100) };
+    let weights = vec![("CPUWeight", Value::from(processor)), ("IOWeight", Value::from(disk))];
+    manager.call::<_, _, ()>("SetUnitProperties", &(&group.1, true, weights)).ok()
+}
+
 /// On the entry in the taskbar, in the way of Unity, which KDE and most docks understand.
 pub fn progress(state: TaskbarState, value: f64) {
     type News = (TaskbarState, f64);
@@ -349,6 +487,20 @@ mod tests {
     fn patterns() {
         let all = archive_patterns();
         assert!(all.contains(&"*.furl".into()) && all.contains(&"*.ZIP".into()) && !all.contains(&"*.tar.gz".into()));
+    }
+
+    #[test]
+    fn load_of_this_program() {
+        let before = load();
+        let some = vec![1u8; 64 << 20];
+        let start = Instant::now();
+        while start.elapsed().as_millis() < 120 {
+            std::hint::black_box(some.iter().map(|b| u64::from(*b)).sum::<u64>());
+        }
+        let after = load();
+        assert!(after.memory >= before.memory + (48 << 20), "{before:?} {after:?}");
+        assert!(after.worked > before.worked + 0.05 && after.processors >= 1, "{before:?} {after:?}");
+        assert!(after.memory < after.memory_total);
     }
 
     #[test]

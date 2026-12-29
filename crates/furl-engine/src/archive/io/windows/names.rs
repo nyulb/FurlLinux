@@ -1,6 +1,6 @@
 //! Names of files as Windows wants them.
 use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use crate::archive::io::{lower, lower_wide};
@@ -16,6 +16,18 @@ fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     heap::gather(s.as_ref().encode_wide().chain([0]))
 }
 
+/// The way people know a path that has that prefix, as Windows gives them out for what something is really called.
+pub fn usual_path(path: &Path) -> PathBuf {
+    let s: Vec<u16> = heap::gather(path.as_os_str().encode_wide());
+    let after = |prefix: &str| s.strip_prefix(&prefix.encode_utf16().collect::<Vec<_>>()[..]);
+    let network: Vec<u16> = r"\\".encode_utf16().collect();
+    let parts = match after(r"\\?\UNC\") {
+        Some(rest) => [&network, rest],
+        // without a letter, there is nothing that people know
+        None => [&[], after(r"\\?\").filter(|rest| rest.get(1) == Some(&u16::from(b':'))).unwrap_or(&s)],
+    };
+    OsString::from_wide(&heap::gather(parts.into_iter().flatten().copied())).into()
+}
 /// Absolute path for functions of Windows, with the prefix that lifts the 260 character limit if it needs that.
 pub fn name_for(path: &Path) -> Vec<u16> {
     let absolute = if path.is_absolute() { None } else { std::path::absolute(path).ok() };
@@ -153,6 +165,16 @@ mod tests {
         check(r"\\server\share\..\b", r"\\?\UNC\server\share\b");
         check(r"\\?\C:\a\..\b", r"\\?\C:\a\..\b");
         assert!(name_for(Path::new("a")).len() > 3);
+        for (path, usual) in [
+            (r"\\?\C:\a\b.txt", r"C:\a\b.txt"),
+            (r"\\?\C:\", r"C:\"),
+            (r"\\?\UNC\server\share\a", r"\\server\share\a"),
+            (r"\\?\Volume{0}\a", r"\\?\Volume{0}\a"),
+            (r"C:\a", r"C:\a"),
+            (r"..\a", r"..\a"),
+        ] {
+            assert_eq!(usual_path(Path::new(path)), Path::new(usual));
+        }
     }
 
     #[test]

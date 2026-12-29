@@ -371,6 +371,7 @@ impl<'a> Canvas<'a> {
     }
     pub fn icon_sized(&self, r: Rect, icon: Icon, c: Color, size: f32) {
         let Some(glyph) = self.text_engine.icon(icon) else { return };
+        let size = size * self.text_engine.icon_room();
         let (x, y) = (self.snap(r.x + (r.w - size) / 2.0), self.snap(r.y + (r.h - size) / 2.0));
         let run = DWRITE_GLYPH_RUN {
             fontFace: core::mem::ManuallyDrop::new(Some(glyph.face)),
@@ -386,6 +387,10 @@ impl<'a> Canvas<'a> {
         let at = vector(x, y + size * glyph.ascent);
         unsafe { dc.DrawGlyphRun(at, &run, self.brush(c), DWRITE_MEASURING_MODE_NATURAL) };
         drop(core::mem::ManuallyDrop::into_inner(run.fontFace));
+    }
+    /// See `TextEngine::room`.
+    pub fn room(&self) -> f32 {
+        self.text_engine.room()
     }
     pub fn measure(&self, s: &str, style: impl Into<TextStyle>) -> Size {
         self.text_engine.measure(s, style)

@@ -130,8 +130,9 @@ impl ZipArchive {
                     Ok(()) => outcome.close(i, got == size && (got != 0 || limit.is_some()))?,
                     Err(Fault::Error(e)) => {
                         match e.code {
-                            Errc::Unsupported => outcome.refuse(i, *e)?,
-                            Errc::Corrupt | Errc::WrongPassword => outcome.close(i, false)?,
+                            // every file can have a password of its own
+                            Errc::Unsupported | Errc::WrongPassword => outcome.refuse(i, *e)?,
+                            Errc::Corrupt => outcome.close(i, false)?,
                             _ => return Err(Fault::Error(e)),
                         }
                         if r.is_lost() {

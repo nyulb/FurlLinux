@@ -549,7 +549,7 @@ fn untangle(regions: &mut Vec<Region>) {
 pub fn code_ranges(file_begin: &[u8]) -> Vec<CodeRange> {
     let mut ranges = Vec::new();
     parse_image(file_begin, &mut ranges);
-    ranges.sort_by_key(|r| r.offset);
+    heap::sort_by_key(&mut ranges, |r| r.offset);
     ranges
 }
 /// ... and appends the regions of every block that holds bytes [begin, begin + size) of the file at offset `at`.
@@ -618,7 +618,7 @@ pub fn find_code(block: &[u8], position: u32, out: &mut Vec<Region>) {
         }
         find_x86(block, done, i, position.wrapping_add(done as u32), None, out);
         parts.add(Part { from: done, to: i, origin: position.wrapping_neg() });
-        ranges.sort_by_key(|r| r.offset);
+        heap::sort_by_key(&mut ranges, |r| r.offset);
         let left = (n - i) as u64;
         let mut after = i; // end of the last range: sections should not overlap, but who knows
         for r in &ranges {

@@ -3,8 +3,9 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use super::io::Found;
 use crate::base::pool::lock;
-use crate::{Phase, Progress, ProgressFn};
+use crate::{Phase, Progress, ProgressFn, StopToken};
 
 /// What there is to tell. The threads that do the work write to it.
 pub struct Status {
@@ -21,9 +22,13 @@ pub struct Status {
     phase: Mutex<Phase>,
     current: Mutex<String>,
     start: Instant,
+    /// Knows how long the job was paused, `before` it began as well.
+    stop: StopToken,
+    before: Duration,
 }
 impl Status {
-    pub fn new(phase: Phase) -> Self {
+    pub fn new(phase: Phase, stop: &StopToken) -> Self {
+        let start = Instant::now();
         Self {
             bytes_total: AtomicU64::new(0),
             bytes_done: AtomicU64::new(0),
@@ -34,11 +39,18 @@ impl Status {
             files_done: AtomicU32::new(0),
             phase: Mutex::new(phase),
             current: Mutex::new(String::new()),
-            start: Instant::now(),
+            start,
+            stop: stop.clone(),
+            before: stop.pauses_until(start),
         }
     }
     pub fn phase(&self, phase: Phase) {
         *lock(&self.phase) = phase;
+    }
+    /// Something that is to be packed.
+    pub fn found(&self, f: &Found) {
+        self.bytes_total.fetch_add(f.size, Ordering::Relaxed);
+        self.files_total.fetch_add(u32::from(!f.folder), Ordering::Relaxed);
     }
     /// The file that is being worked on.
     pub fn current(&self, name: &str) {
@@ -46,8 +58,11 @@ impl Status {
         current.clear();
         current.push_str(name);
     }
+    /// How long it has been at work. Pauses do not count.
     pub fn seconds(&self) -> f64 {
-        self.start.elapsed().as_secs_f64()
+        let now = Instant::now();
+        let pauses = self.stop.pauses_until(now).saturating_sub(self.before);
+        now.duration_since(self.start).saturating_sub(pauses).as_secs_f64()
     }
     pub fn progress(&self) -> Progress {
         let bytes_total = self.bytes_total.load(Ordering::Relaxed);
@@ -92,7 +107,9 @@ pub fn reporting<R>(status: &Status, report: Option<ProgressFn<'_>>, work: impl 
             let (flag, wake) = &*done;
             let mut over = lock(flag);
             while !*over {
-                over = wake.wait_timeout(over, Duration::from_millis(16)).unwrap_or_else(|e| e.into_inner()).0;
+                // hardly anything changes while it is paused
+                let pace = Duration::from_millis(if status.stop.paused() { 200 } else { 16 });
+                over = wake.wait_timeout(over, pace).unwrap_or_else(|e| e.into_inner()).0;
                 if !*over {
                     report(&status.progress());
                 }

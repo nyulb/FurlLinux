@@ -7,7 +7,7 @@ mod scan;
 #[cfg(windows)]
 mod windows;
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,7 +18,9 @@ use linux as system;
 use windows as system;
 
 pub use names::{lower, lower_wide, numbered, wildcard_match};
-pub use scan::{Found, refresh_size, scan};
+pub use scan::{
+    Entered, Found, Lead, Links, Missed, Outward, Places, Scanned, name_of, of_a_link, refresh_size, scan, source_of,
+};
 pub use system::*;
 
 use crate::base::Sent;
@@ -29,6 +31,12 @@ use crate::{Errc, Error, Result, numbered_archive};
 /// `os_code`: as the system counts them.
 pub fn error_of(os_code: u32, path: &Path) -> Error {
     Error { code: classify(os_code), path: path.to_path_buf(), os_code, ..Default::default() }
+}
+
+/// Whether two paths lead to the same file or folder. False if one of them leads nowhere.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    let a = identity(a);
+    a.is_some() && a == identity(b)
 }
 
 /// Something that is read like a file, although nobody has written one.
@@ -50,6 +58,24 @@ static NEVER_MAP: AtomicBool = AtomicBool::new(false);
 /// tests.
 pub fn never_map(never: bool) {
     NEVER_MAP.store(never, Ordering::Relaxed);
+}
+/// What NTFS can do is not what every disk can do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Disk {
+    AsItIs,
+    /// A pool of several disks: nothing takes the place of a file while that is open, not even if it is Furl that has it open.
+    Pool,
+    /// Memory cards, some network drives, the folders of WSL: that neither, and files have no numbers to know them by. The last ones have no locks, too.
+    Poor,
+}
+static DISK: AtomicU8 = AtomicU8::new(Disk::AsItIs as u8);
+/// Treats all disks like one of this kind where files are compared, locked and replaced, for tests. `never_map` is about reading and writing.
+pub fn pretend(disk: Disk) {
+    DISK.store(disk as u8, Ordering::Relaxed);
+}
+/// Whether it can only do what this kind can, or even less.
+fn is_only_a(disk: Disk) -> bool {
+    DISK.load(Ordering::Relaxed) >= disk as u8
 }
 static PART_SIZE: AtomicU64 = AtomicU64::new(16 << 20);
 /// Big files that are being made are mapped in parts of so many bytes: 16 MB unless a test wants something else, always a
@@ -186,7 +212,13 @@ impl FrontToBack {
 /// Makes a folder, and those above it that are missing. It may be there already.
 pub fn make_folder(p: &Path) -> Result {
     let name = name_for(p);
-    let make = || create_folder(&name).map(|_| ()).map_err(|e| error_of(e, p));
+    let make = || {
+        if create_folder(&name).map_err(|e| error_of(e, p))? || facts_of(p)?.folder {
+            Ok(())
+        } else {
+            Err(Error::new(Errc::AlreadyExists, "", p))
+        }
+    };
     match (make(), p.parent()) {
         (Err(e), Some(above)) if e.code == Errc::NotFound && !above.as_os_str().is_empty() && above != p => {
             make_folder(above).map_err(|above| Error { path: p.to_path_buf(), ..above })?;
@@ -200,6 +232,85 @@ pub fn local_path(folder: &Path, name: &str) -> PathBuf {
     let mut p = folder.to_path_buf();
     p.extend(name.split('/').map(disk_name));
     p
+}
+
+/// What stands where an archive is going to be made or changed. Two jobs that change the same one at the same time both begin with what is there, and what one of them has added would be gone with the other.
+#[derive(Default)]
+pub struct Original {
+    /// As long as this is open nobody else begins to change it.
+    held: Option<Arc<File>>,
+    /// None: there was nothing.
+    facts: Option<What>,
+}
+/// Which file, its size and its time.
+type What = (Option<Identity>, u64, u64);
+impl Original {
+    /// Fails if somebody else is changing it already. Everybody can go on reading it.
+    pub fn hold(path: &Path) -> Result<Self> {
+        let held = File::open_to_replace(path)?;
+        let facts = Self::look(path);
+        // somebody may have been done with it before that
+        if facts.as_ref().is_none_or(|(id, ..)| *id != held.identity()) {
+            return Err(error_of(IN_USE[0], path));
+        }
+        Ok(Self { held: Some(Arc::new(held)), facts })
+    }
+    /// For whoever has it open to change it, which keeps others away as well.
+    pub fn of(file: &Arc<File>) -> Self {
+        Self { held: Some(file.clone()), facts: Self::look(file.path()) }
+    }
+    fn look(path: &Path) -> Option<What> {
+        let facts = facts_of(path).ok()?;
+        Some((identity(path), facts.size, facts.modified))
+    }
+    /// Another file takes its place, if it is as it was.
+    fn give_way(self, from: &Name, to: &Name, path: &Path) -> Result {
+        let detail = "Somebody else has made or changed this archive in the meantime. It stays as it is now, without what was to go into it here. Try again.";
+        let changed = || Error::new(Errc::InvalidArgument, detail, path);
+        let Self { mut held, facts } = self;
+        if facts.is_none() {
+            return rename(from, to, false).map_err(|e| match classify(e) {
+                Errc::AlreadyExists => changed(),
+                _ => error_of(e, path),
+            });
+        }
+        let hold = || File::open_to_replace(path).map(Arc::new).map_err(|e| e.os_code);
+        let mut is_changed = false;
+        let done = patiently(to, || {
+            // From the look at it until it is replaced: whoever is interrupted in between could replace what another Furl has made meanwhile.
+            let _turn = Turn::take();
+            // Somebody else may have it since the last attempt, or may be done with it by now.
+            let busy = if held.is_none() { hold().map(|file| held = Some(file)).err() } else { None };
+            is_changed = Self::look(path) != facts;
+            if is_changed {
+                return Ok(());
+            }
+            if let Some(e) = busy {
+                return Err(e);
+            }
+            if !is_only_a(Disk::Pool) && replace(from, to, true).is_ok() {
+                return Ok(());
+            }
+            // "Access denied" does not say who is in the way. On many disks that is Furl itself, as long as it has the old one open. So it lets go of it, but only for
+            // this one attempt: while Furl waits for the next one nobody else may begin to change it.
+            held = None;
+            let done = replace(from, to, false);
+            if done.is_err() {
+                held = hold().ok();
+            }
+            done
+        });
+        if is_changed { Err(changed()) } else { done.map_err(|e| error_of(e, path)) }
+    }
+}
+/// What becomes of a file that has the name of a new one.
+pub enum There {
+    /// It is replaced, whatever it is.
+    Goes,
+    /// It stays, and the new one gets a number.
+    Stays,
+    /// It is replaced if it is this one. Otherwise nothing comes of the new one.
+    IsStill(Original),
 }
 
 /// A file that is written under another name and takes the place of `target` when it is complete. If that does not happen,
@@ -261,11 +372,19 @@ impl NewFile {
     pub fn close(&mut self) {
         self.file = None;
     }
-    /// Gives the file its name, in one step that nothing can come between. If something with that name is there it is
-    /// replaced, or else, if it is to be kept, the file gets a number. Returns the path that it has in the end.
-    pub fn put_in_place(mut self, web_mark: &[u8], keep_existing: bool) -> Result<PathBuf> {
+    /// Gives the file its name, in one step that nothing can come between. Returns the path that it has in the end.
+    pub fn put_in_place(mut self, web_mark: &[u8], there: There) -> Result<PathBuf> {
         self.close();
         set_web_mark(&self.temporary, web_mark);
+        let keep_existing = match there {
+            There::Goes => false,
+            There::Stays => true,
+            There::IsStill(original) => {
+                original.give_way(&self.from, &self.to, &self.target)?;
+                self.there = false;
+                return Ok(core::mem::take(&mut self.target));
+            }
+        };
         let mut number = 2;
         while let Err(e) = rename(&self.from, &self.to, !keep_existing) {
             let e = error_of(e, &self.target);
@@ -279,6 +398,24 @@ impl NewFile {
         }
         self.there = false;
         Ok(self.placed.take().unwrap_or_else(|| core::mem::take(&mut self.target)))
+    }
+    /// The same if somebody has said that the old file may go, whatever it is. If this fails it is still there.
+    pub fn replace(mut self, web_mark: &[u8]) -> Result {
+        let swapped = || match &self.file {
+            Some(file) => file.take_place_of(&self.to),
+            None => take_place_of(&self.from, &self.to),
+        };
+        if web_mark.is_empty() && swapped() {
+            self.there = false;
+            return Ok(());
+        }
+        let to = self.to.clone();
+        let lock = unlock(&to);
+        let done = self.put_in_place(web_mark, There::Goes);
+        if let (Err(_), Some(attributes)) = (&done, lock) {
+            lock_again(&to, attributes);
+        }
+        done.map(|_| ())
     }
 }
 impl Drop for NewFile {
@@ -336,7 +473,7 @@ mod tests {
         new.file().write_at(0, b"new").unwrap();
         let temporary = new.temporary().to_path_buf();
         assert!(temporary.exists());
-        assert_eq!(new.put_in_place(b"[ZoneTransfer]\r\nZoneId=3\r\n", false).unwrap(), path);
+        assert_eq!(new.put_in_place(b"[ZoneTransfer]\r\nZoneId=3\r\n", There::Goes).unwrap(), path);
         assert!(!temporary.exists());
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(web_mark(&path), if cfg!(windows) { &b"[ZoneTransfer]\r\nZoneId=3\r\n"[..] } else { b"" });
@@ -349,7 +486,7 @@ mod tests {
                 scope.spawn(move || {
                     let new = NewFile::new(&folder.join("b.tar.gz")).unwrap();
                     new.file().write_at(0, &[i]).unwrap();
-                    let place = new.put_in_place(b"", true).unwrap();
+                    let place = new.put_in_place(b"", There::Stays).unwrap();
                     assert_eq!(std::fs::read(&place).unwrap(), [i]);
                     lock(places).push(place);
                 });
@@ -441,12 +578,13 @@ mod tests {
         ];
         let seen = AtomicU32::new(0);
         let list = |more: bool| {
-            scan(&inputs, &["*.tmp".into()], &pool, &|_| {
+            scan(&inputs, &["*.tmp".into()], Outward::Follow, &pool, &|_| {
                 seen.fetch_add(1, Ordering::Relaxed);
                 more
             })
         };
-        let (found, skipped) = list(true).unwrap();
+        let Scanned { found, missed, outside, .. } = list(true).unwrap();
+        assert!(outside.is_empty());
         let names: Vec<(&str, u64)> = found.iter().map(|f| (&f.name[..], f.size)).collect();
         let expected = [
             ("x/y", 0),
@@ -461,7 +599,7 @@ mod tests {
         ];
         assert_eq!(names, expected);
         assert_eq!(seen.load(Ordering::Relaxed), 9);
-        assert_eq!((skipped.len(), skipped[0].reason.code), (1, Errc::NotFound));
+        assert_eq!((missed.len(), missed[0].0.reason.code, &*missed[0].1), (1, Errc::NotFound, "none"));
         assert!(matches!(list(false), Err(crate::base::Fault::Cancelled)));
     }
 }

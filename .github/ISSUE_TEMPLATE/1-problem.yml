@@ -1,0 +1,36 @@
+name: Something goes wrong
+description: An archive that cannot be opened, a file that comes out different, a crash, a message that makes no sense
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: You need not know the cause. Please do not attach files that are private or belong to somebody else.
+  - type: input
+    id: version
+    attributes:
+      label: Version of Furl
+      description: In the app under Settings, or run `furl` alone.
+      placeholder: 1.5.5
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: Windows 11, or Linux and which distribution
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what did you expect?
+      description: With the message word for word, if there was one.
+    validations:
+      required: true
+  - type: textarea
+    id: again
+    attributes:
+      label: How to make it happen again
+      description: The exact command, or what you pressed. Best is a small script that makes the files.
+    validations:
+      required: true

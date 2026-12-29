@@ -22,6 +22,7 @@ mod zip_writer;
 
 pub use open::{Other, open};
 pub use seven_zip::SevenZip;
+pub use volumes::other_parts;
 pub use write::{Task, Written, write};
 pub use zip::crc32;
 

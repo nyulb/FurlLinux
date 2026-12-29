@@ -12,7 +12,7 @@ nothing else on the machine will respond.
 import ctypes, os, subprocess, sys
 from ctypes import wintypes
 
-ABOVE_NORMAL = 0x8000
+ABOVE_NORMAL, BELOW_NORMAL = 0x8000, 0x4000
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 k32.CreateMutexW.restype = k32.CreateJobObjectW.restype = wintypes.HANDLE
@@ -55,9 +55,9 @@ def normal_io_priority():
         ntdll.NtSetInformationProcess(k32.GetCurrentProcess(), what, ctypes.byref(number), 4)
 
 
-def run(cmd, limit, memory_gb):
+def run(cmd, limit, memory_gb, measures):
     job = limited_job(memory_gb)
-    p = subprocess.Popen(cmd, creationflags=ABOVE_NORMAL)
+    p = subprocess.Popen(cmd, creationflags=ABOVE_NORMAL if measures else BELOW_NORMAL)
     k32.AssignProcessToJobObject(job, int(p._handle))
     try:
         return p.wait(limit)
@@ -67,14 +67,15 @@ def run(cmd, limit, memory_gb):
         return 124
 
 
-def run_alone(cmd, limit, memory_gb):
+def run_alone(cmd, limit, memory_gb, measures=True):
+    """`measures`: it is about times. Everything else, such as tests, lets those go first who work on this PC."""
     if os.path.exists(cmd[0]):
         cmd[0] = os.path.abspath(cmd[0])  # Windows may be told not to search the current folder
     mutex = k32.CreateMutexW(None, False, "Local\\FurlBenchLock")
     k32.WaitForSingleObject(mutex, 0xFFFFFFFF)
     normal_io_priority()
     try:
-        return run(cmd, limit, memory_gb)
+        return run(cmd, limit, memory_gb, measures)
     finally:
         k32.ReleaseMutex(mutex)
 

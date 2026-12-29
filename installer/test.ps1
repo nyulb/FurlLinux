@@ -129,11 +129,15 @@ function Test-Menu {
     New-Item -ItemType Directory "$work\menu\folder" -Force | Out-Null
     'a.txt', 'b.txt', 'a.zip', 'a.furl' | ForEach-Object { Set-Content "$work\menu\$_" 'x' }
     $cases = [ordered]@{ 'a.txt' = $create; 'folder' = $create; 'a.txt,b.txt,folder' = $create; 'a.zip' = $extract + $create; 'a.furl' = $extract + 'Test archive' + $create }
+    # from 101 on Windows leaves out what starts a program for each of them
+    1..120 | ForEach-Object { New-Item -ItemType Directory "$work\menu\folder $_" -Force | Out-Null }
+    $cases[(1..120 | ForEach-Object { "folder $_" }) -join ','] = $create
     foreach ($case in $cases.Keys) {
         $files = ($case -split ',' | ForEach-Object { "'$work\menu\$_'" }) -join ','
         $lines = @(pwsh -NoProfile -STA -Command "& '$PSScriptRoot\menu.ps1' '$($new.Registry)\Classes' $files")
         $ours = @($lines | Where-Object { $_ -match 'furl|Test archive' })
-        Check "one entry on $case" (($ours -join '|') -ceq ((@('Furl') + ($cases[$case] | ForEach-Object { "    $_" })) -join '|')) ($lines -join '|')
+        $what = if ($case.Length -gt 100) { "$(@($case -split ',').Count) folders" } else { $case }
+        Check "one entry on $what" (($ours -join '|') -ceq ((@('Furl') + ($cases[$case] | ForEach-Object { "    $_" })) -join '|')) ($lines -join '|')
     }
 }
 

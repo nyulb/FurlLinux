@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 
 use furl_engine::base::heap;
+use furl_tests::system::{original, redirect};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_CRC, ERROR_DISK_FULL, ERROR_IO_PENDING, ERROR_NOT_ENOUGH_MEMORY,
     ERROR_NOT_READY, ERROR_SHARING_VIOLATION, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, GetLastError,
@@ -19,8 +20,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     LockFileEx, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, IMAGE_NT_HEADERS64,
-    SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode, SetUnhandledExceptionFilter,
+    AddVectoredExceptionHandler, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, SEM_FAILCRITICALERRORS,
+    SEM_NOGPFAULTERRORBOX, SetErrorMode, SetUnhandledExceptionFilter,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::JobObjects::{
@@ -36,7 +37,6 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
-use windows_sys::Win32::System::SystemServices::{IMAGE_DOS_HEADER, IMAGE_IMPORT_DESCRIPTOR};
 use windows_sys::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, GetProcessAffinityMask, IDLE_PRIORITY_CLASS,
     SetPriorityClass, SetProcessAffinityMask,
@@ -70,40 +70,6 @@ unsafe fn write_down(name: &str, a: &[usize]) {
         _ => return,
     };
     note_op(op);
-}
-
-/// Calls f(place) for every place in the table that holds this function.
-unsafe fn each_place(name: &str, mut f: impl FnMut(*mut *const c_void)) {
-    let base = GetModuleHandleW(null()).cast::<u8>().cast_const();
-    let headers = base.add((*base.cast::<IMAGE_DOS_HEADER>()).e_lfanew as usize).cast::<IMAGE_NT_HEADERS64>();
-    let table = (*headers).OptionalHeader.DataDirectory[1].VirtualAddress;
-    let mut library = base.add(table as usize).cast::<IMAGE_IMPORT_DESCRIPTOR>();
-    while (*library).Name != 0 {
-        let mut names = base.add((*library).Anonymous.OriginalFirstThunk as usize).cast::<usize>();
-        let mut places = base.add((*library).FirstThunk as usize).cast::<*const c_void>().cast_mut();
-        while *names != 0 {
-            // the first two bytes are a hint for the loader; some functions have only a number
-            if *names >> 63 == 0 && CStr::from_ptr(base.add(*names + 2).cast()).to_bytes() == name.as_bytes() {
-                f(places);
-            }
-            names = names.add(1);
-            places = places.add(1);
-        }
-        library = library.add(1);
-    }
-}
-unsafe fn original<F: Copy>(name: &str) -> F {
-    let mut there = null();
-    each_place(name, |place| there = *place);
-    assert!(!there.is_null(), "{name} is not in the table of imports");
-    std::mem::transmute_copy(&there)
-}
-unsafe fn redirect(name: &str, to: *const c_void) {
-    each_place(name, |place| {
-        let mut old = 0;
-        VirtualProtect(place.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old);
-        *place = to;
-    });
 }
 
 /// Functions that fail with a result and an error code when it is their turn.

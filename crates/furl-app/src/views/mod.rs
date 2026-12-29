@@ -5,6 +5,7 @@ pub mod create_view;
 pub mod dialogs;
 pub mod home_view;
 pub mod job_view;
+pub mod meter;
 pub mod opening_view;
 pub mod settings_sheet;
 pub mod title_bar;

@@ -468,6 +468,9 @@ impl Kind for LibraryArchive {
     fn has_content(&self, list: &Listing, item: u32) -> bool {
         list.item(item).size != 0 || self.links_among[item as usize]
     }
+    fn tells_in_the_end(&self) -> bool {
+        true
+    }
     fn decode(&self, list: &Listing, request: Request) -> Res {
         let mut wanted = heap::filled(false, list.items.len());
         for &i in &request.items {

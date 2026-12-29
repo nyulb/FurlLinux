@@ -61,18 +61,20 @@ fn pictures_of_all_kinds() {
 #[test]
 fn strange_pictures_and_many_together() {
     let (mut rng, mut ws) = (Rng::new("strange photos"), Workspace::default());
-    let mut found = 0;
+    let (mut found, mut refused) = (0, 0);
     for round in 0..or_long(40, 800) {
-        let mut some = Vec::new();
+        let (mut some, mut is_odd) = (Vec::new(), false);
         for _ in 0..1 + rng.below(8) {
             let mut file = photo(&mut rng);
-            if rng.one_in(6) {
+            let spoiled = rng.one_in(6);
+            if spoiled {
                 let at = rng.below(file.len());
                 file[at] ^= 1 << rng.below(8);
             }
             if let Some(p) = find(&file, 100 + rng.size(50_000)) {
                 assert!(p.parts.iter().all(|x| x.0.end <= file.len()));
                 some.push((file, p));
+                is_odd |= spoiled;
             }
         }
         // what lies behind a picture can come along
@@ -82,11 +84,15 @@ fn strange_pictures_and_many_together() {
             (last.0.end, last.1.more) = (last.0.end + more, more as u8);
         }
         found += some.len();
-        if !some.is_empty() {
+        // with a wrong bit a picture may turn out late not to be as the standard wants it, and then the archiver stores the block as it is
+        if is_odd && pack(&some, &mut ws).is_none() {
+            refused += 1;
+        } else if !some.is_empty() {
             there_and_back(&some, &mut ws, &format!("round {round}"));
         }
     }
     assert!(found > or_long(80, 1600), "{found} pictures found");
+    assert!(refused <= or_long(4, 40), "{refused} blocks could not be coded");
 }
 
 /// Files that end anywhere, with or without the mark for that.

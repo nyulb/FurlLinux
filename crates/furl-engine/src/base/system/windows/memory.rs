@@ -16,6 +16,9 @@ type Allocate = unsafe extern "system" fn(HANDLE, *const c_void, usize, u32, u32
 
 /// A block of so many bytes, a multiple of 64 KB, with zeros in it. Large ones consist of allocations of `slice` bytes side by side, each
 /// of which is given back by itself: then the second number is `slice`, else 0. Null if there is no memory.
+///
+/// Nobody asks for pages of 64 KB (`MEM_64K_PAGES`). They cost half as much as sixteen small ones, but only while a good part of the memory is free. After
+/// some hours files fill it, and then Windows looks for sixteen pages in a row each time and finds none, which takes three to seven times as long.
 pub fn big_block(bytes: usize, slice: usize) -> (*mut u8, usize) {
     // came with Windows 10 1803
     static ALLOCATE: OnceLock<Option<Allocate>> = OnceLock::new();
@@ -25,21 +28,14 @@ pub fn big_block(bytes: usize, slice: usize) -> (*mut u8, usize) {
             .map(|f| core::mem::transmute::<unsafe extern "system" fn() -> isize, Allocate>(f))
     });
     const WAY: u32 = MEM_RESERVE | MEM_COMMIT;
-    // Pages of 64 KB if the system has them: touched for the first time, they cost half as much as sixteen small
-    // ones.
-    const PAGES_64K: u32 = 0x2040_0000;
     unsafe {
         let Some(allocate) = allocate else {
             return (VirtualAlloc(null(), bytes, WAY, PAGE_READWRITE).cast(), 0);
         };
-        let one = |at: *const u8, size: usize, way: u32| -> *mut u8 {
-            let p = allocate(null_mut(), at.cast(), size, way | PAGES_64K, PAGE_READWRITE, null_mut(), 0);
-            if !p.is_null() {
-                return p.cast();
-            }
-            allocate(null_mut(), at.cast(), size, way, PAGE_READWRITE, null_mut(), 0).cast()
-        };
         if bytes >= 2 * slice {
+            let replace = |at: *const u8, size: usize| {
+                allocate(null_mut(), at.cast(), size, WAY | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, null_mut(), 0)
+            };
             let place = MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
             let base: *mut u8 = allocate(null_mut(), null(), bytes, place, PAGE_NOACCESS, null_mut(), 0).cast();
             let mut at = 0;
@@ -47,7 +43,7 @@ pub fn big_block(bytes: usize, slice: usize) -> (*mut u8, usize) {
                 let last = bytes - at <= slice;
                 let apart =
                     last || VirtualFree(base.add(at).cast(), slice, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0;
-                if apart && !one(base.add(at), slice.min(bytes - at), WAY | MEM_REPLACE_PLACEHOLDER).is_null() {
+                if apart && !replace(base.add(at), slice.min(bytes - at)).is_null() {
                     at += slice;
                     continue;
                 }
@@ -65,11 +61,7 @@ pub fn big_block(bytes: usize, slice: usize) -> (*mut u8, usize) {
                 return (base, slice);
             }
         }
-        let mut p = one(null(), bytes, WAY);
-        if p.is_null() {
-            p = VirtualAlloc(null(), bytes, WAY, PAGE_READWRITE).cast();
-        }
-        (p, 0)
+        (VirtualAlloc(null(), bytes, WAY, PAGE_READWRITE).cast(), 0)
     }
 }
 /// Address space alone. `commit()` puts memory there. Null if there is none.

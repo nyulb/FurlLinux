@@ -1,10 +1,12 @@
 //! What the engine offers to the programs around it.
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::archive::io::IN_USE;
+use crate::base::pool::{lock, wait};
 use crate::base::system::message_of;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -70,6 +72,7 @@ impl fmt::Display for Error {
         let name = if last.is_empty() { String::new() } else { format!("\"{}\"", last.to_string_lossy()) };
         match self.code {
             Errc::Cancelled => f.write_str("Cancelled."),
+            Errc::NotFound if !self.detail.is_empty() => f.write_str(&self.detail),
             Errc::NotFound if name.is_empty() => f.write_str("The file was not found."),
             Errc::NotFound => write!(f, "{name} was not found."),
             Errc::AccessDenied if IN_USE.contains(&self.os_code) => {
@@ -105,23 +108,116 @@ impl fmt::Display for Error {
         }
     }
 }
-// ---- cancelling
+// ---- cancelling and pausing
 
-/// Asks a job to stop. All clones belong together.
+/// Asks a job to stop, or to wait for a while. All clones belong together.
+///
+/// Whoever works for the job asks `stopped()` again and again, and that is where the threads wait while it is paused.
 #[derive(Clone, Default, Debug)]
-pub struct StopToken(Arc<AtomicBool>);
+pub struct StopToken(Arc<Signal>);
 impl StopToken {
     pub fn new() -> Self {
         Self::default()
     }
+    /// For good, also if it is paused. A signal handler may call this for a job that nobody pauses.
     pub fn stop(&self) {
-        self.0.store(true, Ordering::Release);
+        if self.0.wish.fetch_or(STOP, Ordering::AcqRel) & PAUSE != 0 {
+            self.resume();
+        }
     }
+    /// For those who work: they go on until this says true. It does not come back while the job is paused, so whoever must not wait,
+    /// like the thread of a window, or holds what that needs, asks `cancelled()` instead.
     pub fn stopped(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.stopped()
     }
-    pub(crate) fn flag(&self) -> *const AtomicBool {
+    /// Whether somebody has called `stop()`. Answers at once.
+    pub fn cancelled(&self) -> bool {
+        self.0.wish.load(Ordering::Acquire) & STOP != 0
+    }
+    /// The job stands still within a fifth of a second. It keeps its memory and its open files, and its clock stops.
+    pub fn pause(&self) {
+        let mut pauses = lock(&self.0.pauses);
+        if self.0.wish.fetch_or(PAUSE, Ordering::AcqRel) & PAUSE == 0 {
+            pauses.begin();
+        }
+        drop(pauses);
+        if self.cancelled() {
+            self.resume(); // there is nothing to wait for any more
+        }
+    }
+    pub fn resume(&self) {
+        let mut pauses = lock(&self.0.pauses);
+        if self.0.wish.fetch_and(!PAUSE, Ordering::AcqRel) & PAUSE != 0 {
+            pauses.end();
+        }
+        drop(pauses);
+        self.0.changed.notify_all();
+    }
+    pub fn paused(&self) -> bool {
+        self.0.wish.load(Ordering::Acquire) & PAUSE != 0
+    }
+    /// Somebody is asked something, and nothing goes on before there is an answer. The clock stops as if it was paused.
+    pub(crate) fn while_asked<R>(&self, ask: impl FnOnce() -> R) -> R {
+        lock(&self.0.pauses).begin();
+        let answer = ask();
+        lock(&self.0.pauses).end();
+        answer
+    }
+    /// How long it has been paused until then, all in all.
+    pub(crate) fn pauses_until(&self, now: Instant) -> Duration {
+        let pauses = lock(&self.0.pauses);
+        pauses.over + pauses.since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+    pub(crate) fn signal(&self) -> *const Signal {
         Arc::as_ptr(&self.0)
+    }
+}
+const STOP: u32 = 1;
+const PAUSE: u32 = 2;
+/// What all clones of a token share.
+#[derive(Default, Debug)]
+pub(crate) struct Signal {
+    /// `STOP`, `PAUSE`, or 0 as nearly always: threads look at it in the middle of their work.
+    wish: AtomicU32,
+    pauses: Mutex<Pauses>,
+    changed: Condvar,
+}
+#[derive(Default, Debug)]
+struct Pauses {
+    /// Why it stands still: it is paused, or somebody is asked something, or both.
+    reasons: u32,
+    since: Option<Instant>,
+    /// Those that are over, together.
+    over: Duration,
+}
+impl Pauses {
+    fn begin(&mut self) {
+        self.reasons += 1;
+        self.since.get_or_insert_with(Instant::now);
+    }
+    fn end(&mut self) {
+        self.reasons -= 1;
+        if self.reasons == 0
+            && let Some(since) = self.since.take()
+        {
+            self.over += since.elapsed();
+        }
+    }
+}
+impl Signal {
+    #[inline(always)]
+    pub fn stopped(&self) -> bool {
+        self.wish.load(Ordering::Acquire) != 0 && self.wait()
+    }
+    #[cold]
+    fn wait(&self) -> bool {
+        let mut pauses = lock(&self.pauses);
+        loop {
+            match self.wish.load(Ordering::Acquire) {
+                PAUSE => pauses = wait(&self.changed, pauses),
+                wish => return wish & STOP != 0,
+            }
+        }
     }
 }
 
@@ -376,8 +472,11 @@ pub struct CreateOptions {
     /// When there is a file with the archive's name in the end, it stays, and the archive gets a number:
     /// `Stats::archive`. Otherwise it is replaced.
     pub keep_existing: bool,
+    /// If there is a file with the archive's name in the end, this fails. For whoever has seen that there is none.
+    pub only_new: bool,
     /// For archives that keep versions: reads all files, also those whose size and date are as before.
     pub read_all: bool,
+    pub links_outside: LinksOutside,
 }
 impl Default for CreateOptions {
     fn default() -> Self {
@@ -391,9 +490,48 @@ impl Default for CreateOptions {
             skip_unreadable: true,
             open_after: String::new(),
             keep_existing: false,
+            only_new: false,
             read_all: false,
+            links_outside: LinksOutside::Follow,
         }
     }
+}
+
+/// A link that leads out of everything that is packed, to a file or folder that nobody has named. There are none on Linux, where links go into archives as links.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct LinkOutside {
+    pub path: PathBuf,
+    /// What it leads to, as that is really called.
+    pub to: PathBuf,
+}
+/// What becomes of such links. Those that lead to something that is packed anyway are always followed; what is left out by its name is not packed anyway. Those that nobody can follow are always left out.
+#[derive(Clone, Default)]
+pub enum LinksOutside {
+    /// What they lead to is packed as if it lay there.
+    #[default]
+    Follow,
+    /// Whatever they lead to, also if an earlier version has it.
+    LeaveOut,
+    /// Somebody is asked, as soon as all of them are known, and only if there are any. Meanwhile the job stands still. If the answer is `Follow`, and there are more of them behind these that lead to
+    /// other places again, there is a second question about those, with `true`, and one more each time if links are changed meanwhile. So nothing is packed that nobody has heard of. Links that nobody can follow at the moment are not in the question, and no answer is one about them:
+    /// they are among `Stats::skipped`, and an archive that keeps versions still has what they led to the last time.
+    Ask(Arc<dyn Fn(&[LinkOutside], bool) -> AboutLinks + Send + Sync>),
+}
+impl core::fmt::Debug for LinksOutside {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Follow => "Follow",
+            Self::LeaveOut => "LeaveOut",
+            Self::Ask(_) => "Ask",
+        })
+    }
+}
+/// The answer. It counts for the links in the question.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AboutLinks {
+    Follow,
+    LeaveOut,
+    Abort,
 }
 
 #[derive(Clone, Debug)]
@@ -412,10 +550,15 @@ pub struct Stats {
     pub folders: u32,
     pub seconds: f64,
     pub skipped: Vec<Skipped>,
+    /// Links that lead out of everything that was packed. What becomes of them is up to `CreateOptions::links_outside`, and with `Ask` to the answers: either what they lead to is in the archive, or they are not.
+    pub links_outside: Vec<LinkOutside>,
     /// What was made or changed.
     pub archive: PathBuf,
     /// If the archive keeps versions: the one that was added.
     pub version: Option<Version>,
+    /// After a snapshot: the first of what could not be read although it was named, or although the version before has it. The new one has it as it
+    /// was there, but this is no time to forget earlier versions.
+    pub stale: Option<PathBuf>,
 }
 
 /// Adds, replaces and removes entries. What is not touched is not compressed again, except in 7z and TAR archives.
@@ -585,7 +728,7 @@ pub struct ConflictInfo<'a> {
 #[derive(Clone)]
 pub struct ExtractOptions<'a> {
     pub threads: u32,
-    /// Asked once per existing file, never concurrently. None = replace.
+    /// Asked once per existing file, never concurrently: before anything is written, and in the middle of the work about files that others have made meanwhile. None = replace.
     pub on_conflict: Option<&'a (dyn Fn(&ConflictInfo<'_>) -> Conflict + Sync)>,
     /// Removed from entry paths, for example the folder being browsed.
     pub strip_prefix: String,
@@ -620,6 +763,10 @@ pub trait Archive: Send + Sync {
     ) -> Result<Stats>;
     /// Decodes everything and verifies every checksum without writing files.
     fn test(&self, progress: Option<ProgressFn<'_>>, stop: &StopToken) -> Result<Stats>;
+    /// Like `test` with a requested worker count. Zero uses all logical processors.
+    fn test_with_threads(&self, _threads: u32, progress: Option<ProgressFn<'_>>, stop: &StopToken) -> Result<Stats> {
+        self.test(progress, stop)
+    }
     /// Decodes one file into memory, stopping after `limit` bytes. For previews.
     fn read(&self, entry: u32, limit: u64) -> Result<Vec<u8>>;
 }
@@ -627,6 +774,40 @@ pub trait Archive: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever has to answer a question can take all the time in the world, also if the job is paused meanwhile.
+    #[test]
+    fn the_clock_stops_while_somebody_is_asked() {
+        let (stop, some) = (StopToken::new(), Duration::from_millis(20));
+        let start = Instant::now();
+        let so_far = || stop.pauses_until(Instant::now());
+        let answer = stop.while_asked(|| {
+            std::thread::sleep(some);
+            assert!(so_far() >= some && !stop.stopped());
+            stop.pause();
+            std::thread::sleep(some);
+            42
+        });
+        assert_eq!(answer, 42);
+        std::thread::sleep(some); // it is still paused
+        assert!(stop.paused() && so_far() >= 3 * some && so_far() <= start.elapsed());
+        stop.resume();
+        stop.resume();
+        let over = so_far();
+        std::thread::sleep(some);
+        assert_eq!(so_far(), over, "it goes on");
+        // and it is over while somebody is still asked
+        stop.pause();
+        stop.while_asked(|| {
+            stop.resume();
+            stop.resume(); // nothing is paused any more, but there is no answer yet
+            std::thread::sleep(some);
+        });
+        assert!(so_far() >= over + some && so_far() <= start.elapsed());
+        let over = so_far();
+        std::thread::sleep(some);
+        assert_eq!(so_far(), over);
+    }
 
     #[test]
     fn names_tell_the_format() {

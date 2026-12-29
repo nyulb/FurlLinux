@@ -15,13 +15,26 @@ pub struct Volumes {
 fn is_first(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "001")
 }
+/// Behind a.999 comes a.1000.
+fn part(first: &Path, number: u32) -> PathBuf {
+    first.with_extension(format!("{number:03}"))
+}
+/// All that belong to the first one.
+pub fn other_parts(first: &Path) -> Vec<PathBuf> {
+    if is_first(first) { (2..).map(|n| part(first, n)).take_while(|p| p.exists()).collect() } else { Vec::new() }
+}
+/// The one that is not there although a later one is.
+pub fn missing(first: &Path) -> Option<PathBuf> {
+    let n = (2..).find(|&n| !part(first, n).exists()).filter(|_| is_first(first))?;
+    (n + 1..n + 10).any(|later| part(first, later).exists()).then(|| part(first, n))
+}
 impl Volumes {
     /// All of them that lie next to the first one.
     pub fn open(path: &Path) -> Result<Self> {
         let mut v = Self::single(path)?;
         let mut n = 2;
-        while is_first(path) && n < 1000 {
-            match File::open(&path.with_extension(format!("{n:03}"))) {
+        while is_first(path) {
+            match File::open(&part(path, n)) {
                 Err(e) if e.code == Errc::NotFound => break,
                 file => v.add(file?)?,
             }

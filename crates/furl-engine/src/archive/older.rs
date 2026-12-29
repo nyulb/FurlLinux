@@ -212,10 +212,23 @@ pub struct Older<'a> {
     same: HashMap<(u64, u64), u64>,
     /// Beginnings of those that the new version has already. No two files of a version lie at the same place.
     taken: Mutex<HashSet<u64>>,
+    /// A file that still has to be read may need its own previous copy if reading fails.
+    reserved: HashSet<u64>,
 }
 impl<'a> Older<'a> {
     pub fn new(c: Option<&'a Container>) -> Self {
-        Self { c, prints: OnceLock::new(), same: HashMap::new(), taken: Mutex::default() }
+        Self { c, prints: OnceLock::new(), same: HashMap::new(), taken: Mutex::default(), reserved: HashSet::new() }
+    }
+    pub fn reserve(&mut self, start: u64) {
+        self.reserved.make_room();
+        self.reserved.insert(start);
+    }
+    pub fn reserved(&self, start: u64) -> bool {
+        self.reserved.contains(&start)
+    }
+    /// Whether the new version has a file there already.
+    pub fn taken(&mut self, start: u64) -> bool {
+        self.taken.get_mut().unwrap_or_else(|e| e.into_inner()).contains(&start)
     }
     /// The new version has this file as it is.
     pub fn takes(&mut self, x: &Item) {
@@ -254,6 +267,9 @@ impl<'a> Older<'a> {
             let mut taken = lock(&self.taken);
             for (i, p) in parts.iter().enumerate() {
                 if let Some(&start) = p.whole.and_then(|w| self.same.get(&w)).filter(|start| !taken.contains(start)) {
+                    if self.reserved(start) && p.older.is_none_or(|(own, _)| own != start) {
+                        continue;
+                    }
                     taken.make_room();
                     taken.insert(start);
                     maybe.add((start, i));
@@ -289,7 +305,7 @@ impl<'a> Older<'a> {
             }
         }
         let compare = Compare(&files, heap::gather(files.iter().map(|_| AtomicBool::new(false))));
-        let status = Status::new(Phase::Testing);
+        let status = Status::new(Phase::Testing, hands.stop);
         let job = Job { pool: hands.pool, stop: hands.stop, bytes_done: &status.bytes_done };
         let all = heap::gather(0..items.len() as u32);
         let request = Request { items: all, target: &compare, job, status: &status, limit: None };
@@ -487,9 +503,10 @@ fn each_neighbour(groups: &[Group], file: &FilePart, runs: &[Run], f: &mut impl 
     let mut at = 1 << 61;
     let mut beside = |place: u64, before: u64, behind: u64| {
         let Some(g) = group_at(groups, place) else { return };
-        let (held, whole) = (groups[g].held, groups[g].whole());
+        // what follows files and contents are only notes about packers
+        let (held, end) = (groups[g].held, groups[g].notes_begin());
         let from = place - held;
-        let (a, b) = (from.saturating_sub(before), (from + behind).min(whole));
+        let (a, b) = (from.saturating_sub(before), (from + behind).min(end));
         each_own(groups, g, a, b, &mut |s| f(Segment { at: at + (s.at - a), ..s }));
         at += 2 * MOST; // apart from the next one
     };

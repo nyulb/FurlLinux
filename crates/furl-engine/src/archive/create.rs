@@ -1,21 +1,22 @@
 //! Creating and changing archives: which files go in, under which names, and what happens to those that are there already.
 use core::sync::atomic::Ordering;
 use std::collections::hash_map::Entry as Place;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use super::attributes::is_link;
 use super::container::{Container, SIGNATURE};
-use super::contents::thread_count;
+use super::contents::{Family, thread_count};
 use super::index::{Item, group_at, path_is_plain};
-use super::io::{self, File, Found};
+use super::io::{self, File, Found, Original, Outward, Places, Scanned, There};
 use super::other;
 use super::program;
 use super::progress::{Status, reporting};
 use super::writer::Writer;
-use crate::base::heap::{self, RoomyTable};
+use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::pool::{Pool, Priority, attempt};
-use crate::base::{Res, trace};
+use crate::base::{Fault, Res, trace};
 use crate::*;
 
 /// Names are unique as they have to be on the disk, on Windows without regard to case. What has been given twice goes in once. Other files of the same
@@ -115,42 +116,100 @@ fn leave_out_unreadable(
 
 /// Tells what an update takes out of an archive: what it is asked to remove, with everything below it, and what new files
 /// replace.
+#[derive(Default)]
 pub struct Going {
-    /// In lower case, and whether what is below goes as well.
-    gone: HashMap<String, bool>,
-    /// Of what goes with everything below it: paths can have thousands of levels.
-    lengths: BTreeSet<usize>,
+    /// Folders with everything below them.
+    removed: Family,
+    /// Files, exactly as they are called: for Windows "a.txt" and "A.txt" are one name, but an archive can have both.
+    alone: HashSet<String>,
+    /// What new files take the place of, as the system compares names ...
+    replaced: HashSet<String>,
+    /// ... or exactly.
     same: HashSet<String>,
 }
 impl Going {
-    /// `names`: all there are in an archive of another kind, where they may differ in case or from the paths. Then a new file
-    /// replaces the one with exactly its name, or else the one whose path is the same for Windows.
-    pub fn new(request: &UpdateRequest, found: &[Found], names: &HashSet<String>) -> Self {
-        let mut gone: HashMap<String, bool> = request.remove.iter().map(|p| (io::key_of(p), true)).collect();
-        let lengths = gone.keys().map(String::len).collect();
-        let mut same = HashSet::new();
-        for f in found {
-            if names.contains(&f.name) {
-                same.make_room();
-                same.insert(f.name.clone());
-            } else {
-                gone.make_room();
-                gone.entry(io::key_of(&f.name)).or_insert(false); // but not what is below
-            }
+    /// `items`: what is in the archive. `names`: all there are in an archive of another kind, where they may differ in case or from the
+    /// paths. Then a new file replaces the one with exactly its name, or else the one whose path is the same for Windows.
+    pub fn new(request: &UpdateRequest, found: &[Found], items: &[Item], names: &HashSet<String>) -> Self {
+        let mut going = Self::default();
+        let asked: HashSet<&str> = request.remove.iter().map(String::as_str).collect();
+        for x in items.iter().filter(|x| !x.folder && asked.contains(&x.path[..])) {
+            going.alone.make_room();
+            going.alone.insert(x.path.clone());
         }
-        Self { gone, lengths, same }
+        request.remove.iter().filter(|p| !going.alone.contains(*p)).for_each(|p| going.removed.add(p));
+        for f in found {
+            let (to, name) = match names.contains(&f.name) {
+                true => (&mut going.same, f.name.clone()),
+                false => (&mut going.replaced, io::key_of(&f.name)), // but not what is below
+            };
+            to.make_room();
+            to.insert(name);
+        }
+        going
     }
     /// `name`: as it stands in the archive, see `Originals`.
     pub fn takes(&self, path: &str, name: &str) -> bool {
-        if self.same.contains(name) {
+        if self.same.contains(name) || self.alone.contains(path) {
             return true;
         }
-        let p = io::key_of(path);
-        self.gone.contains_key(&p)
-            || self
-                .lengths
-                .iter()
-                .any(|&n| p.as_bytes().get(n) == Some(&b'/') && self.gone.get(&p[..n]).is_some_and(|below| *below))
+        let key = io::key_of(path);
+        self.replaced.contains(&key) || self.removed.has(&key)
+    }
+}
+
+/// Lists what is to be packed. If somebody wants to be asked about links that lead out of it, this is where that happens: before anything is written, and with all of them at once. Behind them there
+/// can be links to other places again. Whoever has agreed to the first ones has not heard of these, so they are asked about as well, however deep they lie: that makes two questions at most, unless somebody
+/// changes where links lead while people think about the answer.
+pub fn look_around(
+    inputs: &[Input], options: &CreateOptions, pool: &Pool, status: &Status, stop: &StopToken,
+) -> Res<Scanned> {
+    let _span = trace::span("(scan)");
+    let scan = |outward| {
+        status.bytes_total.store(0, Ordering::Relaxed);
+        status.files_total.store(0, Ordering::Relaxed);
+        io::scan(inputs, &options.exclude, outward, pool, &|f| {
+            status.found(f);
+            !stop.stopped()
+        })
+    };
+    let ask = match &options.links_outside {
+        LinksOutside::Follow => return scan(Outward::Follow),
+        LinksOutside::LeaveOut => return scan(Outward::LeaveOut),
+        LinksOutside::Ask(ask) => ask,
+    };
+    // nobody has to decide on links that lead to nothing, or that nobody can follow for another reason
+    let ask = |links: &[LinkOutside], more| match links {
+        [] => AboutLinks::Follow,
+        _ => stop.while_asked(|| ask(links, more)),
+    };
+    // Not simply without them: what is out of reach at the moment is not among those that people are shown, so their answer says nothing about it.
+    let nowhere = Places::default();
+    let first = scan(Outward::Agreed(&nowhere))?;
+    if first.outside.is_empty() {
+        return Ok(first);
+    }
+    match ask(&first.ways_out(&nowhere, &options.exclude), false) {
+        AboutLinks::Follow => {}
+        // One that led to something that is packed anyway was in no question. If it leads elsewhere by now, files would be read from there.
+        AboutLinks::LeaveOut if first.links_are_as_before() => return Ok(first),
+        AboutLinks::LeaveOut => return scan(Outward::Agreed(&nowhere)),
+        AboutLinks::Abort => return Err(Fault::Cancelled),
+    }
+    let mut agreed = first.places_outside();
+    drop(first);
+    loop {
+        // Once more from the beginning: then the archive is the same as if nobody had been asked.
+        let all = scan(Outward::Follow)?;
+        match ask(&all.ways_out(&agreed, &options.exclude), true) {
+            AboutLinks::Follow if all.links_are_as_before() => return Ok(all),
+            AboutLinks::Follow => agreed.add(all.places_outside()),
+            AboutLinks::LeaveOut => {
+                drop(all);
+                return scan(Outward::Agreed(&agreed));
+            }
+            AboutLinks::Abort => return Err(Fault::Cancelled),
+        }
     }
 }
 
@@ -166,12 +225,47 @@ pub fn leave_out_names(found: &mut Vec<Found>, skipped: &mut Vec<Skipped>) {
     });
 }
 
+/// Leaves out the archive itself, whatever it is called where it was found: links can lead to it, and a file can have several names. `stays`: it is changed where it lies, so all of its names lead to it
+/// afterwards. A new one only takes the place of the old one: what other names of that one lead to is a file like any other.
+pub fn leave_out_itself(found: &mut Vec<Found>, target: &Path, stays: bool) {
+    let (Some(own), Ok(facts)) = (io::identity(target), io::facts_of(target)) else { return }; // there is none so far
+    let leaf = |path: &Path| io::key_of(&path.file_name().unwrap_or_default().to_string_lossy());
+    let own_name = leaf(target);
+    // To look at every file takes long, and few have the same name or size. Only of a file with several names, folders can tell an older size.
+    let any = stays && io::has_other_names(target);
+    let may_be = |f: &Found| any || f.size == facts.size || leaf(&f.source) == own_name;
+    // a link is what gives way to a new archive, not the file that it leads to
+    let is_a_link = std::fs::symlink_metadata(target).is_ok_and(|m| m.is_symlink());
+    let place = |path: &Path| {
+        let path = std::path::absolute(path).ok()?;
+        let real = |path: &Path| std::fs::canonicalize(path).ok();
+        if is_a_link { Some(real(path.parent()?)?.join(leaf(&path))) } else { real(&path) }
+    };
+    let own_place = place(target);
+    let gives_way = |f: &Found| own_place.is_some() && place(&f.source) == own_place;
+    let is_it = |f: &Found| match is_link(f.attributes) {
+        // It goes into the archive as a link, and so does one that leads to the archive.
+        true => !stays && is_a_link && gives_way(f),
+        false => io::identity(&f.source).as_ref() == Some(&own) && (stays || gives_way(f)),
+    };
+    found.retain(|f| f.folder || !may_be(f) || !is_it(f));
+}
+
 /// Whether an existing archive is one of Furl's own.
 fn is_own(path: &Path) -> Res<bool> {
     let mut head = [0; SIGNATURE.len()];
     let file = File::open(path)?;
     let n = file.read_at(0, &mut head)?;
     Ok(head[..n] == SIGNATURE || program::archive_behind(&file)?.is_some_and(|b| b.own))
+}
+
+/// An archive has one password for all that is in it, or none. Nobody must believe that something is locked which is not, so whoever wants that for what is `added` to one without is told.
+pub fn refuse_password(old: &Container, options: &CreateOptions, added: bool) -> Res {
+    if !added || options.password.is_empty() || old.header.encrypted {
+        return Ok(());
+    }
+    let detail = "This archive has no password, and what is added to it cannot have one either. Nothing was changed. Make a new archive with the password, or add it without one.";
+    Err(Error::new(Errc::InvalidArgument, detail, old.file.path()).into())
 }
 
 /// What a new archive becomes; `Format::Other` if its name promises something that nobody here can make.
@@ -214,34 +308,33 @@ impl Work<'_> {
                 return Err(Error::new(Errc::InvalidArgument, detail, &input.source).into());
             }
         }
-        let pool = Pool::new(thread_count(options.threads))?;
-        let mut stats = Stats::default();
-        let (mut found, skipped) = {
-            let _span = trace::span("(scan)");
-            io::scan(inputs, &options.exclude, &pool, &|f| {
-                status.bytes_total.fetch_add(f.size, Ordering::Relaxed);
-                status.files_total.fetch_add(u32::from(!f.folder), Ordering::Relaxed);
-                !stop.stopped()
-            })?
+        let there = match request {
+            Some(_) => There::IsStill(Original::hold(target)?),
+            None if options.keep_existing => There::Stays,
+            None if options.only_new => There::IsStill(Original::default()),
+            None => There::Goes,
         };
-        stats.skipped = skipped;
+        let pool = Pool::new(thread_count(options.threads))?;
+        let Scanned { mut found, missed, outside, .. } = look_around(inputs, options, &pool, status, stop)?;
+        let mut stats = Stats { links_outside: outside, ..Default::default() };
+        stats.skipped = heap::gather(missed.into_iter().map(|(s, _)| s));
         // ... and what other systems have written to the disk under names that open() would refuse is left out
         leave_out_names(&mut found, &mut stats.skipped);
         self.complain(&stats.skipped)?;
-        // never swallow the archive itself
-        let leaf = |p: &Path| io::key_of(&p.file_name().unwrap_or_default().to_string_lossy());
-        let own_name = leaf(target);
-        found.retain(|f| f.folder || leaf(&f.source) != own_name || !io::same_file(&f.source, target));
+        leave_out_itself(&mut found, target, false);
         status.phase(Phase::Compressing);
         let own = if request.is_some() { is_own(target)? } else { kind.is_own() };
         if !own {
-            return self.write_other(found, &pool, stats, kind);
+            return self.write_other(found, &pool, stats, kind, there);
         }
 
         let old = match request {
             Some(_) => Some(Container::open(target, &options.password, &StopToken::new())?),
             None => None,
         };
+        if let Some(old) = &old {
+            refuse_password(old, options, !inputs.is_empty())?;
+        }
         // names, and files whose old version is to go
         let (mut used, mut replacing) = (HashSet::new(), HashSet::new());
         if let Some(old) = &old {
@@ -279,8 +372,8 @@ impl Work<'_> {
                 Some(comment) => comment.clone(),
                 None => core::mem::take(&mut old.index.comment),
             };
-            let going = Going::new(request, &found, &HashSet::new());
             let mut items: Vec<Item> = core::mem::take(&mut old.index.items);
+            let going = Going::new(request, &found, &items, &HashSet::new());
             items.retain(|i| !going.takes(&i.path, &i.path));
             // groups and files are both in the order of the stream
             let groups = &old.index.groups;
@@ -300,10 +393,10 @@ impl Work<'_> {
                 w.keep(&old, g)?;
             }
             w.index.items = items;
-            // the old archive must be closed before it can be replaced, which happens here
+            // the old archive is closed here: not every disk can replace a file that is open
         }
         let known = stats.skipped.len();
-        let items = w.add(found, &mut stats.skipped)?;
+        let items = w.add(found, |s, _| stats.skipped.add(s))?;
         // Reading has failed halfway, and the old version is not in the new archive any more: so everything stays as it was.
         if let Some(lost) = stats.skipped[known..].iter().find(|s| replacing.contains(&s.path)) {
             return Err(lost.reason.clone().into());
@@ -314,18 +407,21 @@ impl Work<'_> {
             stats.folders += u32::from(i.folder);
             stats.bytes_in += i.size;
         }
-        (stats.bytes_packed, stats.archive) = w.finish(items)?;
+        (stats.bytes_packed, stats.archive) = w.finish(items, there)?;
         stats.seconds = status.seconds();
         Ok(stats)
     }
 
     /// The same for archives of other kinds.
-    fn write_other(&self, mut found: Vec<Found>, pool: &Pool, mut stats: Stats, kind: Format) -> Res<Stats> {
+    fn write_other(
+        &self, mut found: Vec<Found>, pool: &Pool, mut stats: Stats, kind: Format, there: There,
+    ) -> Res<Stats> {
         let Self { target, options, status, stop, request } = *self;
         let mut format = kind;
         // of the old archive: as they stand there; in lower case
         let (mut names, mut used) = (HashSet::new(), HashSet::new());
-        if request.is_some() {
+        let mut asked: Vec<Item> = Vec::new();
+        if let Some(request) = request {
             let old = other::open(target, &options.password, stop)?;
             let (list, info) = (&old.list, &old.list.info);
             if !info.can_change {
@@ -341,13 +437,15 @@ impl Work<'_> {
                     used.insert(io::key_of(name));
                 }
             }
+            let remove: HashSet<&str> = request.remove.iter().map(String::as_str).collect();
+            asked = heap::gather(list.items.iter().filter(|x| remove.contains(&x.path[..])).cloned());
             status.bytes_total.fetch_add(info.bytes_unpacked, Ordering::Relaxed);
         }
         make_unique(&mut found, &used);
         let (mut replacing, mut going) = (HashSet::new(), None);
         if let Some(request) = request {
             replacing = leave_out_unreadable(&mut found, &used, pool, &mut stats.skipped)?;
-            going = Some(Going::new(request, &found, &names));
+            going = Some(Going::new(request, &found, &asked, &names));
         }
         self.complain(&stats.skipped)?;
         // Nobody must believe that something is locked which is not.
@@ -364,6 +462,7 @@ impl Work<'_> {
             options,
             found,
             update: going,
+            there,
             replacing,
             comment: request.and_then(|r| r.comment.clone()),
             pool,
@@ -378,8 +477,9 @@ impl Work<'_> {
             bytes_packed: w.size,
             seconds: status.seconds(),
             skipped: w.skipped,
+            links_outside: stats.links_outside,
             archive: w.archive,
-            version: None,
+            ..Default::default()
         })
     }
 }
@@ -388,7 +488,7 @@ fn write_archive(
     target: &Path, inputs: &[Input], options: &CreateOptions, progress: Option<ProgressFn<'_>>, stop: &StopToken,
     request: Option<&UpdateRequest>,
 ) -> Result<Stats> {
-    let status = Status::new(Phase::Scanning);
+    let status = Status::new(Phase::Scanning, stop);
     let work = Work { target, options, status: &status, stop, request };
     reporting(&status, progress, || attempt(|| work.run(inputs))).map_err(|e| e.into_error(target))
 }
@@ -451,14 +551,16 @@ mod tests {
         let request = UpdateRequest { remove: vec!["Docs".into(), "x/y.txt".into()], ..Default::default() };
         let new = [found("new/A.txt", "", false), found("Exact", "", false)];
         let names = HashSet::from(["Exact".to_string(), "exact".to_string()]);
-        let going = Going::new(&request, &new, &names);
+        let item = |path: &str, folder| Item { path: path.into(), folder, ..Default::default() };
+        let items = [item("Docs", true), item("x/y.txt", false), item("X/Y.txt", false)];
+        let going = Going::new(&request, &new, &items, &names);
         for (path, takes) in [
             ("Docs", true),
             ("Docs/a/b", true),
             ("DOCS/a/b", !io::CASE_MATTERS),
             ("docs2", false),
             ("x/y.txt", true),
-            ("x/y.txt/z", true),
+            ("X/Y.txt", false), // another file, although Windows would call it the same
             ("new/A.txt", true),
             ("new/a.txt", !io::CASE_MATTERS),
             ("new/A.txt/z", false),

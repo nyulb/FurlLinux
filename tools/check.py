@@ -40,6 +40,7 @@ def main():
 
     python = lambda tool, *more: [sys.executable, os.path.join(ROOT, "tools", tool), *more]
     step("format", ["cargo", "fmt", "--all", "--", "--check"])
+    step("scripts", python("alike.py"), python("selftest.py"))
     lints = [["cargo", "clippy", "-q", "-j", "8", *x, "--all-targets", "--message-format", "short", "--", "-D", "warnings"] for x in LINTS]
     aside = threading.Thread(target=step, args=("lints", *lints), kwargs={"CARGO_TARGET_DIR": os.path.join(ROOT, "target", "lint")})
     aside.start()

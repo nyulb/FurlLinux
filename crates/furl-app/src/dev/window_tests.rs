@@ -12,7 +12,10 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetPriorityClass, GetProcessTimes, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    PROCESS_CREATION_FLAGS, SetPriorityClass,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -43,16 +46,11 @@ use crate::views::job_view::JobView;
 
 const FAKE: bool = cfg!(feature = "mock");
 /// `wanted`: whether a test is to be run, by its name.
-pub fn run<'a>(r: &'a Report, software: bool, wanted: &dyn Fn(&str) -> bool) {
-    let options = Options { software, ..Default::default() };
-    for (name, test) in [("two-windows", two_windows as fn(&Report, &Options)), ("desktop", other_desktop)] {
-        if FAKE && wanted(name) {
-            test(r, &options);
-        }
-    }
-    if FAKE && wanted("pickers") {
-        pickers(r);
-    }
+/// These have windows of their own.
+const APART: [(&str, fn(&Report, &Options)); 2] = [("two-windows", two_windows), ("desktop", other_desktop)];
+
+/// These share one window, but each can be run without the others.
+fn together<'a>() -> Vec<(&'static str, fn(&Test<'a>))> {
     // The long run needs the fake engine: its archives with a million entries, its slow jobs, its failures.
     let fake: &[(&str, fn(&Test<'a>))] = &[
         ("basics", Test::basics),
@@ -82,7 +80,24 @@ pub fn run<'a>(r: &'a Report, software: bool, wanted: &dyn Fn(&str) -> bool) {
         ("device", Test::device_loss),
         ("scales", Test::scales),
     ];
-    let tests: Vec<_> = if FAKE { fake } else { real }.iter().filter(|t| wanted(t.0)).collect();
+    if FAKE { fake } else { real }.to_vec()
+}
+/// All but what has to be asked for.
+pub fn names() -> Vec<&'static str> {
+    let apart = APART.iter().map(|t| t.0).filter(|_| FAKE);
+    apart.chain(together().iter().map(|t| t.0)).collect()
+}
+pub fn run<'a>(r: &'a Report, software: bool, wanted: &dyn Fn(&str) -> bool) {
+    let options = Options { software, ..Default::default() };
+    for (name, test) in APART {
+        if FAKE && wanted(name) {
+            test(r, &options);
+        }
+    }
+    if FAKE && wanted("pickers") {
+        pickers(r);
+    }
+    let tests: Vec<_> = together::<'a>().into_iter().filter(|t| wanted(t.0)).collect();
     if tests.is_empty() {
         return;
     }
@@ -725,8 +740,20 @@ impl<'a> Test<'a> {
             "closes the question, and returns to the archive",
         );
 
+        let priority = || unsafe { GetPriorityClass(GetCurrentProcess()) };
+        let set = |class: u32| _ = unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_CREATION_FLAGS(class)) };
+        let given = priority(); // whoever has started this may have a low one
+        set(NORMAL_PRIORITY_CLASS.0);
         app.test_archive();
+        self.until(6.0, || self.view::<JobView>().is_some());
+        self.click("background");
+        r.check(
+            priority() == IDLE_PRIORITY_CLASS.0 && self.working(),
+            "in the background, Windows lets others go first",
+        );
         r.check(self.finished(10.0) == "No problems found", "a good archive passes its test");
+        r.check(priority() == NORMAL_PRIORITY_CLASS.0, "and then everything is as before");
+        set(given);
         self.pause(0.3);
         self.click("done");
         self.open("D:\\Backups\\quick damaged.furl");
@@ -1071,16 +1098,55 @@ impl<'a> Test<'a> {
         r.section("Scaling");
         let at = rect_of_window(self.hwnd());
         for dpi in [144, 192, 120, 96] {
-            let want =
-                RECT { left: at.left, top: at.top, right: at.left + 1096 * dpi / 96, bottom: at.top + 728 * dpi / 96 };
+            // Windows makes no window wider than all screens together, and at 200 % this one would be on many
+            let wide = (1096 * dpi / 96).min(unsafe { GetSystemMetrics(SM_CXMAXTRACK) });
+            let want = RECT { left: at.left, top: at.top, right: at.left + wide, bottom: at.top + 728 * dpi / 96 };
+            let inside = (wide * 96 / dpi - 16) as f32;
             self.send(WM_DPICHANGED, (dpi << 16 | dpi) as usize, LPARAM(&raw const want as isize));
             self.pause(0.1);
             let (scale, wide) = (ui.scale(), ui.size().w);
             r.check(
-                (scale - dpi as f32 / 96.0).abs() < 0.01 && (wide - 1080.0).abs() < 14.0,
+                (scale - dpi as f32 / 96.0).abs() < 0.01 && (wide - inside).abs() < 14.0,
                 format!("{} % keeps the layout ({wide:.0} DIPs wide)", dpi * 100 / 96),
             );
         }
+
+        // The compact look
+        let app = self.app();
+        let compact = |on: bool| {
+            let theme = app.settings.borrow().theme;
+            app.choose_look(theme, on);
+            self.pause(0.1);
+        };
+        let (before, wide) = (rect_of_window(self.hwnd()), ui.size().w);
+        compact(true);
+        let more = ui.size().w / wide;
+        r.check(
+            rect_of_window(self.hwnd()) == before && ui.scale() == 25.0 / 32.0 && (more - 1.28).abs() < 0.01,
+            format!("the compact look leaves the window as it is, with {more:.2} times as much room in it"),
+        );
+        for dpi in [144, 96] {
+            let want = RECT { right: at.left + 1096 * dpi / 96, bottom: at.top + 728 * dpi / 96, ..at };
+            self.send(WM_DPICHANGED, (dpi << 16 | dpi) as usize, LPARAM(&raw const want as isize));
+            self.pause(0.1);
+            let expected = app.scale_on(dpi as f32 / 96.0);
+            r.check(
+                ui.scale() == expected && expected < 0.8 * dpi as f32 / 96.0,
+                format!("{} % of it", dpi * 100 / 96),
+            );
+        }
+        self.set_size(740, 440);
+        self.window().pump();
+        let least = rect_of_window(self.hwnd());
+        r.check(least.right - least.left < 750 && least.bottom - least.top < 450, "it allows a smaller window");
+        compact(false);
+        let size = ui.size();
+        r.check(
+            ui.scale() == 1.0 && size.w >= 759.0 && size.h >= 519.0,
+            format!("which grows again when it has to ({:.0} x {:.0})", size.w, size.h),
+        );
+        self.set_size(1096, 728);
+        self.pause(0.1);
     }
 
     fn idling(&self) {
@@ -1295,6 +1361,7 @@ impl<'a> Test<'a> {
         let focused = |all: &[Seen], name: &str| all.iter().any(|s| s.name == name && s.focused);
         let (button, item) = (UIA_ButtonControlTypeId, UIA_MenuItemControlTypeId);
 
+        self.open("D:\\Backups\\Harbour.furl"); // then it is on the start page
         app.show_home();
         self.pause(0.4);
         let home = self.everything();
@@ -1330,6 +1397,14 @@ impl<'a> Test<'a> {
         });
         let name = app.draft_or_new().borrow().name.clone();
         r.check(written && name == "Written by a robot", "a field can be filled in");
+        self.find("name").enable(false);
+        let written = self.with_element(UIA_AutomationIdPropertyId, "name", |field| unsafe {
+            let value: IUIAutomationValuePattern = field.GetCurrentPatternAs(UIA_ValuePatternId)?;
+            value.SetValue(&BSTR::from("Written by nobody"))
+        });
+        let name = app.draft_or_new().borrow().name.clone();
+        r.check(!written && name == "Written by a robot", "but not while it is switched off");
+        self.find("name").enable(true);
         // The kind of archive: a button with a name, a menu whose entries explain themselves, and reasons.
         r.check(has(&form, "Format: ", button), "the kind of archive is a button with a name");
         app.ui.focus(Some(&self.find("format")), true);
@@ -1738,6 +1813,18 @@ impl<'a> Test<'a> {
         self.pause(0.3);
 
         write(from.join("more noise.bin"), 60_000_000, false);
+        pack("Paused.furl", ""); // the kind that was used last was another
+        self.click("pause");
+        self.pause(0.7);
+        let stood = self.working() && self.view::<JobView>().is_some_and(|v| v.value().ends_with(", paused"));
+        self.click("pause");
+        r.check(stood && self.finished(20.0).starts_with("Furled in"), "a pause holds it up until somebody resumes");
+        app.open_archive(&base.join("Paused.furl"));
+        r.check(self.until(10.0, || self.shows("Paused.furl")), "and the archive is good");
+        app.test_archive();
+        r.check(self.finished(20.0) == "No problems found", "to the last byte");
+        app.show_home();
+        self.pause(0.3);
         pack("Stopped", "");
         app.cancel_job();
         self.until(10.0, || !self.working());
@@ -1824,6 +1911,20 @@ fn two_windows(r: &Report, options: &Options) {
             !one.others_busy() && ask(WM_QUERYENDSESSION, 0, ENDSESSION_CLOSEAPP),
             "without a job either may be closed",
         );
+        two.app().show_settings();
+        one.app().choose_look(ThemeChoice::Light, true);
+        wait_for(&one, 5.0, || two.app().ui.scale() < 0.8);
+        let settings = two.app().settings.borrow().clone();
+        r.check(
+            settings.compact && settings.theme == ThemeChoice::Light && !two.app().theme().dark,
+            "a look that is chosen in one window is there in the other one as well",
+        );
+        let sheet = two.app().ui.find("compact").unwrap();
+        r.check(sheet.checked() == Some(true), "and in its settings");
+        two.app().choose_look(ThemeChoice::System, false);
+        wait_for(&one, 5.0, || one.app().ui.scale() == 1.0);
+        r.check(one.app().ui.scale() == 1.0 && !one.app().settings.borrow().compact, "in both directions");
+        two.app().ui.close(&*two.app().ui.top().unwrap());
         two.app().open_archive(Path::new("D:\\Backups\\Harbour clean.furl"));
         wait_for(&one, 20.0, || two.app().model().is_some());
         two.app().extract_into(Vec::new(), String::new(), "D:\\Nowhere".into(), "Harbour.furl".into());
