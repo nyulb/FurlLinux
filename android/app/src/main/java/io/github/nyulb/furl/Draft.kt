@@ -34,6 +34,8 @@ class Draft(level: Int) {
     val password = TextFieldState()
     /** As the engine counts them: 1 is fast, 4 is ultra. */
     var level by mutableIntStateOf(level)
+    /** Whether the archive is to keep what it had whenever it is changed. */
+    var versions by mutableStateOf(false)
     /** How many folders are being looked through. */
     var looking by mutableIntStateOf(0)
     private var given by mutableStateOf("")

@@ -71,7 +71,7 @@ class WorkService : Service() {
         .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
     private fun noteOf(job: Job?): Notification {
         val b = builder(WORK).setOngoing(true).setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_PROGRESS)
-        val p = job?.let { runCatching { Native.progress(it.number) }.getOrNull() } ?: return b.setContentTitle(getString(R.string.app_name)).build()
+        val p = job?.let { it.progress() } ?: return b.setContentTitle(getString(R.string.app_name)).build()
         val part = p.part()
         val left = p.left()?.let { " · " + getString(R.string.time_left, clock(it + 0.5)) }.orEmpty()
         val cancel = PendingIntent.getService(this, 1, Intent(this, WorkService::class.java).setAction(CANCEL), PendingIntent.FLAG_IMMUTABLE)
@@ -80,7 +80,7 @@ class WorkService : Service() {
     }
     private fun endOf(job: Job): Notification {
         val title = when (job.state) {
-            JobState.Finished -> if (job.kind == JobKind.Test) getString(R.string.everything_in_order) else getString(job.kind.doneIn, duration(this, job.stats?.seconds ?: 0.0))
+            JobState.Finished -> if (job.kind == JobKind.Test) getString(R.string.everything_in_order) else getString(job.kind.doneIn, duration(this, job.seconds))
             else -> getString(R.string.failed)
         }
         return builder(DONE).setContentTitle(title).setContentText(job.error.ifEmpty { job.what }).setAutoCancel(true).build()

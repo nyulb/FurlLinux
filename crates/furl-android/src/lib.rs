@@ -11,14 +11,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use furl_engine::archive::group::GROUP_SIZES;
 use furl_engine::archive::index::path_is_plain;
 use furl_engine::archive::io::{Lending, Lent, name_of_lent};
 use furl_engine::base::memory::installed;
 use furl_engine::{
-    Archive, CreateOptions, Errc, Error, ExtractOptions, Input, Level, Progress, Skipped, Stats, StopToken, VERSION,
-    create, open,
+    Archive, CreateOptions, Errc, Error, ExtractOptions, Input, Level, Progress, Skipped, Stats, StopToken,
+    UpdateRequest, VERSION, create, forget, open, open_version, snapshot, update,
 };
 
 /// Something that takes a while. The app looks at it whenever it draws.
@@ -114,6 +115,24 @@ fn job(number: u64) -> Result<Arc<Job>, Error> {
     lock(&KNOWN).jobs.get(&number).cloned().ok_or(Errc::InvalidArgument.into())
 }
 
+/// Closes an archive that is about to be changed, and says how it was packed. Somebody may still be reading a picture from it.
+fn let_go(number: u64, stop: &StopToken) -> Result<Level, Error> {
+    let a = lock(&KNOWN).archives.remove(&number).ok_or(Errc::InvalidArgument)?;
+    let (level, still) = (a.info().level, Arc::downgrade(&a));
+    drop(a);
+    let begin = Instant::now();
+    while still.strong_count() != 0 {
+        if stop.cancelled() {
+            return Err(Errc::Cancelled.into());
+        }
+        if begin.elapsed() > Duration::from_secs(10) {
+            return Err(Error::new(Errc::AccessDenied, "The archive is still being read.", ""));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(level)
+}
+
 /// What belongs to a request, in the order in which it was put there. All numbers begin with their lowest byte.
 struct Request<'a>(&'a [u8]);
 impl<'a> Request<'a> {
@@ -134,6 +153,9 @@ impl<'a> Request<'a> {
     fn text(&mut self) -> Result<String, Error> {
         let n = self.u32()? as usize;
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
+    }
+    fn numbers(&mut self) -> Result<Vec<u32>, Error> {
+        (0..self.u32()?).map(|_| self.u32()).collect()
     }
 }
 #[derive(Default)]
@@ -176,6 +198,9 @@ const KINDS: u32 = 12;
 const CREATE: u32 = 13;
 const WANTED: u32 = 14;
 const BRING: u32 = 15;
+const CHANGE: u32 = 16;
+const FORGET: u32 = 17;
+const READ: u32 = 18;
 
 /// The first byte says whether it went well.
 fn answer_to(what: u32, given: &[u8]) -> Vec<u8> {
@@ -197,11 +222,19 @@ fn handle(what: u32, given: &mut Request<'_>, out: &mut Answer) -> Result<(), Er
         }
         OPEN => {
             let (job, path, name, password) = (job(given.u64()?)?, given.text()?, given.text()?, given.text()?);
-            let a: Arc<dyn Archive> =
-                open(Path::new(&path), &password, &job.stop).map_err(|e| named(e, &path, &name))?.into();
+            // 0 for what it has now, else one of the versions that it keeps
+            let a = match given.u32()? {
+                0 => open(Path::new(&path), &password, &job.stop),
+                version => open_version(Path::new(&path), &password, version, &job.stop),
+            };
+            let a: Arc<dyn Archive> = a.map_err(|e| named(e, &path, &name))?.into();
             let (i, n) = (a.info(), number());
             out.u64(n).u32(i.files).u32(i.folders).u64(i.bytes_unpacked).u64(i.bytes_packed);
             out.u8(i.encrypted.into()).u8(i.damaged.into()).u64(i.created).text(&i.comment).text(&i.flaw);
+            out.u32(i.version).u32(i.versions.len() as u32);
+            for v in &i.versions {
+                out.u32(v.number).u64(v.created).u32(v.files).u64(v.bytes).u64(v.added);
+            }
             lock(&KNOWN).archives.insert(n, a);
         }
         ENTRIES => {
@@ -236,7 +269,7 @@ fn handle(what: u32, given: &mut Request<'_>, out: &mut Answer) -> Result<(), Er
         EXTRACT => {
             let (a, job, to) = (archive(given.u64()?)?, job(given.u64()?)?, PathBuf::from(given.text()?));
             let strip_prefix = given.text()?;
-            let which = (0..given.u32()?).map(|_| given.u32()).collect::<Result<Vec<_>, _>>()?;
+            let which = given.numbers()?;
             let options = ExtractOptions { strip_prefix, threads: job.threads, ..Default::default() };
             let watch = |p: &Progress| lock(&job.progress).clone_from(p);
             stats(&a.extract(&which, &to, &options, Some(&watch), &job.stop)?, out);
@@ -257,29 +290,14 @@ fn handle(what: u32, given: &mut Request<'_>, out: &mut Answer) -> Result<(), Er
             let _closing = Closing(&job.desk);
             let level = *Level::ALL.get(given.u8()? as usize).ok_or(Errc::InvalidArgument)?;
             let (password, target) = (given.text()?, PathBuf::from(given.text()?));
-            let (mut names, mut files) = (Vec::new(), Vec::new());
-            for _ in 0..given.u32()? {
-                names.push(given.text()?);
-                files.push(Lent { folder: given.u8()? != 0, size: given.u64()?, modified: given.u64()? });
-            }
-            let desk = job.desk.clone();
-            let lending = Lending::new(number, files.into_iter(), Arc::new(move |file| desk.order(file)));
-            // One name that does not work would be the end of everything. Nobody has typed these, so only that file is left out.
-            let (mut inputs, mut unnamable) = (Vec::new(), Vec::new());
-            for (i, name) in names.into_iter().enumerate() {
-                let source = lending.path(i, &name);
-                if path_is_plain(&name) {
-                    inputs.push(Input { source, archive_path: name });
-                } else {
-                    let reason = Error::new(Errc::InvalidArgument, "This name cannot be used in an archive.", &source);
-                    unnamable.push(Skipped { path: source, reason });
-                }
-            }
+            let keeps_versions = given.u8()? != 0;
+            let (_lending, inputs, unnamable) = lent(number, &job, given)?;
             fit_into_memory();
             let options =
                 CreateOptions { level, password, threads: job.threads, keep_existing: true, ..Default::default() };
             let watch = |p: &Progress| lock(&job.progress).clone_from(p);
-            let mut s = create(&target, &inputs, &options, Some(&watch), &job.stop).map_err(lent_by_name)?;
+            let make = if keeps_versions { snapshot } else { create };
+            let mut s = make(&target, &inputs, &options, Some(&watch), &job.stop).map_err(lent_by_name)?;
             s.skipped.extend(unnamable);
             stats(&s, out);
             out.u64(s.bytes_packed).text(&s.archive.to_string_lossy());
@@ -294,9 +312,60 @@ fn handle(what: u32, given: &mut Request<'_>, out: &mut Answer) -> Result<(), Er
             let file = (file >= 0).then(|| unsafe { OwnedFd::from_raw_fd(file) });
             job(number)?.desk.bring(ticket, file);
         }
+        CHANGE => {
+            let number = given.u64()?;
+            let job = job(number)?;
+            let _closing = Closing(&job.desk);
+            let level = let_go(given.u64()?, &job.stop)?;
+            let (path, password) = (PathBuf::from(given.text()?), given.text()?);
+            let (_lending, add, unnamable) = lent(number, &job, given)?;
+            let remove = (0..given.u32()?).map(|_| given.text()).collect::<Result<Vec<_>, _>>()?;
+            fit_into_memory();
+            let options = CreateOptions { level, password, threads: job.threads, ..Default::default() };
+            let request = UpdateRequest { add, remove, comment: None };
+            let watch = |p: &Progress| lock(&job.progress).clone_from(p);
+            let mut s = update(&path, &request, &options, Some(&watch), &job.stop).map_err(lent_by_name)?;
+            s.skipped.extend(unnamable);
+            stats(&s, out);
+        }
+        FORGET => {
+            let job = job(given.u64()?)?;
+            let level = let_go(given.u64()?, &job.stop)?;
+            let (path, password, which) = (PathBuf::from(given.text()?), given.text()?, given.numbers()?);
+            fit_into_memory();
+            let options = CreateOptions { level, password, threads: job.threads, ..Default::default() };
+            let watch = |p: &Progress| lock(&job.progress).clone_from(p);
+            stats(&forget(&path, &which, &options, Some(&watch), &job.stop)?, out);
+        }
+        READ => {
+            let (a, entry, limit) = (archive(given.u64()?)?, given.u32()?, given.u64()?);
+            out.0.extend(a.read(entry, limit)?);
+        }
         _ => return Err(Errc::InvalidArgument.into()),
     }
     Ok(())
+}
+/// The files that the app lends for this job, and those whose names do not work.
+fn lent(number: u64, job: &Job, given: &mut Request<'_>) -> Result<(Lending, Vec<Input>, Vec<Skipped>), Error> {
+    let (mut names, mut files) = (Vec::new(), Vec::new());
+    for _ in 0..given.u32()? {
+        names.push(given.text()?);
+        files.push(Lent { folder: given.u8()? != 0, size: given.u64()?, modified: given.u64()? });
+    }
+    let desk = job.desk.clone();
+    let lending = Lending::new(number, files.into_iter(), Arc::new(move |file| desk.order(file)));
+    // One name that does not work would be the end of everything. Nobody has typed these, so only that file is left out.
+    let (mut inputs, mut unnamable) = (Vec::new(), Vec::new());
+    for (i, name) in names.into_iter().enumerate() {
+        let source = lending.path(i, &name);
+        if path_is_plain(&name) {
+            inputs.push(Input { source, archive_path: name });
+        } else {
+            let reason = Error::new(Errc::InvalidArgument, "This name cannot be used in an archive.", &source);
+            unnamable.push(Skipped { path: source, reason });
+        }
+    }
+    Ok((lending, inputs, unnamable))
 }
 /// Phones have less memory than PCs, and end an app that takes too much. The engine works on so many bytes of the files at a time, and needs two to thirteen times as much for that, whatever the number of threads. Smaller
 /// groups cost a little of what repeats far away would save. It goes by all the memory there is, not by what is free: the same files make the same archive on this phone, always.

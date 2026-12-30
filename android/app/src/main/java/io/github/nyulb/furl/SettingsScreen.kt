@@ -138,7 +138,7 @@ fun SettingsScreen(furl: Furl, start: (Intent) -> Unit) = LocalColors.current.le
     }
 }
 @Composable
-private fun SwitchRow(text: String, note: String, on: Boolean, change: (Boolean) -> Unit) = LocalColors.current.let { c ->
+fun SwitchRow(text: String, note: String, on: Boolean, change: (Boolean) -> Unit) = LocalColors.current.let { c ->
     Row(Modifier.fillMaxWidth().toggleable(on, role = Role.Switch, onValueChange = change).heightIn(min = 64.dp).padding(horizontal = 20.dp, vertical = 8.dp), Arrangement.spacedBy(16.dp), Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(text, color = c.text1)

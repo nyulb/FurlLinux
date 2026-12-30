@@ -67,7 +67,7 @@ private const val SHOWN = 5
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun CreateScreen(draft: Draft, ultra: Boolean, back: () -> Unit, addFiles: () -> Unit, addFolder: () -> Unit, create: () -> Unit) = LocalColors.current.let { c ->
+fun CreateScreen(draft: Draft, settings: Settings, back: () -> Unit, choosePlace: () -> Unit, addFiles: () -> Unit, addFolder: () -> Unit, create: () -> Unit) = LocalColors.current.let { c ->
     var all by remember(draft) { mutableStateOf(false) }
     var known by remember(draft) { mutableIntStateOf(0) }
     Column(Modifier.fillMaxSize().safeDrawingPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -104,20 +104,22 @@ fun CreateScreen(draft: Draft, ultra: Boolean, back: () -> Unit, addFiles: () ->
                 item("name") {
                     OutlinedTextField(
                         draft.name, Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp), label = { Text(stringResource(R.string.name)) }, suffix = { Text(".furl", color = c.text2) },
-                        lineLimits = TextFieldLineLimits.SingleLine, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), supportingText = { Text(stringResource(R.string.goes_to, "Furl")) },
+                        lineLimits = TextFieldLineLimits.SingleLine, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     )
                 }
                 item("level") {
                     Text(stringResource(R.string.level), Modifier.padding(horizontal = 20.dp, vertical = 6.dp), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.text2)
-                    LEVELS.take(if (ultra) 4 else 3).forEachIndexed { i, words -> LevelCard(words, draft.level == i + 1) { draft.level = i + 1 } }
+                    LEVELS.take(if (settings.ultra) 4 else 3).forEachIndexed { i, words -> LevelCard(words, draft.level == i + 1) { draft.level = i + 1 } }
                 }
                 item("password") { Password(draft) }
+                item("versions") { SwitchRow(stringResource(R.string.keep_versions), stringResource(R.string.keep_versions_note), draft.versions) { draft.versions = it } }
             }
         }
         // whoever types needs the room
         if (!WindowInsets.isImeVisible) {
             HorizontalDivider(color = c.line)
-            Box(Modifier.fillMaxWidth().background(c.surface1).padding(horizontal = 16.dp, vertical = 10.dp), Alignment.Center) {
+            Column(Modifier.fillMaxWidth().background(c.surface1).padding(start = 16.dp, end = 16.dp, bottom = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                PlaceRow(settings, choosePlace)
                 MainButton(stringResource(R.string.furl), Icons.Furl, Modifier.widthIn(max = 480.dp).fillMaxWidth(), draft.items.isNotEmpty() && draft.looking == 0, create)
             }
         }

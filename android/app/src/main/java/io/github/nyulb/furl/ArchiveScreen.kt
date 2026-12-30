@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -31,7 +32,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -57,6 +61,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -72,14 +77,19 @@ import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun ArchiveScreen(furl: Furl, archive: Archive, mayWrite: (() -> Unit) -> Unit) = LocalColors.current.let { c ->
+fun ArchiveScreen(furl: Furl, archive: Archive, mayWrite: (() -> Unit) -> Unit, choosePlace: () -> Unit, addFiles: () -> Unit, addFolder: () -> Unit) = LocalColors.current.let { c ->
     val folder = furl.folder
     val field = furl.search
     var found by remember(archive, field) { mutableStateOf<Found?>(null) }
     val here = remember(archive, folder) { archive.itemsIn(folder) }
     val items = found?.items ?: here
     val chosen = items.filter { it.path in furl.chosen }
-    BackHandler { furl.back() }
+    // an errand: the archive stays on screen, but it is closed at the moment
+    val busy = furl.job != null || furl.looking
+    var versions by remember(archive) { mutableStateOf(false) }
+    var adds by remember { mutableStateOf(false) }
+    BackHandler { if (!busy) furl.back() }
+    if (versions) VersionsSheet(archive, { versions = false }, { versions = false; furl.show(archive, it) }) { versions = false; mayWrite { furl.forgetVersion(archive, it) } }
     if (field != null) LaunchedEffect(archive, field) {
         // old results stay until there are new ones, and what has gone from the list is no longer selected
         snapshotFlow { field.text.toString() }.collectLatest { typed ->
@@ -113,34 +123,72 @@ fun ArchiveScreen(furl: Furl, archive: Archive, mayWrite: (() -> Unit) -> Unit) 
             IconButton(furl::look) { Icon(Icons.Search, stringResource(R.string.search), tint = c.text1) }
         }
         if (field == null) KindBar(archive.shares, Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp).height(5.dp))
+        if (field == null && archive.about.versions.isNotEmpty()) VersionRow(archive) { versions = true }
         if (archive.about.damaged) Text(archive.about.flaw.ifEmpty { stringResource(R.string.damaged) }, Modifier.padding(horizontal = 20.dp, vertical = 4.dp), color = c.warn, fontSize = 13.sp)
         if (found != null) Text(if (items.isEmpty()) "" else pluralStringResource(R.plurals.found, items.size, count(items.size)), Modifier.padding(horizontal = 20.dp, vertical = 8.dp), color = c.text2, fontSize = 13.sp)
         else if (folder.isNotEmpty()) Crumbs(archive.title, folder, furl::enter)
         HorizontalDivider(color = c.line)
         Box(Modifier.weight(1f)) {
             if (items.isEmpty()) Text(stringResource(if (found != null) R.string.nothing_found else R.string.empty_folder), Modifier.align(Alignment.Center), color = c.text2)
-            LazyColumn(Modifier.fillMaxSize()) {
+            val list = if (found == null) furl.listOf(folder) else remember(found) { LazyListState() }
+            LaunchedEffect(archive, items) {
+                val at = furl.newest?.let { new -> items.indexOfFirst { it.path == new } } ?: return@LaunchedEffect
+                furl.newest = null
+                if (at >= 0 && list.layoutInfo.visibleItemsInfo.none { it.index == at }) list.animateScrollToItem(at)
+            }
+            LazyColumn(Modifier.fillMaxSize(), list) {
                 items(items, { (if (it.isFolder) "d" else "f") + it.path }) { item ->
-                    ItemRow(item, found?.query, item.path in furl.chosen, {
+                    ItemRow(archive, item, found?.query, item.path in furl.chosen, {
                         when {
+                            busy -> {}
                             chosen.isNotEmpty() -> furl.toggle(item)
                             item.isFolder -> furl.enter(item.path)
+                            item.isShown -> furl.lookThrough(archive, items.filter { it.isShown }, item)
                             else -> furl.lookAt(archive, item)
                         }
-                    }) { furl.toggle(item) }
+                    }) { if (!busy) furl.toggle(item) }
                 }
             }
+            // over the list, which stays where it is
+            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), c.accent, c.surface3)
         }
         // whoever types needs the room
         if (WindowInsets.isImeVisible) return@Column
         HorizontalDivider(color = c.line)
-        Row(Modifier.fillMaxWidth().background(c.surface1).padding(horizontal = 16.dp, vertical = 10.dp), Arrangement.spacedBy(10.dp)) {
+        Box(Modifier.fillMaxWidth().background(c.surface1), Alignment.Center) { PlaceRow(furl.settings, choosePlace) }
+        Row(Modifier.fillMaxWidth().background(c.surface1).padding(start = 16.dp, end = 16.dp, bottom = 10.dp), Arrangement.spacedBy(10.dp)) {
             // among results, the button means these and not all of the archive
             val meant = if (chosen.isEmpty() && found != null) items else chosen
-            if (chosen.isEmpty() && found == null) SideButton(stringResource(R.string.test), Icons.Check, Modifier.weight(0.8f)) { furl.test(archive) }
+            if (archive.isLatest) {
+                if (chosen.isNotEmpty()) IconSideButton(stringResource(R.string.delete), Icons.Delete, !busy) { mayWrite { furl.delete(archive, chosen) } }
+                else if (found == null) Box {
+                    IconSideButton(stringResource(R.string.add), Icons.Add, !busy) { adds = true }
+                    DropdownMenu(adds, { adds = false }, containerColor = c.surface2) {
+                        DropdownMenuItem({ Text(stringResource(R.string.add_files_here), color = c.text1) }, { adds = false; mayWrite(addFiles) }, leadingIcon = { Icon(Icons.of(Kind.Other), null, Modifier.size(20.dp), c.text2) })
+                        DropdownMenuItem({ Text(stringResource(R.string.add_folder_here), color = c.text1) }, { adds = false; mayWrite(addFolder) }, leadingIcon = { Icon(Icons.Folder, null, Modifier.size(20.dp), c.text2) })
+                    }
+                }
+            }
+            if (chosen.isEmpty() && found == null) SideButton(stringResource(R.string.test), null, Modifier.weight(1f)) { furl.test(archive) }
             val what = if (meant.isEmpty()) stringResource(if (found == null) R.string.unfurl_all else R.string.unfurl) else stringResource(R.string.unfurl_some, pluralStringResource(R.plurals.items, meant.size, count(meant.size)))
-            MainButton(what, Icons.Unfurl, Modifier.weight(1.4f), meant.isNotEmpty() || found == null) { mayWrite { furl.unfurl(archive, meant) } }
+            MainButton(what, Icons.Unfurl, Modifier.weight(1.4f), !busy && (meant.isNotEmpty() || found == null)) { mayWrite { furl.unfurl(archive, meant) } }
         }
+    }
+}
+
+/** Which of its states this is, for an archive that keeps them. */
+@Composable
+private fun VersionRow(archive: Archive, open: () -> Unit) = LocalColors.current.let { c ->
+    val about = archive.about
+    val now = about.versions.find { it.number == about.version }
+    Row(
+        Modifier.fillMaxWidth().background(if (archive.isLatest) Color.Transparent else c.warn.copy(alpha = 0.14f)).clickable(role = Role.Button, onClick = open).heightIn(min = 44.dp).padding(horizontal = 20.dp, vertical = 6.dp),
+        Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
+    ) {
+        val text = if (archive.isLatest || now == null) pluralStringResource(R.plurals.versions, about.versions.size, count(about.versions.size))
+        else stringResource(R.string.old_version, count(now.number), moment(now.created))
+        Text(text, Modifier.weight(1f), color = if (archive.isLatest) c.text2 else c.text1, fontSize = 14.sp, lineHeight = 18.sp)
+        Icon(Icons.Next, null, Modifier.size(16.dp), c.text3)
     }
 }
 
@@ -201,16 +249,18 @@ private fun Crumbs(top: String, folder: String, enter: (String) -> Unit) = Local
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ItemRow(item: Item, query: Query?, chosen: Boolean, open: () -> Unit, choose: () -> Unit) = LocalColors.current.let { c ->
+private fun ItemRow(archive: Archive, item: Item, query: Query?, chosen: Boolean, open: () -> Unit, choose: () -> Unit) = LocalColors.current.let { c ->
     val touch = LocalHapticFeedback.current
     Row(
         Modifier.fillMaxWidth().background(if (chosen) c.accent.copy(alpha = 0.14f) else Color.Transparent)
             .combinedClickable(onLongClick = { touch.performHapticFeedback(HapticFeedbackType.LongPress); choose() }, onClick = open)
-            .semantics { selected = chosen }.heightIn(min = 60.dp).padding(horizontal = 20.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
+            .semantics { selected = chosen }.heightIn(min = 60.dp).padding(start = 12.dp, end = 20.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (chosen) Box(Modifier.size(24.dp).background(c.accent, CircleShape), Alignment.Center) { Icon(Icons.Check, null, Modifier.size(16.dp), c.onAccent) }
-        else Icon(Icons.of(item.kind), null, Modifier.size(24.dp), item.kind?.let { c.kinds[it.ordinal] } ?: c.text2)
+        Box(Modifier.size(40.dp), Alignment.Center) {
+            if (chosen) Box(Modifier.size(24.dp).background(c.accent, CircleShape), Alignment.Center) { Icon(Icons.Check, null, Modifier.size(16.dp), c.onAccent) }
+            else Small(archive, item)
+        }
         Column(Modifier.weight(1f)) {
             val name = remember(item, query, c) {
                 val at = query?.highlight(item.name)

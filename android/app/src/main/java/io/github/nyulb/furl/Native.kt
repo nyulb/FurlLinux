@@ -46,13 +46,18 @@ object Native {
 
     fun version() = ask(0).text()
 
+    /** One of the states that an archive keeps. `added` is what it takes there. */
+    class Version(val number: Int, val created: Long, val files: Int, val bytes: Long, val added: Long)
     class Opened(
         val handle: Long, val files: Int, val folders: Int, val unpacked: Long, val packed: Long, val encrypted: Boolean,
         val damaged: Boolean, val created: Long, val comment: String, val flaw: String,
+        /** The one that all of this is about, and all that there are, the oldest first. Most archives keep none. */
+        val version: Int, val versions: List<Version>,
     )
-    fun open(job: Long, path: String, name: String, password: String) =
-        ask(1) { long(job).text(path).text(name).text(password) }.run {
-            Opened(long, int, int, long, long, get() != 0.toByte(), get() != 0.toByte(), long, text(), text())
+    /** Version 0 is what the archive has now. */
+    fun open(job: Long, path: String, name: String, password: String, version: Int) =
+        ask(1) { long(job).text(path).text(name).text(password).int(version) }.run {
+            Opened(long, int, int, long, long, get() != 0.toByte(), get() != 0.toByte(), long, text(), text(), int, List(int) { Version(int, millis(long), int, long, long) })
         }
 
     fun entries(archive: Long): List<Entry> = ask(2) { long(archive) }.run {
@@ -80,15 +85,28 @@ object Native {
     fun kinds(names: List<String>) = ask(12) { int(names.size); names.forEach { text(it) } }.let { a -> names.map { Kind.entries[a.get().toInt()] } }
 
     class Created(val stats: Stats, val packed: Long, val path: String)
-    /** Meanwhile others have to `bring` what is `wanted`. */
-    fun create(job: Long, level: Int, password: String, target: String, files: List<Picked>) = ask(13) {
-        long(job).byte(level).text(password).text(target).int(files.size)
-        // the system on the PC counts in tenths of a microsecond since 1601
-        files.forEach { text(it.path).byte(if (it.kind == null) 1 else 0).long(it.size).long(it.modified * 10_000 + 116_444_736_000_000_000) }
+    // the system on the PC counts in tenths of a microsecond since 1601
+    private const val SINCE_1601 = 116_444_736_000_000_000
+    private fun millis(time: Long) = (time - SINCE_1601) / 10_000
+    private fun Request.lend(files: List<Picked>) = apply {
+        int(files.size)
+        files.forEach { text(it.path).byte(if (it.kind == null) 1 else 0).long(it.size).long(it.modified * 10_000 + SINCE_1601) }
+    }
+    /** Meanwhile others have to `bring` what is `wanted`. An archive that keeps versions must not be there yet. */
+    fun create(job: Long, level: Int, password: String, target: String, versions: Boolean, files: List<Picked>) = ask(13) {
+        long(job).byte(level).text(password).text(target).byte(if (versions) 1 else 0).lend(files)
     }.run { Created(stats(), long, text()) }
     /** Waits. A ticket and the number of a file; null when there is nothing more to come. */
     fun wanted(job: Long) = ask(14) { long(job) }.run { long to int }.takeIf { it.first != 0L }
     /** `file` is a descriptor that belongs to the engine from here on, or -1. */
     fun bring(job: Long, ticket: Long, file: Int) { ask(15) { long(job).long(ticket).int(file) } }
+    /** Closes the archive first, whatever comes of it. The same goes for `create` about what is `wanted`. `remove` has paths, those of folders with '/' at the end. */
+    fun change(job: Long, archive: Long, path: String, password: String, add: List<Picked>, remove: List<String>) =
+        ask(16) { long(job).long(archive).text(path).text(password).lend(add).int(remove.size); remove.forEach { text(it) } }.stats()
+    /** Takes versions out. */
+    fun forget(job: Long, archive: Long, path: String, password: String, versions: List<Int>) =
+        ask(17) { long(job).long(archive).text(path).text(password).int(versions.size); versions.forEach { int(it) } }.stats()
+    /** All of a file, or its beginning. */
+    fun read(archive: Long, entry: Int, limit: Long): ByteBuffer = ask(18) { long(archive).int(entry).long(limit) }
     fun test(archive: Long, job: Long) = ask(11) { long(archive).long(job) }.stats()
 }

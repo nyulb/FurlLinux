@@ -1,5 +1,6 @@
 package io.github.nyulb.furl
 
+import android.net.Uri
 import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
@@ -39,7 +40,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
-import java.io.File
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -69,7 +69,7 @@ private fun Carpet(job: Job, progress: () -> Float, modifier: Modifier) {
             before = now
             wind.target = if (job.state == JobState.Finished) 1f else progress()
             // the end of the ribbon is pulled in with a little too much force, and comes back
-            if (moves) wind.step(dt, if (job.state == JobState.Finished) 15f else 9f, if (job.kind == JobKind.Create && job.state == JobState.Finished) 0.68f else 1f) else wind.value = wind.target
+            if (moves) wind.step(dt, if (job.state == JobState.Finished) 15f else 9f, if (job.kind.furls && job.state == JobState.Finished) 0.68f else 1f) else wind.value = wind.target
             if (job.state == JobState.Finished) since += if (moves) dt else 100f
             if (abs(wind.value - wind.target) < 0.002f && abs(wind.speed) < 0.01f) wind.value = wind.target
             frame = now
@@ -102,10 +102,10 @@ private fun Carpet(job: Job, progress: () -> Float, modifier: Modifier) {
                 return@inDp
             }
             val slack = 1.6f - 1.2f * min(abs(wind.speed) / 0.25f, 1f)
-            val span = (roll.rest - roll.start) * (if (job.kind == JobKind.Create) done else min(done, 1f))
+            val span = (roll.rest - roll.start) * (if (job.kind.furls) done else min(done, 1f))
             val right = w + 20
             clipRect {
-                if (job.kind == JobKind.Create) roll.draw(this, ground, roll.start + span, bands, c.shade, right, RIPPLE * slack)
+                if (job.kind.furls) roll.draw(this, ground, roll.start + span, bands, c.shade, right, RIPPLE * slack)
                 else if (job.state != JobState.Finished) roll.draw(this, ground, roll.rest - span, bands, c.shade, right, RIPPLE * slack)
                 else {
                     val t = (since / OPENS).coerceIn(0f, 1f).let { if (it < 0.5f) 4 * it * it * it else 1 - (2 - 2 * it).pow(3) / 2 }
@@ -121,7 +121,7 @@ private fun Carpet(job: Job, progress: () -> Float, modifier: Modifier) {
 }
 
 @Composable
-fun JobScreen(job: Job, leave: () -> Unit, showFolder: (String) -> Unit, share: (File) -> Unit, askToNotify: () -> Unit) = LocalColors.current.let { c ->
+fun JobScreen(job: Job, leave: () -> Unit, showFolder: (Uri) -> Unit, share: (Uri) -> Unit, askToNotify: () -> Unit) = LocalColors.current.let { c ->
     val context = LocalContext.current
     var at by remember(job) { mutableStateOf(Native.Progress(0, 0, 0, 0, 0, 0.0, "")) }
     var speed by remember(job) { mutableFloatStateOf(0f) }
@@ -129,7 +129,7 @@ fun JobScreen(job: Job, leave: () -> Unit, showFolder: (String) -> Unit, share: 
         while (job.state == JobState.Running) {
             withFrameNanos { }
             // it may be over by now
-            at = runCatching { Native.progress(job.number) }.getOrNull() ?: break
+            at = job.progress() ?: break
             if (at.seconds > 0.2) speed = (at.done / at.seconds).toFloat()
         }
     }
@@ -157,20 +157,21 @@ fun JobScreen(job: Job, leave: () -> Unit, showFolder: (String) -> Unit, share: 
                     Text(at.current.substringAfterLast('/'), color = c.text3, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                 }
                 JobState.Finished -> {
-                    Headline(if (job.kind == JobKind.Test) stringResource(R.string.everything_in_order) else stringResource(job.kind.doneIn, duration(context, stats?.seconds ?: 0.0)))
+                    Headline(if (job.kind == JobKind.Test) stringResource(R.string.everything_in_order) else stringResource(job.kind.doneIn, duration(context, job.seconds)))
                     val (files, all) = filesText(stats?.files ?: 0) to size(stats?.bytes ?: 0)
                     val text = when (job.kind) {
                         JobKind.Test -> stringResource(R.string.tested, files, all)
+                        JobKind.Change, JobKind.Forget -> job.what
                         JobKind.Extract -> stringResource(R.string.extracted_to, files, all, job.folder)
                         JobKind.Create -> {
                             val less = smaller(stats?.bytes ?: 0, job.packed)
                             val sizes = if (less > 0) stringResource(R.string.summary_smaller, files, all, size(job.packed), less) else stringResource(R.string.summary, files, all, size(job.packed))
-                            sizes + "\n" + stringResource(R.string.is_in, "${job.folder}/${job.made?.name}")
+                            sizes + "\n" + stringResource(R.string.is_in, job.folder)
                         }
                     }
                     Text(text, color = c.text2, textAlign = TextAlign.Center, lineHeight = 22.sp)
                     if (stats != null && stats.skippedCount > 0) Column(Modifier.padding(top = 14.dp).heightIn(max = 130.dp).verticalScroll(rememberScrollState())) {
-                        Text(pluralStringResource(if (job.kind == JobKind.Create) R.plurals.left_out else R.plurals.skipped, stats.skippedCount, count(stats.skippedCount)), color = c.warn, fontSize = 13.sp)
+                        Text(pluralStringResource(if (job.kind.furls) R.plurals.left_out else R.plurals.skipped, stats.skippedCount, count(stats.skippedCount)), color = c.warn, fontSize = 13.sp)
                         stats.skipped.forEach { Text(it.second, color = c.text2, fontSize = 13.sp) }
                     }
                 }
@@ -198,7 +199,7 @@ fun JobScreen(job: Job, leave: () -> Unit, showFolder: (String) -> Unit, share: 
                 }
                 job.state == JobState.Finished && job.kind == JobKind.Extract -> {
                     SideButton(stringResource(R.string.done), null, Modifier.weight(0.7f), leave)
-                    MainButton(stringResource(R.string.show_in_folder), Icons.Open, Modifier.weight(1.3f)) { showFolder(job.folder) }
+                    MainButton(stringResource(R.string.show_in_folder), Icons.Open, Modifier.weight(1.3f)) { job.where?.let(showFolder) }
                 }
                 else -> MainButton(stringResource(R.string.done), null, equal, onClick = leave)
             }

@@ -2,6 +2,7 @@ package io.github.nyulb.furl
 
 import android.app.UiModeManager
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
@@ -43,6 +44,19 @@ class Settings(private val context: Context) {
     /** How many of them may work, 0 for all. */
     var threads get() = threadsNow
         set(new) { threadsNow = if (new >= processors) 0 else new; kept.edit().putInt("threads", threadsNow).apply() }
+    private fun placesNow() = kept.getString("places", "")!!.split('\n').filter { it.isNotEmpty() }.map(Uri::parse)
+    private var placeNow by mutableStateOf(Place.of(kept.getString("place", "")!!.ifEmpty { null }?.let(Uri::parse)))
+    /** Where archives go, and what comes out of them. */
+    var place get() = placeNow
+        set(new) {
+            placeNow = new
+            val edit = kept.edit().putString("place", new.tree?.toString().orEmpty())
+            if (new.tree != null) edit.putString("places", (listOf(new.tree) + placesNow().filter { it != new.tree }).take(3).joinToString("\n"))
+            edit.apply()
+        }
+    /** Furl's own, and those chosen last. */
+    val places get() = listOf(Place.of(null)) + placesNow().map(Place::of)
+    fun forgetPlaces() { place = Place.of(null); kept.edit().remove("places").apply() }
     /** Whether there is a list of recent archives. */
     var remember get() = rememberNow
         set(new) { rememberNow = new; kept.edit().putBoolean("remember", new).apply() }

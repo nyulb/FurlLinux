@@ -33,9 +33,9 @@
     <string name="unfurled_in">Kicsomagolva %s alatt</string>
     <string name="everything_in_order">Minden rendben van</string>
     <string name="cancelled">Megszakítva</string>
-    <string name="cancelled_hint">Ami addig elkészült, a Download/%s mappában van.</string>
+    <string name="cancelled_hint">Ami addig elkészült, itt van: %s.</string>
     <string name="failed">Ez nem sikerült</string>
-    <string name="extracted_to">%1$s, %2$s\nitt: Download/%3$s</string>
+    <string name="extracted_to">%1$s, %2$s\nitt: %3$s</string>
     <string name="tested">%1$s, %2$s</string>
     <string name="show_in_folder">Mappa megnyitása</string>
     <string name="speed">sebesség</string>
@@ -52,7 +52,7 @@
     <string name="remove">%s eltávolítása</string>
     <string name="and_more">és még %s</string>
     <string name="name">Név</string>
-    <string name="goes_to">Ide kerül: Download/%s</string>
+    <string name="goes_to">Ide: %s</string>
     <string name="level">Tömörítési szint</string>
     <string name="level_fast">Gyors</string>
     <string name="level_fast_note">A leggyorsabb</string>
@@ -70,7 +70,7 @@
     <string name="hide_password">Jelszó elrejtése</string>
     <string name="furling">%s becsomagolása</string>
     <string name="furled_in">Becsomagolva %s alatt</string>
-    <string name="is_in">itt: Download/%s</string>
+    <string name="is_in">itt: %s</string>
     <string name="share">Megosztás</string>
     <string name="cannot_read_folder">Ez a mappa nem olvasható. Válassz másikat, vagy jelölj ki belőle fájlokat.</string>
     <string name="channel_work">Folyamatban</string>
@@ -111,4 +111,37 @@
     <plurals name="files"><item quantity="one">%s fájl</item><item quantity="other">%s fájl</item></plurals>
     <plurals name="items"><item quantity="one">%s elem</item><item quantity="other">%s elem</item></plurals>
     <plurals name="skipped"><item quantity="one">%s fájlt nem sikerült kicsomagolni:</item><item quantity="other">%s fájlt nem sikerült kicsomagolni:</item></plurals>
+    <string name="other_folder">Másik mappa…</string>
+    <string name="place_gone">Ide most nem lehet menteni: %s. Válassz másik mappát.</string>
+    <string name="add">Hozzáadás</string>
+    <string name="add_files_here">Fájlok hozzáadása</string>
+    <string name="add_folder_here">Mappa hozzáadása</string>
+    <string name="delete">Törlés</string>
+    <string name="changing">%s módosítása</string>
+    <string name="changed_in">Módosítva %s alatt</string>
+    <string name="added">Hozzáadva: %s</string>
+    <string name="deleted">Törölve: %s</string>
+    <string name="replace">Csere</string>
+    <string name="replace_what">Lecseréled? %s</string>
+    <string name="replace_note">Az archívumban ebben a mappában már van ilyen nevű elem.</string>
+    <string name="delete_what">Törlöd az archívumból? %s</string>
+    <string name="delete_note">Az archívumon kívüli fájlok megmaradnak.</string>
+    <string name="no_way_back">Ezt nem lehet visszavonni.</string>
+    <string name="may_stay_as_large">Az archívum ettől nem mindig lesz kisebb, és a törölt tartalom egy része benne maradhat. Ha senki sem láthatja, készíts új archívumot.</string>
+    <string name="earlier_versions_stay">A korábbi változatokban minden megmarad.</string>
+    <string name="change_copy">Másolatot módosítsunk? %s</string>
+    <string name="change_copy_note">Ezt az archívumot a Furl a mostani helyén csak olvashatja. Készíthet róla másolatot a Download/Furl mappában, és azt módosítja. Az eredeti változatlan marad.</string>
+    <string name="make_copy">Másolat készítése</string>
+    <string name="versions">Változatok</string>
+    <string name="version_number">%s. változat</string>
+    <string name="version_added">helyigénye %s</string>
+    <string name="old_version">%1$s. változat, %2$s. Csak a legújabb változat módosítható.</string>
+    <string name="delete_version">Törlöd a(z) %s. változatot?</string>
+    <string name="delete_version_note">Azok a fájlok, amelyek csak ebben vannak meg, elvesznek. A többi változat megmarad. Ezt nem lehet visszavonni.</string>
+    <string name="keep_versions">Korábbi változatok megőrzése</string>
+    <string name="keep_versions_note">Ha később módosítod az archívumot, a régebbi tartalmát is meg tudod nyitni.</string>
+    <string name="cannot_show">Ezt a képet nem lehet megjeleníteni.</string>
+    <string name="other_app">Megnyitás mással</string>
+    <plurals name="versions"><item quantity="one">%s változat</item><item quantity="other">%s változat</item></plurals>
+    <plurals name="versions_take"><item quantity="one">%1$s változat, %2$s</item><item quantity="other">%1$s változat, együtt %2$s</item></plurals>
 </resources>

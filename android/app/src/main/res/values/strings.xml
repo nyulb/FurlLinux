@@ -34,9 +34,9 @@
     <string name="unfurled_in">Unfurled in %s</string>
     <string name="everything_in_order">Everything is in order</string>
     <string name="cancelled">Cancelled</string>
-    <string name="cancelled_hint">What had been unpacked by then is in Download/%s.</string>
+    <string name="cancelled_hint">What had been unpacked by then is in %s.</string>
     <string name="failed">That did not work</string>
-    <string name="extracted_to">%1$s, %2$s\nin Download/%3$s</string>
+    <string name="extracted_to">%1$s, %2$s\nin %3$s</string>
     <string name="tested">%1$s, %2$s</string>
     <string name="show_in_folder">Show in folder</string>
     <string name="speed">speed</string>
@@ -53,7 +53,7 @@
     <string name="remove">Remove %s</string>
     <string name="and_more">and %s more</string>
     <string name="name">Name</string>
-    <string name="goes_to">In Download/%s</string>
+    <string name="goes_to">Goes to %s</string>
     <string name="level">Level</string>
     <string name="level_fast">Fast</string>
     <string name="level_fast_note">Quickest</string>
@@ -71,7 +71,7 @@
     <string name="hide_password">Hide the password</string>
     <string name="furling">Furling %s</string>
     <string name="furled_in">Furled in %s</string>
-    <string name="is_in">in Download/%s</string>
+    <string name="is_in">in %s</string>
     <string name="share">Share</string>
     <string name="cannot_read_folder">This folder cannot be read. Choose another one, or some of its files.</string>
     <string name="channel_work">Progress</string>
@@ -112,4 +112,37 @@
     <plurals name="files"><item quantity="one">%s file</item><item quantity="other">%s files</item></plurals>
     <plurals name="items"><item quantity="one">%s item</item><item quantity="other">%s items</item></plurals>
     <plurals name="skipped"><item quantity="one">%s file could not be unpacked:</item><item quantity="other">%s files could not be unpacked:</item></plurals>
+    <string name="other_folder">Another folder…</string>
+    <string name="place_gone">Nothing can be put into %s at the moment. Choose another folder.</string>
+    <string name="add">Add</string>
+    <string name="add_files_here">Add files</string>
+    <string name="add_folder_here">Add a folder</string>
+    <string name="delete">Delete</string>
+    <string name="changing">Changing %s</string>
+    <string name="changed_in">Changed in %s</string>
+    <string name="added">Added %s</string>
+    <string name="deleted">Deleted %s</string>
+    <string name="replace">Replace</string>
+    <string name="replace_what">Replace %s?</string>
+    <string name="replace_note">The archive already has something with that name in this folder.</string>
+    <string name="delete_what">Delete %s from this archive?</string>
+    <string name="delete_note">Files outside the archive are not touched.</string>
+    <string name="no_way_back">This cannot be undone.</string>
+    <string name="may_stay_as_large">The archive does not always get smaller, and some of what was deleted may still be inside. If nobody is to have it, make a new archive.</string>
+    <string name="earlier_versions_stay">Earlier versions keep what they have.</string>
+    <string name="change_copy">Change a copy of %s?</string>
+    <string name="change_copy_note">Furl may only read this archive where it is. It can put a copy into Download/Furl and change that one. The archive itself stays as it is.</string>
+    <string name="make_copy">Make a copy</string>
+    <string name="versions">Versions</string>
+    <string name="version_number">Version %s</string>
+    <string name="version_added">takes %s</string>
+    <string name="old_version">Version %1$s from %2$s. Only the latest version can be changed.</string>
+    <string name="delete_version">Delete version %s?</string>
+    <string name="delete_version_note">Files that no other version has are gone then. The other versions stay as they are. This cannot be undone.</string>
+    <string name="keep_versions">Keep earlier versions</string>
+    <string name="keep_versions_note">When you change the archive later, you can still open what was in it before.</string>
+    <string name="cannot_show">This picture cannot be shown.</string>
+    <string name="other_app">Open with…</string>
+    <plurals name="versions"><item quantity="one">%s version</item><item quantity="other">%s versions</item></plurals>
+    <plurals name="versions_take"><item quantity="one">%1$s version takes %2$s</item><item quantity="other">%1$s versions take %2$s together</item></plurals>
 </resources>

@@ -1,5 +1,7 @@
 package io.github.nyulb.furl
 
+import java.io.File
+
 /** The order is that of `base/kinds.rs`. */
 enum class Kind { Text, Code, Program, Picture, Media, Other }
 
@@ -13,7 +15,10 @@ class Item(val name: String, val path: String, val index: Int?, val kind: Kind?,
 
 class Stripe(val kind: Kind, val share: Float)
 
-class Archive(val source: String, val name: String, val about: Native.Opened, val entries: List<Entry>, private val whenClosed: () -> Unit) {
+/** `path` is where it is on the disk, if we have found out. */
+class Archive(val source: String, val name: String, val about: Native.Opened, val entries: List<Entry>, val password: String, val path: File?, private val whenClosed: () -> Unit) {
+    /** Only the latest version can be changed. */
+    val isLatest get() = about.versions.isEmpty() || about.versions.last().number == about.version
     val stripes: List<Stripe> = stripesOf(entries.mapNotNull { e -> e.kind?.let { it to e.size } })
     /** Bytes by kind, each of all of them. */
     val shares: List<Stripe> = LongArray(Kind.entries.size).let { sums ->
@@ -30,6 +35,12 @@ class Archive(val source: String, val name: String, val about: Native.Opened, va
         Native.close(about.handle)
         whenClosed()
     }
+    /** Before it is changed: what the system has given us for it holds on to the file as well. The engine closes its own side when it begins. */
+    @Synchronized fun letGo() {
+        closed = true
+        whenClosed()
+    }
+    fun hasFolder(path: String) = path.isEmpty() || entries.any { it.path.startsWith(path) && (it.path.getOrNull(path.length) == '/' || (it.path.length == path.length && it.kind == null)) }
 
     private class Sum(var index: Int?, var size: Long = 0, var files: Int = 0)
     /** What lies in this folder, folders first. `folder` is empty for the top. */

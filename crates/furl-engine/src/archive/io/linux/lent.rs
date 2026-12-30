@@ -83,7 +83,10 @@ pub fn name_of_lent(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CreateOptions, Errc, Input, Level, NO_PROGRESS, StopToken, create, open as open_archive};
+    use crate::{
+        CreateOptions, Errc, Input, Level, NO_PROGRESS, StopToken, UpdateRequest, create, open as open_archive,
+        open_version, snapshot, update,
+    };
 
     /// Files that are as large as was said, larger, smaller, empty and not to be had: whatever is packed comes out as it was, and nobody hears of a file that is not there.
     #[test]
@@ -132,6 +135,37 @@ mod tests {
                 }
             }
             assert!(a.entries().iter().any(|e| e.path == "top/as said.txt"));
+        }
+        // the same files go into an archive that is there already, whether it keeps versions or not
+        let (stop, options) = (StopToken::new(), CreateOptions::default());
+        for keeps in [false, true] {
+            let target = place.join(if keeps { "kept.furl" } else { "plain.furl" });
+            let make = if keeps { snapshot } else { create };
+            let stats = make(&target, &inputs, &options, NO_PROGRESS, &stop).unwrap();
+            let left_out: Vec<_> = stats.skipped.iter().filter_map(|s| name_of_lent(&s.path)).collect();
+            assert!(left_out.contains(&PathBuf::from("top/gone.txt")), "{left_out:?}");
+            let again = |i: usize, name: &str| Input { source: lending.path(i, all[i].0), archive_path: name.into() };
+            // one is new, one takes the place of another, one is not to be had, and two go
+            let request = UpdateRequest {
+                add: vec![again(1, "new/said.txt"), again(1, "top/nothing.txt"), again(5, "new/gone.txt")],
+                remove: vec!["top/as said.txt".into(), "nowhere".into()],
+                comment: None,
+            };
+            let stats = update(&target, &request, &options, NO_PROGRESS, &stop).unwrap();
+            let left_out: Vec<_> = stats.skipped.iter().filter_map(|s| name_of_lent(&s.path)).collect();
+            assert_eq!(left_out, [PathBuf::from("top/gone.txt")]);
+            let a = open_archive(&target, "", &stop).unwrap();
+            let find = |name: &str| a.entries().iter().position(|e| e.path == name).map(|e| e as u32);
+            for name in ["new/said.txt", "top/nothing.txt"] {
+                assert!(a.read(find(name).unwrap(), u64::MAX).unwrap() == content(1, all[1].1), "{name}, {keeps}");
+            }
+            assert!(find("top/as said.txt").is_none() && find("new/gone.txt").is_none() && find("top").is_some());
+            assert_eq!(a.info().versions.len(), if keeps { 2 } else { 0 });
+            if keeps {
+                let first = open_version(&target, "", 1, &stop).unwrap();
+                let e = first.entries().iter().position(|e| e.path == "top/as said.txt").unwrap();
+                assert!(first.read(e as u32, u64::MAX).unwrap() == content(1, all[1].1), "earlier versions stay");
+            }
         }
         let path = lending.path(1, "x");
         assert!(facts(&path).is_some());
