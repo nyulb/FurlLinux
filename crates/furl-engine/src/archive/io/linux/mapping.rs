@@ -18,10 +18,10 @@ use crate::base::disk::with_disk;
 use crate::base::heap;
 use crate::base::{SLACK, trace};
 
-/// On x86-64 always 4 KB, but Linux for ARM64 can be made with pages of 16 or 64 KB. A view has to begin with one.
+/// On a PC with Linux always 4 KB, but Linux for ARM64 can be made with pages of 16 or 64 KB, and so can Android. A view has to begin with one.
 fn page() -> u64 {
     static SIZE: OnceLock<u64> = OnceLock::new();
-    if cfg!(target_arch = "x86_64") {
+    if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
         return 4096;
     }
     *SIZE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64)

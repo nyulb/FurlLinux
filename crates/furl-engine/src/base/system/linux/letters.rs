@@ -5,7 +5,12 @@ use std::ffi::CString;
 use std::io;
 use std::sync::Once;
 
-use libc::{iconv, iconv_close, iconv_open, iconv_t, localtime_r, mktime, time_t, tm};
+#[cfg(target_os = "linux")]
+use libc::{iconv, iconv_close, iconv_open, iconv_t};
+use libc::{localtime_r, mktime, time_t, tm};
+
+#[cfg(target_os = "android")]
+use super::android::{iconv, iconv_close, iconv_open, iconv_t};
 
 // The upper halves of the two sets that are needed most. A small system does not have even these.
 const OF_DOS: &str = "\

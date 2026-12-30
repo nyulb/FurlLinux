@@ -8,12 +8,12 @@
 //! - `library`: functions of libraries that are only loaded when somebody needs them
 //! - `crypto`: random numbers and ciphers
 //! - `letters`: old character sets, messages, and local time
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::*;
 #[cfg(windows)]
 pub use windows::*;

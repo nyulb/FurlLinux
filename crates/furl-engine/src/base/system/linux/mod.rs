@@ -1,4 +1,6 @@
-//! Linux with glibc, from version 2.17 on.
+//! Linux with glibc, from version 2.17 on, and Android from version 9 on.
+#[cfg(target_os = "android")]
+mod android;
 pub mod crypto;
 mod disk;
 mod letters;

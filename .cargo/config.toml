@@ -25,6 +25,12 @@ rustflags = [
 [target.aarch64-unknown-linux-gnu]
 rustflags = ["-C", "target-feature=+crc"]
 
+# Android; build-android.sh knows where the linker is. The one for x86-64 is for the emulator.
+[target.aarch64-linux-android]
+rustflags = ["-C", "target-feature=+crc"]
+[target.x86_64-linux-android]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
 [alias]
 sizes = ["build", "-q", "--profile", "sizes", "--config", "target.x86_64-pc-windows-msvc.linker='rust-lld'"]
 # The very program that tools/fuzz.py builds: some of the contents come from it, so another one would not find the same mistakes.

@@ -1,0 +1,137 @@
+package io.github.nyulb.furl
+
+import android.content.Context
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedSecureTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import java.text.NumberFormat
+
+/** 105.6 MB, counted like in the app for the PC. */
+fun size(bytes: Long): String {
+    var x = bytes.toDouble()
+    var unit = 0
+    while (x >= 999.95 && unit < 5) { x /= 1024; unit += 1 }
+    val digits = if (unit == 0) 0 else if (x >= 99.95) 0 else 1
+    return number(x, digits) + "\u00a0" + listOf("B", "KB", "MB", "GB", "TB", "PB")[unit]
+}
+fun number(x: Double, digits: Int): String =
+    NumberFormat.getInstance().apply { minimumFractionDigits = digits; maximumFractionDigits = digits }.format(x)
+fun count(n: Int): String = NumberFormat.getIntegerInstance().format(n)
+@Composable fun filesText(n: Int) = pluralStringResource(R.plurals.files, n, count(n))
+/** 1.3 s, 0:42, 1:02:03 */
+fun duration(context: Context, seconds: Double) = when {
+    seconds < 60 -> context.getString(R.string.seconds, number(seconds, if (seconds < 10) 1 else 0))
+    else -> clock(seconds)
+}
+fun clock(seconds: Double): String {
+    val s = seconds.toLong()
+    return if (s < 3600) "%d:%02d".format(s / 60, s % 60) else "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60)
+}
+
+private val shape = RoundedCornerShape(12.dp)
+@Composable
+fun MainButton(text: String, icon: ImageVector?, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) =
+    Button(onClick, modifier.heightIn(min = 52.dp), enabled, shape = shape, contentPadding = PaddingValues(12.dp, 8.dp), colors = ButtonDefaults.buttonColors(LocalColors.current.accent, LocalColors.current.onAccent)) { Label(text, icon) }
+@Composable
+fun SideButton(text: String, icon: ImageVector?, modifier: Modifier = Modifier, onClick: () -> Unit) = LocalColors.current.let { c ->
+    OutlinedButton(onClick, modifier.heightIn(min = 52.dp), shape = shape, contentPadding = PaddingValues(12.dp, 8.dp), border = BorderStroke(1.dp, c.line), colors = ButtonDefaults.outlinedButtonColors(c.surface2, c.text1)) { Label(text, icon) }
+}
+@Composable
+private fun RowScope.Label(text: String, icon: ImageVector?) {
+    // large letters need the room
+    if (icon != null && LocalDensity.current.fontScale < 1.2f) {
+        Icon(icon, null, Modifier.size(20.dp))
+        Spacer(Modifier.width(8.dp))
+    }
+    Text(text, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+}
+
+@Composable
+fun MessageDialog(text: String, close: () -> Unit) = AlertDialog(
+    close, confirmButton = { TextButton(close) { Text(stringResource(R.string.ok)) } }, text = { Text(text) }, containerColor = LocalColors.current.surface1,
+)
+
+@Composable
+fun PasswordDialog(question: Question, close: () -> Unit, open: (String) -> Unit) {
+    val field = remember(question) { TextFieldState() }
+    val focus = remember { FocusRequester() }
+    val go = { if (field.text.isNotEmpty()) open(field.text.toString()) }
+    AlertDialog(
+        close,
+        confirmButton = { TextButton(go, enabled = field.text.isNotEmpty()) { Text(stringResource(R.string.open)) } },
+        dismissButton = { TextButton(close) { Text(stringResource(R.string.cancel)) } },
+        icon = { Icon(Icons.Lock, null) },
+        title = { Text(stringResource(R.string.protected_name, question.name), maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column {
+                OutlinedSecureTextField(
+                    field, Modifier.fillMaxWidth().focusRequester(focus), label = { Text(stringResource(R.string.password)) }, isError = question.wrong,
+                    supportingText = if (question.wrong) ({ Text(stringResource(R.string.wrong_password)) }) else null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done), onKeyboardAction = { go() },
+                )
+            }
+        },
+        containerColor = LocalColors.current.surface1,
+    )
+    LaunchedEffect(question) { focus.requestFocus() }
+}
+
+/** One above the other, or side by side on a phone that lies on its side. */
+@Composable
+fun TwoParts(first: @Composable (Modifier) -> Unit, second: @Composable ColumnScope.() -> Unit) = BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+    if (maxHeight >= 480.dp) Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        first(Modifier.fillMaxWidth().weight(1f))
+        second()
+    } else Row(verticalAlignment = Alignment.CenterVertically) {
+        first(Modifier.weight(1f).fillMaxHeight())
+        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, content = second)
+    }
+}
+
+/** Nothing moves for people who have switched that off. */
+@Composable
+fun motion(): Boolean {
+    val context = LocalContext.current
+    return remember { android.provider.Settings.Global.getFloat(context.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0 }
+}

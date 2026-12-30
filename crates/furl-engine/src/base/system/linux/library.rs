@@ -5,7 +5,12 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use libc::{CODESET, LC_CTYPE, RTLD_LOCAL, RTLD_NOW, dlopen, dlsym, free, malloc, nl_langinfo, setlocale};
+#[cfg(target_os = "linux")]
+use libc::{CODESET, nl_langinfo};
+use libc::{LC_CTYPE, RTLD_LOCAL, RTLD_NOW, dlopen, dlsym, free, malloc, setlocale};
+
+#[cfg(target_os = "android")]
+use super::android::{CODESET, nl_langinfo};
 
 /// Linux never looks there.
 pub fn load_nothing_from_current_folder() {}

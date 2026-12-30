@@ -120,6 +120,19 @@ OR SOFTWARE.
 Except as contained in this notice, the name of a copyright holder shall not be used in advertising or otherwise to promote
 the sale, use or other dealings in these Data Files or Software without prior written authorization of the copyright holder.
 
+## The app for Android
+
+Its engine, `libfurl_android.so`, is built from the same crates as `furl` for Linux, libc in version 0.2.192, and from the standard library of Rust. It contains the unwinder and the runtime library of LLVM, licensed under
+Apache-2.0 WITH LLVM-exception, from the Android NDK. The rest is built from these libraries, each under the Apache License, Version 2.0, whose text is in `android/licences/Apache-2.0.txt` and in the app:
+
+| Library | Copyright | Source |
+|---|---|---|
+| AndroidX with Jetpack Compose and Material 3 | Copyright (C) The Android Open Source Project | <https://github.com/androidx/androidx> |
+| Kotlin's standard library 2.4.21, annotations 23.0.0 | Copyright 2010-2026 JetBrains s.r.o. and Kotlin Programming Language contributors | <https://github.com/JetBrains/kotlin> |
+| kotlinx.coroutines 1.9.0, kotlinx.serialization 1.7.3 | Copyright 2016-2026 JetBrains s.r.o. and contributors | <https://github.com/Kotlin> |
+| ListenableFuture 1.0 | Copyright (C) 2007 The Guava Authors | <https://github.com/google/guava> |
+| JSpecify 1.0.0 | Copyright 2018-2022 The JSpecify Authors | <https://github.com/jspecify/jspecify> |
+
 ## Anything else
 
 The C runtime library of Microsoft Visual C++ is linked into the programs for Windows. The one for Linux contains no library of the system: it loads that

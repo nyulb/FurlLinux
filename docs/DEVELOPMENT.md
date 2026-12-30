@@ -93,6 +93,24 @@ cargo check -p furl-engine -p furl-cli -p furl-tests --features furl-tests/fuzz 
 tells within seconds whether it still compiles. The kernels are written in the instructions of x86-64. On ARM64 the same names stand for code of our own (`base/simd`), and the feature `portable` takes that on x86-64, too:
 `python tools/suite.py --features furl-engine/portable` runs all tests with it, which takes a quarter of an hour. Whoever changes `base/simd` does that. WSL shares the processors with Windows, so `tools/benchlock.py` is for `wsl.exe` as well.
 
+### Android
+
+The engine and `furl` run on Android from version 9 on, and `android/` is the app. What Linux needs of the system serves Android as well (`base/system/linux`, `archive/io/linux`), and `android.rs` declares what the crate `libc` leaves out.
+`./build-android.sh` builds `furl` for phones (ARM64), `./build-android.sh x86_64` that for the emulator, and `./build-android.sh x86_64 test --profile sizes --no-run -p furl-engine -p furl-cli -p furl-tests` the tests, which `adb push` takes to
+`/data/local/tmp`. A shell there may do more than an app: apps have a list of system calls, and may start programs only from the folder of their package's libraries. So whoever changes something about files or threads tries it from inside a package, too.
+Only `.furl` is meant to work so far: the libraries for other archives are not there, and Android's C library knows no old character sets.
+
+The app is written in Kotlin with Jetpack Compose. `gradle :app:assembleRelease` in `android/` makes the package for phones, signed with the key of the PC that makes it, and `:app:assembleDebug` one that also runs in the emulator; `ANDROID_HOME` says where the SDK is.
+Gradle has `cargo` build the engine. `crates/furl-android` is the way from one to the other: a single function that takes and gives bytes, whose other side is `Native.kt`. Colours, the kinds of files, the stripes and the roll are those of the app for the PC;
+`Look.kt`, `Archive.kt` and `Roll.kt` follow `theme.rs`, `archive_model.rs` and `roll.rs`, so whoever changes one looks at the other. An archive comes as an open file, `/proc/self/fd/12`, for an app may not open it by its name.
+Files that are to be packed are lent (`archive/io/linux/lent.rs`): the app says what they are called, and opens each of them when the engine gets to it, on threads that wait for that. Groups are smaller than on a PC, by the memory there is (`fit_into_memory`), so an archive made on a phone is
+another one than that from a PC, and a little larger. What takes a while goes on in a service with a notification, `WorkService.kt`.
+Files that the picker or another app has lent to the window can only be read while that is there. So the service gets them as well, and folders are kept until the app starts anew: without that, files were left out when somebody wiped the app away while it packed.
+Whoever changes something there tries just that, with files that are opened late (`adb shell am stack remove` with the number of the task).
+Android has no list of kinds of files that an app could add to, neither for a name nor for an icon. The manifest offers the app for whatever is called `.furl`, and for all streams of bytes, since most file managers call it that; what is something else is refused with a sentence.
+The search is that of the app for the PC (`Query.kt`, `names.rs`), and so are the settings, as far as they mean something on a phone. The licences on the page about Furl are `LICENSE`, `THIRD-PARTY-NOTICES.md` and `android/licences`; a new library belongs into the second.
+The emulator's translator for ARM64 programs knows no `F_OFD_SETLK` and crashes now and then when a program ends: believe its x86-64 side.
+
 ### Looking for a crash
 
 What crashes only under `cdb` is no mistake of Furl: it mixes up AVX registers of new threads (docs/RESEARCH.md, "Looking for mistakes"). Look for it without a debugger, with `--guard`.

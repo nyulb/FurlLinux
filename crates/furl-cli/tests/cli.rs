@@ -31,7 +31,7 @@ extern "C" fn say_that_it_runs() {
 }
 #[used]
 #[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
-#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(any(target_os = "linux", target_os = "android"), unsafe(link_section = ".init_array"))]
 static FIRST: extern "C" fn() = say_that_it_runs;
 
 /// libarchive can be told to start programs for what it cannot do itself, and does so without being told if it was built without a filter: any program
@@ -552,7 +552,7 @@ fn nobody_puts_words_into_furls_mouth() {
 }
 
 /// Who may do what with new files is up to whoever extracts them (`umask`), and an archive cannot give anybody more. What stands for a device is said, and not made.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn what_linux_makes() {
     use std::os::unix::fs::MetadataExt;
@@ -608,7 +608,7 @@ fn what_linux_makes() {
 }
 
 /// What is in /proc has no size and is on no disk. It never passes for empty files, and nobody has to keep all versions because of it, unless there was something real.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn what_linux_makes_up() {
     let s = Scratch::new("cli-proc");
@@ -668,10 +668,10 @@ fn at_a_terminal() {
     for typed in ["", "Käfer"] {
         let mut t = ask(&["x", "locked.furl", "-o", "never"]);
         t.press(typed);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         assert!(!t.shows_keys(), "what somebody types can be seen");
         t.interrupt();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             t.wait_for("no such text, so this waits for the end");
             assert!(t.shows_keys(), "the terminal does not show any more what somebody types");
@@ -695,7 +695,7 @@ fn at_a_terminal() {
         }
     });
     // Before that, while it still begins. Until it has said how it wants to hear of Ctrl+C the system ends it.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     for i in 0..60 {
         let mut t = Terminal::start(exe, &["x", "locked.furl", "-o", "never"], s.path());
         std::thread::sleep(std::time::Duration::from_micros(100 * i));
@@ -709,7 +709,7 @@ fn at_a_terminal() {
         (0..12).map(|i| (format!("{i}.bin"), content.make(Kind::Code, 30_000_000))).collect();
     new.iter().for_each(|(name, data)| save(s.join("big").join(name), data));
     assert_eq!(run(&["a", "big.furl", "big", "-1"]).0, 0);
-    let ways = if cfg!(target_os = "linux") { 2 } else { 1 };
+    let ways = if cfg!(any(target_os = "linux", target_os = "android")) { 2 } else { 1 };
     for way in 0..ways {
         let mut cancelled = 0;
         for _ in 0..30 {
@@ -723,7 +723,7 @@ fn at_a_terminal() {
             // as soon as there is something of the new ones
             while std::fs::read_dir(to.join("big")).unwrap().count() == new.len() && t.is_running() {}
             for _ in 0..3 {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 if way == 1 {
                     t.terminate();
                     continue;
@@ -733,7 +733,7 @@ fn at_a_terminal() {
             let (code, screen) = t.end();
             assert!(code == 130 || code == 0, "way {way}: {code}, {screen:?}");
             // How far it is only grows. The terminal of Windows only passes on what has changed, so nobody can tell there.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 let share = |x: &str| x.split_once('%')?.0.trim().parse::<f64>().ok();
                 let told: Vec<f64> = screen.split('\r').filter_map(share).collect();

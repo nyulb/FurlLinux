@@ -57,12 +57,12 @@ impl Terminal {
         self.press("\x03");
     }
     /// Whether it shows what somebody types. Only Linux tells.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn shows_keys(&self) -> bool {
         system::shows_keys(&self.keyboard)
     }
     /// Another program wants it to end.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn terminate(&self) {
         self.program.terminate();
     }
@@ -190,7 +190,7 @@ mod system {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod system {
     use super::*;
     use std::cell::RefCell;

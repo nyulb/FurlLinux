@@ -3387,7 +3387,7 @@ fn only_one_holds_an_archive() {
         pretend(disk);
         let path = s.join(format!("{disk:?}.furl"));
         save(&path, "old");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();
         for round in 0..3 {
             let what = format!("{disk:?}, round {round}");

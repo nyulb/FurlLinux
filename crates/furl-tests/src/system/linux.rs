@@ -155,9 +155,14 @@ unsafe fn this_program() -> Program {
     unsafe extern "C" fn first(info: *mut libc::dl_phdr_info, _: libc::size_t, out: *mut c_void) -> c_int {
         let (info, out) = (&*info, &mut *out.cast::<Program>());
         let heads = std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum.into());
+        // glibc begins with the program, Android with something of its own
+        let here = (first as *const () as u64).wrapping_sub(info.dlpi_addr);
+        if !heads.iter().any(|h| h.p_type == libc::PT_LOAD && (h.p_vaddr..h.p_vaddr + h.p_memsz).contains(&here)) {
+            return 0;
+        }
         let dynamic = heads.iter().find(|h| h.p_type == libc::PT_DYNAMIC).expect("this is no static program");
         *out = Program { base: info.dlpi_addr as usize, tables: (info.dlpi_addr + dynamic.p_vaddr) as *const _ };
-        1 // the others are libraries
+        1
     }
     let mut p = Program { base: 0, tables: null() };
     libc::dl_iterate_phdr(Some(first), (&raw mut p).cast());
@@ -170,7 +175,9 @@ unsafe fn each_place(name: &str, mut f: impl FnMut(*mut *const c_void)) {
         let mut t = p.tables;
         while (*t)[0] != 0 {
             if (*t)[0] == wanted {
-                return (*t)[1] as usize;
+                // glibc has made addresses of what the file says, Android's loader leaves it as it is; the other two are sizes
+                let is_place = cfg!(target_os = "android") && !matches!(wanted, 2 | 8);
+                return (*t)[1] as usize + if is_place { p.base } else { 0 };
             }
             t = t.add(1);
         }
@@ -217,15 +224,16 @@ unsafe extern "C" fn next(folder: *mut libc::DIR) -> *mut libc::dirent64 {
     let there = NEXT.get().unwrap()(folder);
     if !there.is_null() && super::breaks_off_at(OsStr::from_bytes(CStr::from_ptr((*there).d_name.as_ptr()).to_bytes()))
     {
-        *libc::__errno_location() = libc::EIO;
+        *errno() = libc::EIO;
         return null_mut();
     }
     there
 }
 pub(super) fn watch_listings() {
     NEXT.get_or_init(|| unsafe {
-        let there = original("readdir64").expect("folders are listed in another way");
-        redirect("readdir64", next as *const c_void);
+        let name = if cfg!(target_os = "android") { "readdir" } else { "readdir64" };
+        let there = original(name).expect("folders are listed in another way");
+        redirect(name, next as *const c_void);
         there
     });
 }
@@ -235,3 +243,8 @@ pub fn open_below(folder: &Path) -> Vec<OsString> {
     let all = fs::read_dir("/proc/self/fd").unwrap().filter_map(|x| fs::read_link(x.ok()?.path()).ok());
     all.filter(|x| x.starts_with(&folder)).map(PathBuf::into_os_string).collect()
 }
+
+#[cfg(target_os = "android")]
+use libc::__errno as errno;
+#[cfg(target_os = "linux")]
+use libc::__errno_location as errno;

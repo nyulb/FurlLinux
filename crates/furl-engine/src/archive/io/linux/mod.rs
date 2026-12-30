@@ -1,5 +1,7 @@
 //! Files and folders of Linux: positional reads and writes from many threads, links, modes, times.
 mod claim;
+#[cfg(any(target_os = "android", test))]
+mod lent;
 mod mapping;
 mod names;
 
@@ -18,6 +20,8 @@ use std::time::SystemTime;
 use libc::*;
 
 pub use claim::{Claim, Turn};
+#[cfg(any(target_os = "android", test))]
+pub use lent::{Lending, Lent, name_of_lent};
 pub use mapping::{Mapping, View, load_soon};
 pub use names::{
     CASE_MATTERS, Name, archive_name, disk_name, key_of, key_of_path, name_for, name_for_others, name_from_outside,
@@ -58,6 +62,8 @@ pub fn classify(e: u32) -> Errc {
 }
 /// Of the last call of a function of the system by this thread.
 pub fn last_code() -> u32 {
+    #[cfg(target_os = "android")]
+    use libc::__errno as __errno_location;
     unsafe { *__errno_location() as u32 }
 }
 /// The same as an error that concerns this path.
@@ -111,8 +117,31 @@ impl File {
         let file = again(|| unsafe { open(name.as_ptr(), flags | O_CLOEXEC | O_NOCTTY, 0o666) });
         if file < 0 { Err(last_code()) } else { Ok(unsafe { OwnedFd::from_raw_fd(file) }) }
     }
+    /// /proc/self/fd/12: apps get files of others already open, and may not open them once more by what is there.
+    #[cfg(target_os = "android")]
+    fn given(path: &Path) -> Option<Self> {
+        let number = path.to_str()?.strip_prefix("/proc/self/fd/")?.parse::<c_int>().ok()?;
+        let file = unsafe { libc::fcntl(number, libc::F_DUPFD_CLOEXEC, 3) };
+        let file = (file >= 0).then(|| unsafe { OwnedFd::from_raw_fd(file) })?;
+        let file = Self { file: Ok(file), path: path.to_path_buf(), ours: false, claim: None };
+        (file.facts().ok()?.st_mode & S_IFMT == S_IFREG).then_some(file)
+    }
     /// What is there already. Something that is no file, like a pipe, is not waited for.
     fn open_there(path: &Path, access: c_int) -> Result<Self> {
+        #[cfg(target_os = "android")]
+        if access == O_RDONLY
+            && let Some(file) = Self::given(path)
+        {
+            return Ok(file);
+        }
+        #[cfg(any(target_os = "android", test))]
+        if access == O_RDONLY
+            && let Some(file) = lent::open(path)
+        {
+            let file = file.ok_or_else(|| error_of(EACCES as u32, path))?;
+            let file = Self { file: Ok(file), path: path.to_path_buf(), ours: false, claim: None };
+            return if file.facts()?.st_mode & S_IFMT == S_IFREG { Ok(file) } else { Err(no_file(path)) };
+        }
         let file = Self::open_with(&name_for(path), access | O_NONBLOCK).map_err(|e| error_of(e, path))?;
         let file = Self { file: Ok(file), path: path.to_path_buf(), ours: false, claim: None };
         if file.facts()?.st_mode & S_IFMT == S_IFREG { Ok(file) } else { Err(no_file(path)) }
@@ -507,6 +536,10 @@ fn facts(m: &fs::Metadata) -> Option<Facts> {
 }
 /// Of a file or folder, or of what a link leads to. If that is nothing, there is only the link.
 pub fn facts_of(path: &Path) -> Result<Facts> {
+    #[cfg(any(target_os = "android", test))]
+    if let Some(facts) = lent::facts(path) {
+        return Ok(facts);
+    }
     let leads_nowhere = |e: &std::io::Error| matches!(e.raw_os_error(), Some(ENOENT | ELOOP));
     let there = fs::metadata(path);
     let there = there.or_else(|e| if leads_nowhere(&e) { fs::symlink_metadata(path).map_err(|_| e) } else { Err(e) });

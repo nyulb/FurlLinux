@@ -559,6 +559,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "furl-android"
+version = "1.6.1"
+dependencies = [
+ "furl-engine",
+]
+
+[[package]]
 name = "furl-app"
 version = "1.6.1"
 dependencies = [
