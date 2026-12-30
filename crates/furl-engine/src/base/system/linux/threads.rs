@@ -36,3 +36,8 @@ impl ThreadClock {
         1e6
     }
 }
+
+/// Nothing has to be made for that here.
+pub fn can_unwind() -> bool {
+    true
+}

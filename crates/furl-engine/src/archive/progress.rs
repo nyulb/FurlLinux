@@ -15,6 +15,8 @@ pub struct Status {
     /// see are about their files.
     pub bytes_opened: AtomicU64,
     pub bytes_packed: AtomicU64,
+    /// What has really been read of new files for archives of other kinds. They may have changed since they were listed.
+    pub bytes_read: AtomicU64,
     pub files_total: AtomicU32,
     pub files_done: AtomicU32,
     /// The most that has been reported: it never becomes less.
@@ -35,6 +37,7 @@ impl Status {
             bytes_opened: AtomicU64::new(0),
             seen: AtomicU64::new(0),
             bytes_packed: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
             files_total: AtomicU32::new(0),
             files_done: AtomicU32::new(0),
             phase: Mutex::new(phase),

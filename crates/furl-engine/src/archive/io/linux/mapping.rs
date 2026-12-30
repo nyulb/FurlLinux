@@ -4,6 +4,7 @@
 use core::ffi::c_void;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use libc::{
     ENOSPC, MADV_WILLNEED, MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, c_int, fallocate, fstatfs, madvise, mmap,
@@ -17,7 +18,14 @@ use crate::base::disk::with_disk;
 use crate::base::heap;
 use crate::base::{SLACK, trace};
 
-const PAGE: u64 = 4096;
+/// On x86-64 always 4 KB, but Linux for ARM64 can be made with pages of 16 or 64 KB. A view has to begin with one.
+fn page() -> u64 {
+    static SIZE: OnceLock<u64> = OnceLock::new();
+    if cfg!(target_arch = "x86_64") {
+        return 4096;
+    }
+    *SIZE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64)
+}
 
 /// How many bytes are free on the disk, if mapping the file is a good idea. File systems on other computers and those that ordinary programs run (FUSE), among them
 /// the disks of Windows as WSL shows them, get it wrong or are slow. So only those that are known to do it well count.
@@ -70,7 +78,7 @@ impl Mapping {
             let e = super::last_code();
             return if e == ENOSPC as u32 { Err(super::error_of(e, file.path())) } else { Ok(None) };
         }
-        let base = offset / PAGE * PAGE;
+        let base = offset / page() * page();
         let bytes = (offset + size - base) as usize;
         let access = PROT_READ | PROT_WRITE;
         let view = unsafe { mmap(null_mut(), bytes, access, MAP_SHARED, file.raw(), base as i64) };
@@ -149,13 +157,13 @@ impl View {
     pub fn of(file: &File, offset: u64, size: u64) -> Option<Self> {
         // the rest of the last page is there to be read as well
         let end = file.size().ok()?;
-        let readable = end.next_multiple_of(PAGE);
+        let readable = end.next_multiple_of(page());
         if size == 0 || offset + size > end || offset + size + SLACK as u64 > readable || can_map(file.raw()).is_none()
         {
             return None;
         }
         let _span = trace::span("(map)");
-        let base = offset / PAGE * PAGE;
+        let base = offset / page() * page();
         let bytes = ((offset + size + SLACK as u64).min(end) - base) as usize;
         let view = unsafe { mmap(null_mut(), bytes, PROT_READ, MAP_SHARED, file.raw(), base as i64) };
         if view == MAP_FAILED {
@@ -183,7 +191,7 @@ impl Drop for View {
 
 /// Asks the system to load a stretch of a view in big pieces, which is quicker than page by page.
 pub fn load_soon(data: *const u8, size: usize) {
-    let first = data as usize / PAGE as usize * PAGE as usize;
+    let first = data as usize / page() as usize * page() as usize;
     let bytes = data as usize + size - first;
     unsafe { madvise(first as *mut c_void, bytes, MADV_WILLNEED) };
 }

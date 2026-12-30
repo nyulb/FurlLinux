@@ -2,6 +2,8 @@
 //! archives than the one of Windows, and what that one cannot do with 7z and RAR: passwords, several volumes, rare
 //! methods.
 //!
+//! It also packs, for systems whose own library knows nothing but DEFLATE.
+//!
 //! Its interfaces look like COM but need none of it: a pointer to a table of functions comes first in every object.
 use core::ffi::c_void;
 use core::ptr::null_mut;
@@ -12,9 +14,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use super::Receiver;
 use super::library::{KIND_MASK, LINK, wide_at};
 use super::volumes::Volumes;
-use crate::archive::attributes::{HAS_MODE, REPARSE_POINT};
-use crate::archive::io::{File, HAS_LINKS, HAS_MODES};
-use crate::base::heap;
+use crate::archive::attributes::{A_FILE, A_FOLDER, A_LINK, HAS_MODE, REPARSE_POINT, is_device};
+use crate::archive::io::{File, HAS_LINKS, HAS_MODES, Readable};
+use crate::base::heap::{self, Roomy};
 use crate::base::pool::{attempt, lock};
 use crate::base::system::{self, OwnedTexts, Wide};
 use crate::base::{Fault, Res};
@@ -25,6 +27,7 @@ use crate::{Errc, Error, StopToken};
 type Status = i32;
 const S_OK: Status = 0;
 const S_FALSE: Status = 1;
+const E_NOTIMPL: Status = 0x8000_4001u32 as i32;
 const E_NOINTERFACE: Status = 0x8000_4002u32 as i32;
 const E_ABORT: Status = 0x8000_4004u32 as i32;
 const E_OUTOFMEMORY: Status = 0x8007_000eu32 as i32;
@@ -49,14 +52,24 @@ const fn interface_id(group: u8, number: u8) -> Guid {
 const fn format_id(number: u8) -> Guid {
     id([0x10, 0, 0, 1, 0x10, number, 0, 0])
 }
+/// The coder that packs with one of the methods that 7z archives know, by its number there.
+const fn packs_with(method: u64) -> Guid {
+    Guid { data1: 0x2317_0f69, data2: 0x40c1, data3: 0x2791, data4: method.to_le_bytes() }
+}
 const SEQUENTIAL_IN: Guid = interface_id(3, 1);
 const SEQUENTIAL_OUT: Guid = interface_id(3, 2);
 const IN: Guid = interface_id(3, 3);
+const CODER: Guid = interface_id(4, 5);
+const SET_PROPERTIES: Guid = interface_id(4, 0x20);
+const SET_DECODER: Guid = interface_id(4, 0x22);
+const CODECS: Guid = interface_id(4, 0x60);
+const TAKES_CODECS: Guid = interface_id(4, 0x61);
 const ASK_PASSWORD: Guid = interface_id(5, 0x10);
 const OPEN_CALLBACK: Guid = interface_id(6, 0x10);
 const EXTRACT_CALLBACK: Guid = interface_id(6, 0x20);
 const OTHER_VOLUMES: Guid = interface_id(6, 0x30);
 const IN_ARCHIVE: Guid = interface_id(6, 0x60);
+const OPENS_STREAM: Guid = interface_id(6, 0x61);
 const UNKNOWN: Guid = Guid { data1: 0, data2: 0, data3: 0, data4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
 
 type This = *mut c_void;
@@ -72,6 +85,45 @@ struct InTable {
     unknown: Unknown,
     read: unsafe extern "system" fn(This, *mut u8, u32, *mut u32) -> Status,
     seek: unsafe extern "system" fn(This, i64, u32, *mut u64) -> Status,
+}
+#[repr(C)]
+struct SequentialInTable {
+    unknown: Unknown,
+    read: unsafe extern "system" fn(This, *mut u8, u32, *mut u32) -> Status,
+}
+#[repr(C)]
+struct CoderTable {
+    unknown: Unknown,
+    code: unsafe extern "system" fn(This, This, This, *const u64, *const u64, This) -> Status,
+}
+#[repr(C)]
+struct ProgressTable {
+    unknown: Unknown,
+    ratio: unsafe extern "system" fn(This, *const u64, *const u64) -> Status,
+}
+#[repr(C)]
+struct PropertiesTable {
+    unknown: Unknown,
+    set: unsafe extern "system" fn(This, *const u32, *const Value, u32) -> Status,
+}
+#[repr(C)]
+struct SetDecoderTable {
+    unknown: Unknown,
+    set: unsafe extern "system" fn(This, *const u8, u32) -> Status,
+}
+#[repr(C)]
+struct CodecsTable {
+    unknown: Unknown,
+    count: unsafe extern "system" fn(This, *mut u32) -> Status,
+    property: unsafe extern "system" fn(This, u32, u32, *mut Value) -> Status,
+    decoder: unsafe extern "system" fn(This, u32, *const Guid, *mut This) -> Status,
+    encoder: unsafe extern "system" fn(This, u32, *const Guid, *mut This) -> Status,
+}
+/// For interfaces that only take another object.
+#[repr(C)]
+struct TakesTable {
+    unknown: Unknown,
+    take: unsafe extern "system" fn(This, This) -> Status,
 }
 #[repr(C)]
 struct OutTable {
@@ -123,7 +175,9 @@ const PACKED: u32 = 8;
 const ATTRIBUTES: u32 = 9;
 const MODIFIED: u32 = 12;
 const ENCRYPTED: u32 = 15;
+const CHECKSUM: u32 = 19;
 const REMOVES: u32 = 21;
+const METHOD: u32 = 22;
 const COMMENT: u32 = 28;
 const UNIX_MODE: u32 = 53;
 const LINK_TO: u32 = 54;
@@ -145,6 +199,14 @@ impl Ref {
     }
     unsafe fn table<T>(&self) -> &T {
         &**self.0.cast::<*const T>()
+    }
+}
+impl Ref {
+    /// The same object as something else that it can be.
+    unsafe fn also(&self, id: &Guid) -> Option<Self> {
+        let mut other = null_mut();
+        let r = (self.table::<Unknown>().query)(self.0, id, &mut other);
+        (r == S_OK && !other.is_null()).then_some(Self(other))
     }
 }
 impl Drop for Ref {
@@ -205,6 +267,9 @@ const TEXT: u16 = 8;
 impl Value {
     const fn new() -> Self {
         Self { kind: 0, reserved: [0; 3], data: [0; system::WORDS_OF_VALUE] }
+    }
+    fn of(number: u32) -> Self {
+        Self { kind: 19, data: core::array::from_fn(|i| if i == 0 { number.into() } else { 0 }), ..Self::new() }
     }
     fn text(&self) -> String {
         let p = self.data[0] as Text;
@@ -320,6 +385,44 @@ impl FileStream {
     }
 }
 
+/// What is going to be packed.
+#[repr(C)]
+struct Given {
+    table: *const SequentialInTable,
+    count: AtomicU32,
+    /// Lives until the call that uses this returns.
+    data: *const [u8],
+    trouble: Arc<Trouble>,
+}
+impl Object for Given {
+    const IDS: &'static [(Guid, usize)] = &[(SEQUENTIAL_IN, 0)];
+    fn count(&self) -> &AtomicU32 {
+        &self.count
+    }
+}
+impl Given {
+    const TABLE: &'static SequentialInTable = &SequentialInTable { unknown: unknown::<Self, 0>(), read: Self::read };
+    unsafe extern "system" fn read(this: This, to: *mut u8, size: u32, done: *mut u32) -> Status {
+        /// As much at a time as leaves room to stop soon.
+        const STEP: usize = 1 << 20;
+        let o = object::<Self, 0>(this);
+        if !done.is_null() {
+            *done = 0;
+        }
+        let trouble = o.trouble.clone();
+        trouble.guard(|| {
+            let data = &*o.data;
+            let (now, rest) = data.split_at(data.len().min(size as usize).min(STEP));
+            core::ptr::copy_nonoverlapping(now.as_ptr(), to, now.len());
+            o.data = rest;
+            if !done.is_null() {
+                *done = now.len() as u32;
+            }
+            Ok(S_OK)
+        })
+    }
+}
+
 /// The password, if there is one, and whether anybody has asked for it.
 struct Password {
     text: String,
@@ -426,6 +529,8 @@ struct Extraction {
     receiver: *mut dyn Receiver,
     trouble: Arc<Trouble>,
     current: Option<u32>,
+    /// It lives for longer.
+    archive: This,
 }
 impl Object for Extraction {
     const IDS: &'static [(Guid, usize)] = &[(EXTRACT_CALLBACK, 0), (ASK_PASSWORD, 1)];
@@ -487,8 +592,10 @@ impl Extraction {
             let why = match result {
                 DONE => None,
                 UNSUPPORTED | UNAVAILABLE => {
-                    let detail = "This archive uses a method that Furl does not support.";
-                    Some(Error::new(Errc::Unsupported, detail, ""))
+                    let mut method = Value::new();
+                    let archive = &**o.archive.cast::<*const ArchiveTable>();
+                    let _ = (archive.property)(o.archive, item, METHOD, &mut method);
+                    Some(Error::unknown_method(name_of_unknown(&method.text()), ""))
                 }
                 WRONG_PASSWORD => Some(Errc::WrongPassword.into()),
                 _ => Some(Errc::Corrupt.into()),
@@ -538,6 +645,185 @@ impl Sink {
     }
 }
 
+// ---- a method that the library lacks
+
+/// Programs like 7-Zip can have additional codecs, and then there are 7z archives that the library cannot unpack. By far the most of them are packed with Zstandard. It can read that, but only as an archive of its own kind, a .zst
+/// file. So it gets a codec from here that asks it to read the stream as one of these.
+#[repr(C)]
+struct MoreCodecs {
+    table: *const CodecsTable,
+    count: AtomicU32,
+    create: CreateObject,
+}
+impl Object for MoreCodecs {
+    const IDS: &'static [(Guid, usize)] = &[(CODECS, 0)];
+    fn count(&self) -> &AtomicU32 {
+        &self.count
+    }
+}
+impl MoreCodecs {
+    const TABLE: &'static CodecsTable = &CodecsTable {
+        unknown: unknown::<Self, 0>(),
+        count: Self::how_many,
+        property: Self::property,
+        decoder: Self::decoder,
+        encoder: Self::encoder,
+    };
+    /// As all programs have it that can do this.
+    const ZSTANDARD: u64 = 0x4f7_1101;
+
+    unsafe extern "system" fn how_many(_: This, count: *mut u32) -> Status {
+        *count = 1;
+        S_OK
+    }
+    unsafe extern "system" fn property(_: This, _: u32, what: u32, out: *mut Value) -> Status {
+        let of = |kind: u16, x: u64| Value {
+            kind,
+            data: core::array::from_fn(|i| if i == 0 { x } else { 0 }),
+            ..Value::new()
+        };
+        // nobody has put anything in there yet
+        out.write(match what {
+            0 => of(21, Self::ZSTANDARD),
+            1 => match make_text(ZSTANDARD) {
+                name if name.is_null() => Value::new(),
+                name => of(TEXT, name as u64),
+            },
+            7 => of(11, 0xffff), // it unpacks
+            _ => Value::new(),
+        });
+        S_OK
+    }
+    unsafe extern "system" fn decoder(this: This, index: u32, id: *const Guid, out: *mut This) -> Status {
+        *out = null_mut();
+        if index != 0 || *id != CODER {
+            return E_NOINTERFACE;
+        }
+        let create = object::<Self, 0>(this).create;
+        let (coder, set) = (ZstandardStream::CODER, ZstandardStream::SET);
+        let stream = Ref::new(ZstandardStream { coder, set, count: AtomicU32::new(1), create });
+        *out = core::mem::ManuallyDrop::new(stream).0;
+        S_OK
+    }
+    unsafe extern "system" fn encoder(_: This, _: u32, _: *const Guid, out: *mut This) -> Status {
+        *out = null_mut();
+        E_NOINTERFACE
+    }
+}
+
+#[repr(C)]
+struct ZstandardStream {
+    coder: *const CoderTable,
+    set: *const SetDecoderTable,
+    count: AtomicU32,
+    create: CreateObject,
+}
+impl Object for ZstandardStream {
+    const IDS: &'static [(Guid, usize)] = &[(CODER, 0), (SET_DECODER, 1)];
+    fn count(&self) -> &AtomicU32 {
+        &self.count
+    }
+}
+impl ZstandardStream {
+    const CODER: &'static CoderTable = &CoderTable { unknown: unknown::<Self, 0>(), code: Self::code };
+    const SET: &'static SetDecoderTable = &SetDecoderTable { unknown: unknown::<Self, 1>(), set: Self::set };
+
+    /// Which version of Zstandard has packed this at which level. Nobody needs that to unpack it, but the library insists on telling.
+    unsafe extern "system" fn set(_: This, _: *const u8, _: u32) -> Status {
+        S_OK
+    }
+    /// Whoever cancels does so in the streams or when he hears of the progress, so what they say goes back as it is.
+    unsafe extern "system" fn code(
+        this: This, from: This, to: This, _: *const u64, _: *const u64, progress: This,
+    ) -> Status {
+        let mut archive = null_mut();
+        let r = (object::<Self, 0>(this).create)(&format_id(ZST), &IN_ARCHIVE, &mut archive);
+        // before 7-Zip 24.01 the library knows nothing of Zstandard. For any other answer than this one the archive would be damaged.
+        if archive.is_null() {
+            return if r == E_OUTOFMEMORY { r } else { E_NOTIMPL };
+        }
+        let archive = Ref(archive);
+        let Some(opens) = archive.also(&OPENS_STREAM) else { return E_NOTIMPL };
+        let r = (opens.table::<TakesTable>().take)(opens.0, from);
+        if r != S_OK {
+            return r;
+        }
+        let passing = Passing { table: Passing::TABLE, count: AtomicU32::new(1), to, progress, result: DONE };
+        let passing = Ref::new(passing);
+        // all there is
+        let r = (archive.table::<ArchiveTable>().extract)(archive.0, core::ptr::null(), u32::MAX, 0, passing.0);
+        let result = object::<Passing, 0>(passing.0).result;
+        if r == S_OK && result != DONE { S_FALSE } else { r }
+    }
+}
+/// Hands on what comes out of the stream.
+#[repr(C)]
+struct Passing {
+    table: *const ExtractTable,
+    count: AtomicU32,
+    /// Both live until the call that uses this returns.
+    to: This,
+    /// Nobody, if somebody else reports it.
+    progress: This,
+    result: i32,
+}
+impl Object for Passing {
+    const IDS: &'static [(Guid, usize)] = &[(EXTRACT_CALLBACK, 0)];
+    fn count(&self) -> &AtomicU32 {
+        &self.count
+    }
+}
+impl Passing {
+    const TABLE: &'static ExtractTable = &ExtractTable {
+        unknown: unknown::<Self, 0>(),
+        set_total: Self::set_total,
+        set_completed: Self::set_completed,
+        stream: Self::stream,
+        prepare: Self::prepare,
+        set_result: Self::set_result,
+    };
+    unsafe extern "system" fn set_total(_: This, _: u64) -> Status {
+        S_OK
+    }
+    /// While files are passed over that nobody wants, whoever cancels is only heard here.
+    unsafe extern "system" fn set_completed(this: This, read: *const u64) -> Status {
+        let progress = object::<Self, 0>(this).progress;
+        if progress.is_null() {
+            return S_OK;
+        }
+        ((**progress.cast::<*const ProgressTable>()).ratio)(progress, read, core::ptr::null())
+    }
+    unsafe extern "system" fn stream(this: This, _: u32, out: *mut This, _: i32) -> Status {
+        let to = object::<Self, 0>(this).to;
+        ((**to.cast::<*const Unknown>()).add_ref)(to);
+        *out = to;
+        S_OK
+    }
+    unsafe extern "system" fn prepare(_: This, _: i32) -> Status {
+        S_OK
+    }
+    unsafe extern "system" fn set_result(this: This, result: i32) -> Status {
+        object::<Self, 0>(this).result = result;
+        S_OK
+    }
+}
+
+/// How the library calls the method that it gets from here.
+const ZSTANDARD: &str = "ZSTD";
+/// What a method is called that the library does not know. `methods`: "BCJ 3F6AB3E446D10005", with its number, whose digits come in pairs.
+fn name_of_unknown(methods: &str) -> Option<&'static str> {
+    const NAMES: [(&str, &str); 7] = [
+        (ZSTANDARD, "Zstandard"),
+        ("04F71102", "Brotli"),
+        ("04F71104", "LZ4"),
+        ("04F71105", "LZ5"),
+        ("04F71106", "Lizard"),
+        ("3F3CEFAE0460", "Density"),
+        ("3F6AB3E446D1", "ZPAQ"),
+    ];
+    methods.split(' ').find_map(|x| NAMES.iter().find(|(number, _)| x.starts_with(number))).map(|(_, name)| *name)
+}
+
 // ---- kinds of archives
 
 struct Kind {
@@ -557,6 +843,7 @@ const fn kind_at(number: u8, name: &'static str, checksums: bool, begin: &'stati
     Kind { number, name, checksums, begin, at }
 }
 /// In the order in which they are tried. What Windows can read as well comes here only when that has failed.
+const ZST: u8 = 0x0e;
 static KINDS: [Kind; 22] = [
     kind(0x07, "7z", true, b"7z\xbc\xaf\x27\x1c"),
     kind(0xcc, "RAR 5", true, b"Rar!\x1a\x07\x01\0"),
@@ -569,7 +856,7 @@ static KINDS: [Kind; 22] = [
     kind(0xe1, "XAR", true, b"xar!"),
     kind(0xeb, "RPM", false, b"\xed\xab\xee\xdb"),
     kind(0x0c, "XZ", true, b"\xfd7zXZ\0"),
-    kind(0x0e, "ZSTD", false, b"\x28\xb5\x2f\xfd"),
+    kind(ZST, "ZSTD", false, b"\x28\xb5\x2f\xfd"),
     kind(0xef, "GZIP", true, b"\x1f\x8b"),
     kind(0x02, "BZIP2", true, b"BZh"),
     kind_at(0xee, "TAR", false, b"ustar", 257),
@@ -582,10 +869,10 @@ static KINDS: [Kind; 22] = [
     kind(0xe4, "DMG", true, b""),
 ];
 
-/// What a file is, judging by how it begins.
-pub fn kind_of(file: &Volumes) -> Option<&'static str> {
-    let mut head = [0; HEAD];
-    file.read_at(0, &mut head).ok()?;
+/// What a file is, judging by how it begins, or by what is there `from` some place on.
+pub fn kind_of(file: &impl Readable, from: u64) -> Option<&'static str> {
+    let mut head = heap::filled(0, HEAD);
+    file.read_at(from, &mut head).ok()?;
     KINDS.iter().find(|k| !k.begin.is_empty() && head[k.at..].starts_with(k.begin)).map(|k| k.name)
 }
 /// All kinds that say what they are at their beginning do so within that.
@@ -596,10 +883,14 @@ pub struct Item {
     pub name: String,
     pub folder: bool,
     pub link: bool,
+    /// Or a pipe, or a socket. It has no content, but the archive says what it is.
+    pub device: bool,
     pub encrypted: bool,
     /// Unless nobody knows.
     pub size: Option<u64>,
     pub packed: u64,
+    /// Zero as well if it has none.
+    pub checksum: u32,
     pub modified: u64,
     /// See `Originals`.
     pub attributes: u32,
@@ -650,6 +941,7 @@ impl Opened {
             receiver,
             trouble: self.trouble.clone(),
             current: None,
+            archive: self.archive.0,
         });
         let (a, n) = (&self.archive, items.len() as u32);
         let r = unsafe { (a.table::<ArchiveTable>().extract)(a.0, items.as_ptr(), n, 0, callback.0) };
@@ -661,6 +953,23 @@ impl Opened {
             _ => Err(Fault::Damaged),
         }
     }
+}
+
+/// How something is packed.
+pub enum Coder {
+    /// What comes out ends with the mark for the end.
+    Lzma2 {
+        /// Bytes that it looks back.
+        dictionary: u32,
+        /// Whether it takes the time to weigh what follows from each choice.
+        thorough: bool,
+        /// Repeats of that length are good enough to end the search.
+        good: u32,
+        /// How many places are looked at for each.
+        tries: u32,
+    },
+    /// A whole .bz2 file, in blocks of that size.
+    Bzip2 { block: u32 },
 }
 
 pub struct SevenZip {
@@ -685,6 +994,85 @@ impl SevenZip {
         let texts = OwnedTexts::get()?;
         TEXTS.get_or_init(|| texts);
         Some(Self { create: unsafe { library.find(c"CreateObject") }? })
+    }
+
+    /// Packs all of it, with the calling thread alone.
+    pub fn pack(&self, coder: &Coder, data: &[u8], stop: &StopToken) -> Res<Vec<u8>> {
+        // the numbers of properties
+        const DICTIONARY: u32 = 1;
+        const GOOD: u32 = 8;
+        const TRIES: u32 = 10;
+        const PASSES: u32 = 11;
+        const THOROUGH: u32 = 12;
+        const THREADS: u32 = 13;
+        let (method, properties) = match *coder {
+            Coder::Lzma2 { dictionary, thorough, good, tries } => {
+                (0x21, vec![(DICTIONARY, dictionary), (THOROUGH, thorough.into()), (GOOD, good), (TRIES, tries)])
+            }
+            Coder::Bzip2 { block } => (0x04_0202, vec![(DICTIONARY, block), (PASSES, 1)]),
+        };
+        let (ids, values): (Vec<u32>, Vec<Value>) =
+            properties.into_iter().chain([(THREADS, 1)]).map(|(id, number)| (id, Value::of(number))).unzip();
+        let cannot = || Error::new(Errc::Unsupported, "The 7z.dll that is used here cannot pack like this.", "");
+        let check = |r: Status| match r {
+            S_OK => Ok(()),
+            E_OUTOFMEMORY => Err(Fault::NoMemory),
+            _ => Err(cannot().into()),
+        };
+
+        struct Collect(Vec<u8>);
+        impl Receiver for Collect {
+            fn begin(&mut self, _: u32) -> Res {
+                Ok(())
+            }
+            fn data(&mut self, _: u32, _: u64, data: &[u8]) -> Res {
+                self.0.add_all(data);
+                Ok(())
+            }
+            fn end(&mut self, _: u32, _: Option<&Error>) -> Res {
+                Ok(())
+            }
+        }
+        let mut packed = Collect(heap::list(data.len() / 3 + 100));
+        let trouble = Arc::new(Trouble { stop: Mutex::new(stop.clone()), ..Default::default() });
+        // the lifetime goes; nobody has the objects when this returns
+        let receiver: *mut dyn Receiver = &mut packed;
+        let from = Ref::new(Given { table: Given::TABLE, count: AtomicU32::new(1), data, trouble: trouble.clone() });
+        let to = Ref::new(Sink {
+            table: Sink::TABLE,
+            count: AtomicU32::new(1),
+            receiver,
+            trouble: trouble.clone(),
+            item: 0,
+            at: 0,
+        });
+        unsafe {
+            let mut made = null_mut();
+            let r = (self.create)(&packs_with(method), &CODER, &mut made);
+            if made.is_null() {
+                return Err(if r == E_OUTOFMEMORY { Fault::NoMemory } else { cannot().into() });
+            }
+            let coder = Ref(made);
+            let settings = coder.also(&SET_PROPERTIES).ok_or_else(cannot)?;
+            let set = settings.table::<PropertiesTable>().set;
+            check(set(settings.0, ids.as_ptr(), values.as_ptr(), ids.len() as u32))?;
+            let code = coder.table::<CoderTable>().code;
+            let r = code(coder.0, from.0, to.0, core::ptr::null(), core::ptr::null(), null_mut());
+            trouble.check()?;
+            check(r)?;
+        }
+        drop((from, to));
+        Ok(packed.0)
+    }
+
+    /// See `MoreCodecs`.
+    fn offer_codecs(&self, archive: &Ref) {
+        unsafe {
+            if let Some(takes) = archive.also(&TAKES_CODECS) {
+                let codecs = MoreCodecs { table: MoreCodecs::TABLE, count: AtomicU32::new(1), create: self.create };
+                let _ = (takes.table::<TakesTable>().take)(takes.0, Ref::new(codecs).0);
+            }
+        }
     }
 
     pub fn open(&self, path: &Path, password: &str, stop: &StopToken) -> Res<Opened> {
@@ -714,6 +1102,9 @@ impl SevenZip {
             let stream = FileStream::make(Volumes::open(path)?.without_program()?, &trouble);
             let password = Password { text: password.into(), asked: asked.clone() };
             let opening = Opening::make(path, password, &trouble);
+            if kind.name == "7z" {
+                self.offer_codecs(&archive);
+            }
             let before = 0;
             let r = unsafe { (archive.table::<ArchiveTable>().open)(archive.0, stream.0, &before, opening.0) };
             trouble.check()?;
@@ -757,7 +1148,11 @@ impl SevenZip {
         let mut items = heap::list(count as usize);
         for i in 0..count {
             let attributes = property(i, ATTRIBUTES).number().unwrap_or(0) as u32;
-            let mode = property(i, UNIX_MODE).number().map_or(attributes >> 16, |mode| mode as u32);
+            // Without a mark the upper half may be more attributes of Windows, and some of these look like a device. They never look like the other kinds.
+            let above = attributes >> 16;
+            let is_mode = attributes & HAS_MODE != 0 || matches!(above & KIND_MASK, A_FILE | A_FOLDER | A_LINK);
+            let unix_mode = property(i, UNIX_MODE).number().map(|mode| mode as u32);
+            let mode = unix_mode.unwrap_or(if is_mode { above } else { 0 });
             let (leads_to, size) = (property(i, LINK_TO).text(), property(i, SIZE).number());
             // these are extracted like files
             let has_target = HAS_LINKS && mode & KIND_MASK == LINK && leads_to.is_empty() && size.unwrap_or(0) != 0;
@@ -769,9 +1164,11 @@ impl SevenZip {
                     || (mode & KIND_MASK == LINK && !has_target)
                     || attributes & REPARSE_POINT != 0
                     || property(i, REMOVES).yes(),
+                device: size.unwrap_or(0) == 0 && is_device(mode),
                 encrypted: property(i, ENCRYPTED).yes(),
                 size,
                 packed: property(i, PACKED).number().unwrap_or(0),
+                checksum: property(i, CHECKSUM).number().unwrap_or(0) as u32,
                 modified: property(i, MODIFIED).number().unwrap_or(0),
                 // some only tell the mode
                 attributes: if HAS_MODES && mode != 0 {
@@ -796,5 +1193,23 @@ impl SevenZip {
         opened.comment = comment;
         opened.is_damaged = is_damaged;
         Ok(opened)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Older libraries know no .zst files. That is no damage, and only this answer says so.
+    #[test]
+    fn a_library_without_zstandard() {
+        unsafe extern "system" fn nothing(_: *const Guid, _: *const Guid, _: *mut This) -> Status {
+            0x8004_0111u32 as i32
+        }
+        let (coder, set) = (ZstandardStream::CODER, ZstandardStream::SET);
+        let stream = Ref::new(ZstandardStream { coder, set, count: AtomicU32::new(1), create: nothing });
+        let (none, no_size) = (null_mut(), core::ptr::null());
+        let r = unsafe { (stream.table::<CoderTable>().code)(stream.0, none, none, no_size, no_size, none) };
+        assert_eq!(r, E_NOTIMPL);
     }
 }

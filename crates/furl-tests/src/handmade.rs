@@ -103,6 +103,8 @@ pub struct TarMember {
     pub name: Vec<u8>,
     pub data: Vec<u8>,
     pub kind: u8,
+    /// Rights, 0o644 if there are none.
+    pub mode: u32,
     pub link: Vec<u8>,
     /// That it claims to have.
     pub size: Option<u64>,
@@ -126,7 +128,7 @@ pub fn tar_part(members: &[TarMember]) -> Vec<u8> {
         let mut h = [0u8; 512];
         let mut put = |at: usize, s: &[u8]| h[at..at + s.len()].copy_from_slice(s);
         put(0, &m.name[..m.name.len().min(100)]);
-        put(100, b"0000644");
+        put(100, format!("{:07o}", if m.mode == 0 { 0o644 } else { m.mode }).as_bytes());
         put(108, b"0000000");
         put(116, b"0000000");
         put(124, format!("{:011o}", m.size.unwrap_or(m.data.len() as u64)).as_bytes());
@@ -163,23 +165,33 @@ pub fn pax(facts: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-/// A 7z archive in which nothing is packed. No member may be empty.
+/// A 7z archive in which nothing is packed. The last member may not be empty.
 pub fn seven_zip(members: &[Member]) -> Vec<u8> {
     let count = |v: usize| [vec![0xff], number(v as u64, 8)].concat();
     let (mut data, mut sizes, mut sums) = (Vec::new(), Vec::new(), Vec::new());
     let (mut names, mut attributes) = (vec![0u8], vec![1u8, 0]);
     for (i, m) in members.iter().enumerate() {
-        data.extend(&m.data);
-        if i + 1 < members.len() {
-            sizes.extend(count(m.data.len()));
+        if !m.data.is_empty() {
+            data.extend(&m.data);
+            if i + 1 < members.len() {
+                sizes.extend(count(m.data.len()));
+            }
+            sums.extend(crc(&m.data));
         }
-        sums.extend(crc(&m.data));
         for c in String::from_utf8_lossy(&m.name).encode_utf16().chain([0]) {
             names.extend(c.to_le_bytes());
         }
         attributes.extend(m.outside.to_le_bytes());
     }
-    let (n, all) = (count(members.len()), count(data.len()));
+    // which have no content, and that they are files all the same
+    let byte = |x: &[bool]| (0..).zip(x).fold(0, |b, (i, &on)| b | u8::from(on) << (7 - i));
+    let empty: Vec<bool> = members.iter().map(|m| m.data.is_empty()).collect();
+    let with_bits =
+        |id: u8, all: &[bool]| [vec![id], count(all.len().div_ceil(8)), all.chunks(8).map(byte).collect()].concat();
+    let gone = empty.iter().filter(|e| **e).count();
+    let empties =
+        if gone == 0 { Vec::new() } else { [with_bits(14, &empty), with_bits(15, &vec![true; gone])].concat() };
+    let (n, filled, all) = (count(members.len()), count(members.len() - gone), count(data.len()));
     let header = [
         &b"\x01\x04\x06"[..],
         &count(0),
@@ -193,13 +205,14 @@ pub fn seven_zip(members: &[Member]) -> Vec<u8> {
         b"\x01\0\x0c",
         &all,
         b"\0\x08\x0d",
-        &n,
+        &filled,
         b"\x09",
         &sizes,
         b"\x0a\x01",
         &sums,
         b"\0\0\x05",
         &n,
+        &empties,
         b"\x11",
         &count(names.len()),
         &names,

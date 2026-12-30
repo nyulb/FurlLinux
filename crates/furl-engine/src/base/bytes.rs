@@ -1,5 +1,5 @@
 //! Reading and writing of the variable-length integers and columns that metadata is made of.
-use super::heap::Roomy;
+use super::heap::{self, Roomy};
 
 #[derive(Default)]
 pub struct ByteWriter {
@@ -8,6 +8,14 @@ pub struct ByteWriter {
 impl ByteWriter {
     pub const fn new() -> Self {
         Self { out: Vec::new() }
+    }
+    pub fn with_room(bytes: usize) -> Self {
+        Self { out: heap::list(bytes) }
+    }
+    /// Whether `sized()` can take so many bytes without asking for memory.
+    pub fn has_room_for(&self, bytes: usize) -> bool {
+        const NUMBER: usize = 10;
+        self.out.capacity() - self.out.len() >= NUMBER + bytes
     }
     pub fn byte(&mut self, v: u32) {
         self.out.add(v as u8);

@@ -11,24 +11,34 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{ERROR_NETNAME_DELETED, FILETIME, HANDLE, SetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SetFileAttributesW,
-    WIN32_FIND_DATAW,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType,
+    GetFinalPathNameByHandleW, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, SetFileAttributesW, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::IMAGE_NT_HEADERS64;
-use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{FSCTL_SET_REPARSE_POINT, FSCTL_SET_SPARSE};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::SystemServices::{IMAGE_DOS_HEADER, IMAGE_IMPORT_DESCRIPTOR};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetPriorityClass, GetProcessTimes, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
     SetThreadAffinityMask,
 };
-use windows_sys::core::BOOL;
+use windows_sys::core::{BOOL, s, w};
 
 /// Whether programs can keep others from writing to a file.
 pub const LOCKS_FILES: bool = true;
 
+/// Whether the system's library for archives can only pack and unpack GZIP. That of Windows 11 learned the rest with an update in its third year.
+pub fn has_old_library() -> bool {
+    let mut version = [0u32; 71];
+    version[0] = size_of_val(&version) as u32;
+    unsafe {
+        let tell = GetProcAddress(GetModuleHandleW(w!("ntdll.dll")), s!("RtlGetVersion")).unwrap();
+        core::mem::transmute::<_, unsafe extern "system" fn(*mut u32) -> i32>(tell)(version.as_mut_ptr());
+    }
+    version[3] < 22000 // the build
+}
 /// Read-only and hidden.
 pub fn attributes_of(m: &Metadata) -> u32 {
     m.file_attributes() & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN)
@@ -46,6 +56,14 @@ pub fn set_attributes(path: &Path, read_only: bool, hidden: bool) {
 /// As long as the result lives nobody can read the file. None if that cannot be had.
 pub fn keep_away_from(path: &Path) -> Option<File> {
     Some(File::options().read(true).share_mode(0).open(path).unwrap())
+}
+/// As long as the result lives nobody can write to the first bytes of the file, but to all others. None if that cannot be had.
+pub fn keep_the_beginning(path: &Path, bytes: u32) -> Option<File> {
+    let file = File::options().read(true).open(path).unwrap();
+    let mut place = OVERLAPPED::default();
+    let done = unsafe { LockFileEx(file.as_raw_handle(), LOCKFILE_FAIL_IMMEDIATELY, 0, bytes, 0, &mut place) };
+    assert_ne!(done, 0);
+    Some(file)
 }
 /// To write to a file, as programs do that let others read and write at the same time. With `delete` they may even delete it.
 pub fn open_to_write(path: &Path, append: bool, delete: bool) -> std::io::Result<File> {
@@ -191,4 +209,25 @@ pub(super) fn watch_listings() {
         redirect("FindNextFileW", next as *const c_void);
         there
     });
+}
+
+/// The files and folders below this one that this program itself has open.
+pub fn open_below(folder: &Path) -> Vec<OsString> {
+    type Ask = unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+    const HANDLES: u32 = 51; // ProcessHandleInformation: how many, nothing, and five words for each
+    let ask = unsafe { GetProcAddress(GetModuleHandleW(w!("ntdll.dll")), s!("NtQueryInformationProcess")) };
+    let ask: Ask = unsafe { std::mem::transmute(ask.unwrap()) };
+    let (mut all, mut size) = (vec![0usize; 1 << 16], 0);
+    let room = 8 * all.len() as u32;
+    assert_eq!(unsafe { ask(GetCurrentProcess(), HANDLES, all.as_mut_ptr().cast(), room, &mut size) }, 0);
+    let folder = fs::canonicalize(folder).unwrap();
+    let path_of = |handle: HANDLE| {
+        let mut path = vec![0u16; 4096];
+        // others, such as pipes, may never answer
+        let is_file = unsafe { GetFileType(handle) } == FILE_TYPE_DISK;
+        let n = is_file.then(|| unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), 4096, 0) })?;
+        Some(OsString::from_wide(path.get(..n as usize)?))
+    };
+    let handles = all[2..].chunks(5).take(all[0]).map(|x| x[0] as HANDLE);
+    handles.filter_map(path_of).filter(|x| Path::new(x).starts_with(&folder)).collect()
 }

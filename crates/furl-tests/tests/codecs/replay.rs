@@ -2,7 +2,7 @@
 use furl_engine::base::hash::hash_bytes;
 use furl_engine::codec::replay::codes::BitWriter;
 use furl_engine::codec::replay::foresight::{Chains, Foresight, MANNERS, Parse, Token, WINDOW};
-use furl_engine::codec::replay::{Unit, note, play, unpack};
+use furl_engine::codec::replay::{Unit, note, play, recognise, unpack};
 use furl_tests::*;
 
 /// A stream from its beginning on.
@@ -156,12 +156,50 @@ fn whatever_a_packer_does() {
         let packer = Packer::any(&mut c.rng);
         let (packed, is_patient) = packer.try_to_pack(&bytes, &mut c.rng);
         let unit = *c.rng.pick(&[1, 50_000, u64::MAX]);
-        let units = check(&bytes, &packed, if packer.block < 200 { unit.max(5000) } else { unit }, None);
-        let is_fast = MANNERS[packer.manner].parse == Parse::Fast; // little is known at the borders of small units
-        if is_patient && packer.surprise.is_none() && !packer.odd_codes && !(is_fast && unit == 50_000) {
-            // very small ones are not worth it
-            let closed = units.iter().find(|x| x.0 > 3000 && x.0 == x.1);
-            assert!(closed.is_none(), "round {round}, {packer:?}: a unit of {} bytes stays closed", closed.unwrap().0);
+        let size = if packer.block < 200 { unit.max(5000) } else { unit };
+        let units = check(&bytes, &packed, size, None);
+        if is_patient && packer.surprise.is_none() && !packer.odd_codes {
+            // Very small ones are not worth it. At the border of a small unit nobody may know what the packer remembered: then it does not help to know the packer either.
+            if let Some(k) = units.iter().position(|x| x.0 > 3000 && x.0 == x.1) {
+                let known = check(&bytes, &packed, size, Some(packer.manner))[k];
+                assert!(
+                    unit != u64::MAX && known.0 == known.1,
+                    "round {round}, {packer:?}: a unit of {} bytes stays closed, and takes {} if one knows who packed it",
+                    known.0,
+                    known.1
+                );
+            }
+        }
+    }
+}
+
+/// Where nothing comes again, all packers do the same, and what a stream begins with decides which one it is taken for. If that was the wrong one the stream stayed closed, although there was hardly anything to note.
+#[test]
+fn a_beginning_that_says_nothing() {
+    let mut c = Content::new("says nothing");
+    let bytes = [c.make(Kind::Random, 250_000), c.make(Kind::Code, 250_000)].concat();
+    for manner in 0..MANNERS.len() {
+        let packed = Packer::usual(manner).pack(&bytes, &mut c.rng);
+        let [(size, notes)] = check(&bytes, &packed, u64::MAX, None)[..] else { panic!("several units") };
+        assert!(notes < size / 3, "manner {manner}: {notes} bytes of notes for {size}");
+    }
+}
+
+/// Whoever looks for the shortest way cuts matches short. That shows without trying what all known packers would have done, which took a hundred times as long as to unpack the stream. No known packer may pass for one of those.
+#[test]
+fn packers_that_look_for_the_shortest_way() {
+    let mut c = Content::new("shortest way");
+    let bytes = c.make(Kind::Code, 150_000);
+    for manner in (0..MANNERS.len()).filter(|m| !matches!(MANNERS[*m].parse, Parse::Bytes | Parse::Runs)) {
+        for (cuts, is_known) in [(None, true), (Some(2), false)] {
+            let packed = Packer { cuts, ..Packer::usual(manner) }.pack(&bytes, &mut c.rng);
+            let mut data = packed.clone();
+            data.extend([0; 64]);
+            let units = follow(&data, u64::MAX, u64::MAX);
+            for in_a_hurry in [false, true] {
+                let found = recognise(&data, &units[0], 0, in_a_hurry);
+                assert_eq!(found.is_some(), is_known, "manner {manner}, cuts {cuts:?}, in a hurry: {in_a_hurry}");
+            }
         }
     }
 }

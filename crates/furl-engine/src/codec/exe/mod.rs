@@ -12,7 +12,7 @@
 //! Contract
 //!  - Every buffer needs `SLACK` accessible bytes past its end. The input ones are only read there; the ones behind the
 //!    output block may be overwritten. `find_code()` and `clip()` need no slack.
-//!  - An `Encoder` touches 4 to 5 MB of memory for blocks of 1 MB, a `Decoder` a little more than 1 MB, `find_code()`
+//!  - An `Encoder` touches about 3 MB of memory for blocks of 1 MB, a `Decoder` a little more than 1 MB, `find_code()`
 //!    about 25 KB of stack. Buffers grow with the block and are kept, so coding more blocks of the same size does not
 //!    allocate. Use one per thread.
 //!  - `decode()` never touches memory outside the buffers, whatever the input. It returns false when the data cannot
@@ -32,6 +32,7 @@ mod start;
 mod tables;
 
 use code::{ChunkSize, CodeReader, CodeWriter, STREAMS};
+use coder::finish;
 pub use detect::{CodeRange, clip, code_ranges, find_code};
 
 use crate::base::heap::Roomy;
@@ -60,7 +61,7 @@ impl Kind {
         use Kind::*;
         [X86, X64, Exceptions, Targets, FlaggedTargets, Relocations].get(v as usize).copied()
     }
-    fn is_code(self) -> bool {
+    pub fn is_code(self) -> bool {
         matches!(self, Kind::X86 | Kind::X64)
     }
 }
@@ -121,13 +122,18 @@ impl Encoder {
     /// them is copied to `main` as it is. Without regions `side` stays empty and main equals block. `main` never gets
     /// larger than the block. There are `SLACK` accessible bytes behind both.
     pub unsafe fn encode(&mut self, block: &[u8], regions: &[Region], main: &mut Buffer<u8>, side: &mut Vec<u8>) {
-        side.clear();
         main.resize(block.len());
+        let size = self.encode_to(block, regions, main.mut_ptr(), side);
+        main.resize(size); // keeps its capacity
+    }
+    /// The same for a `main` with room for the block and `SLACK` more bytes. Returns its size.
+    pub unsafe fn encode_to(&mut self, block: &[u8], regions: &[Region], main: *mut u8, side: &mut Vec<u8>) -> usize {
+        side.clear();
         let code = &mut self.code;
-        code.begin();
+        code.begin(regions.iter().filter(|r| r.kind.is_code()).map(|r| r.size as usize).sum());
         let (mut at, mut out) = (0, 0); // positions in the block and in main
         // Copies what is in front of `to`, returns the new end of main.
-        let copy = |main: *mut u8, out: usize, at: usize, to: usize| {
+        let copy = |out: usize, at: usize, to: usize| {
             core::ptr::copy_nonoverlapping(block.as_ptr().add(at), main.add(out), to - at);
             out + to - at
         };
@@ -144,47 +150,47 @@ impl Encoder {
             if new_image {
                 code.end_image();
             }
-            out = copy(main.mut_ptr(), out, at, r.offset as usize);
+            out = copy(out, at, r.offset as usize);
             at = r.offset as usize;
             put_varint(side, r.size);
             put_varint(side, r.kind as u32 | if new_image { NEW_IMAGE } else { 0 });
             put_varint(side, r.address);
             let from = block.as_ptr().add(at);
             if r.kind.is_code() {
-                out += code.write(from, r.size as usize, r.address, r.kind == Kind::X64, main.mut_ptr(), out);
+                out += code.write(from, r.size as usize, r.address, r.kind == Kind::X64, main, out);
                 last_address = end;
             } else {
                 code.write_table(r.kind, from, r.size as usize);
             }
             at += r.size as usize;
         }
-        out = copy(main.mut_ptr(), out, at, block.len());
-        main.resize(out); // keeps its capacity
+        out = copy(out, at, block.len());
         if regions.is_empty() {
-            return;
+            return out;
         }
         code.end_image();
         for c in code.chunks() {
             put_varint(side, c.main as u32);
             put_varint(side, c.text as u32);
         }
-        // Streams are coded backwards, the last one first, so that all of them end up in order and side by side.
-        let room = code.streams().iter().map(|s| s.max_size()).sum();
+        // every stream gets a place of its own, as nobody knows how long they are going to be
+        const IN_FRONT: usize = 2;
+        let room = code.streams().iter().map(|s| IN_FRONT + s.max_size()).sum();
         if self.coded.capacity() < room {
             self.coded.resize(room + room / 2);
         }
-        let end = self.coded.mut_ptr().add(self.coded.capacity());
-        let mut starts = [end; STREAMS + 1];
-        for i in (0..STREAMS).rev() {
-            let s = &code.streams()[i];
-            starts[i] = if s.is_empty() { starts[i + 1] } else { s.finish(starts[i + 1]) };
-        }
-        for i in 0..STREAMS {
-            put_varint(side, starts[i + 1].offset_from(starts[i]) as u32);
-        }
-        let all = core::slice::from_raw_parts(starts[0], end.offset_from(starts[0]) as usize);
-        side.make_room(all.len() + SLACK);
-        side.add_all(all);
+        let mut end = self.coded.mut_ptr();
+        let ends: [*mut u8; STREAMS] = core::array::from_fn(|i| {
+            end = end.add(IN_FRONT + code.streams()[i].max_size());
+            end
+        });
+        let begins = finish(code.streams(), &ends);
+        let coded: [&[u8]; STREAMS] =
+            core::array::from_fn(|i| core::slice::from_raw_parts(begins[i], ends[i].offset_from(begins[i]) as usize));
+        coded.iter().for_each(|c| put_varint(side, c.len() as u32));
+        side.make_room(coded.iter().map(|c| c.len()).sum::<usize>() + SLACK);
+        coded.iter().for_each(|c| side.add_all(c));
+        out
     }
 }
 

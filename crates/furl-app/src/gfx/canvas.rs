@@ -361,7 +361,11 @@ impl<'a> Canvas<'a> {
     ) -> f32 {
         let Some(layout) = &shaped.layout else { return 0.0 };
         let top = self.snap(top + shaped.baseline) - shaped.baseline;
-        let left = if style.align == Align::Start { self.snap(r.x) } else { r.x };
+        let left = match style.align {
+            Align::Start => self.snap(r.x),
+            Align::Centre => r.x + shaped.spare(r.w) / 2.0,
+            Align::End => r.x + shaped.spare(r.w),
+        };
         let options = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | options;
         unsafe { self.dc().DrawTextLayout(vector(left, top), layout, self.brush(c), options) };
         shaped.width

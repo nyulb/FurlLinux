@@ -132,6 +132,52 @@ fn fake_code(size: usize, wide: bool, rng: &mut Rng) -> Vec<u8> {
     b
 }
 
+/// Hardly anything but jumps: many of them are on their way at the same time, some to places that others lead to as well, and in between there are long runs of padding.
+/// `returns`: so many of them at the end, one after the other.
+fn jumps(size: usize, returns: usize, rng: &mut Rng) -> Vec<u8> {
+    let mut b: Vec<u8> = Vec::with_capacity(size + 400);
+    let mut starts = Vec::<usize>::new();
+    let mut open = Vec::<(usize, usize, usize)>::new(); // place and size of a distance, number of the instruction it leads to
+    while b.len() + returns < size {
+        let here = starts.len();
+        open.retain(|&(at, bytes, to)| {
+            let distance = b.len() - at - bytes;
+            if to == here && (bytes == 4 || distance < 128) {
+                b[at..at + bytes].copy_from_slice(&(distance as u32).to_le_bytes()[..bytes]);
+            }
+            to != here
+        });
+        starts.push(b.len());
+        let near = rng.one_in(3);
+        match rng.below(12) {
+            0..7 => {
+                b.extend(match (near, rng.one_in(3)) {
+                    (true, true) => &[0xe9][..],
+                    (true, false) => &[0x0f, 0x85],
+                    (false, true) => &[0xeb],
+                    (false, false) => &[0x74],
+                });
+                let (at, bytes) = (b.len(), if near { 4 } else { 1 });
+                let back = starts[here - rng.below(if near { 300 } else { 30 }).min(here)];
+                let distance = back.wrapping_sub(at + bytes) as u32;
+                b.extend(&distance.to_le_bytes()[..bytes]);
+                if rng.one_in(4) {
+                    b[at] = rng.number() as u8;
+                } else if !rng.one_in(3) {
+                    // often where another one leads already
+                    let known = open.get(rng.below(open.len() + 9)).map(|x| x.2);
+                    open.push((at, bytes, known.unwrap_or(here + 1 + rng.below(if near { 200 } else { 40 }))));
+                }
+            }
+            7 | 8 => b.push(0xc3),
+            9 if rng.one_in(9) => b.resize(b.len() + 1 + rng.below(300), 0xcc),
+            _ => b.push(0x50 | rng.below(8) as u8),
+        }
+    }
+    b.resize(size, 0xc3);
+    b
+}
+
 /// A table as a linker would write it, of about `size` bytes.
 fn fake_table(size: usize, kind: Kind, rng: &mut Rng) -> Vec<u8> {
     let mut b = Vec::with_capacity(size + 9000);
@@ -209,6 +255,57 @@ fn frozen() {
     let mix = |h: u64, b: &u8| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
     let fingerprint = out.intact("frozen").iter().fold(0xcbf2_9ce4_8422_2325, mix);
     assert!(good && fingerprint == FINGERPRINT, "the format has changed: old archives cannot be read");
+}
+
+/// The same with a great many jumps. Made by Furl 1.5.5, before the lists of targets were kept in registers.
+#[test]
+fn frozen_jumps() {
+    let (mut rng, mut c) = (Rng::from(5), Coders::default());
+    let of = |size: usize, returns: usize, kind: Kind, rng: &mut Rng| (jumps(size, returns, rng), kind);
+    let all = [
+        of(30_000, 0, Kind::X64, &mut rng),
+        of(24_000, 8_500, Kind::X64, &mut rng),
+        of(12_000, 100, Kind::X86, &mut rng),
+        (vec![0xc3; 20_000], Kind::X64),
+    ];
+    let mut packed: Vec<u8> = Vec::new();
+    for (code, kind) in &all {
+        c.round_trip(code, &whole(code, *kind), "jumps");
+        for part in [&c.main[..], &c.side] {
+            packed.extend((part.len() as u32).to_le_bytes());
+            packed.extend(part);
+        }
+    }
+    let file = "tests/codecs/frozen-jumps.bin";
+    if std::env::var_os("FURL_FREEZE").is_some() {
+        std::fs::write(file, &packed).unwrap();
+    }
+    let frozen = std::fs::read(file).unwrap();
+    let mut rest = &frozen[..];
+    let mut part = || {
+        let size = u32::from_le_bytes(rest.split_off(..4).unwrap().try_into().unwrap()) as usize;
+        Guarded::of(rest.split_off(..size).unwrap(), SLACK)
+    };
+    for (i, (code, _)) in all.iter().enumerate() {
+        let (main, side, mut out) = (part(), part(), Guarded::new(code.len(), SLACK));
+        let good = unsafe { c.decoder.decode(main.bytes(), side.bytes(), out.mut_ptr(), code.len()) };
+        assert!(good && out.intact("jumps") == code, "{i}: the format has changed, old archives cannot be read");
+    }
+    assert!(packed == frozen, "something else comes out now");
+}
+
+/// The same as `frozen_jumps` with others, which only have to come back.
+#[test]
+fn many_jumps() {
+    let (mut rng, mut c) = (Rng::new("jumps"), Coders::default());
+    for i in 0..or_long(60, 2000) {
+        let size = rng.below(if i % 6 == 0 { 300_000 } else { 70_000 });
+        let returns = if rng.one_in(3) { rng.below(size + 1) } else { 0 };
+        let code = jumps(size, returns, &mut rng);
+        let kind = if rng.one_in(3) { Kind::X86 } else { Kind::X64 };
+        let all = whole(&code, kind);
+        c.round_trip(&code, if size == 0 { &[] } else { &all }, &format!("jumps {i}"));
+    }
 }
 
 #[test]

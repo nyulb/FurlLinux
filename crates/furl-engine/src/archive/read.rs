@@ -1,16 +1,19 @@
 //! Furl's own archives: listing and decoding.
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use super::container::{Container, Versions};
+use super::container::{Container, Versions, name_of_program};
 use super::contents::{Contents, Kind, Listing, Request, Target, not_good};
 use super::decode::{Ends, Ranges, Stretch, decode_group, needed_from_earlier, symbols_for_card};
 use super::group::Job;
 use super::index::{Group, Item, LANES, LiveMap, Repeat, group_at};
 use super::io;
 use super::progress::Status;
+use super::salvage;
+use crate::base::agenda::Agenda;
+use crate::base::aside::Aside;
 use crate::base::hash::{HASH_LEAF, hash_combine, hash_leaf};
 use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::memory;
@@ -37,6 +40,7 @@ pub fn open(
     let mut info = ArchiveInfo {
         bytes_packed: c.file_size,
         format_version: c.header.version.into(),
+        program: name_of_program(c.header.program),
         level: c.index.level,
         encrypted: c.header.encrypted,
         created: c.index.created,
@@ -44,11 +48,13 @@ pub fn open(
         ..Default::default()
     };
     if let Some(book) = &c.book {
+        info.program = name_of_program(book.ledger.program);
         info.versions = heap::gather(book.versions.iter().map(|v| v.about.clone()));
         let last = info.versions.last().map(|v| v.number);
         info.version = version.or(last).unwrap_or(0);
         info.can_change = info.version == last.unwrap_or(0);
-        info.damaged = book.lost_the_newest;
+        info.flaw = book.why_lost().unwrap_or_default();
+        info.damaged = !info.flaw.is_empty();
     }
     if c.start != 0 {
         info.format = Format::SelfExtracting;
@@ -385,15 +391,34 @@ impl Kind for Own {
         true
     }
     fn decode(&self, list: &Listing, request: Request) -> Res {
-        decode_items(&self.c, &list.items, list.info.level == Level::Maximum, request)
+        decode_items(&self.c, &list.items, list.info.level >= Level::Maximum, request)
+    }
+    fn may_lack(&self) -> Option<Error> {
+        let detail = self.c.book.as_ref().filter(|_| self.whole)?.why_lost()?;
+        // not `Corrupt`: what has been extracted is in order
+        Some(Error::new(Errc::NotFound, detail, self.c.file.path()))
     }
     fn all_there_is(&self) -> Res<Option<Vec<Item>>> {
         let all = self.c.versions.filter(|_| self.whole && self.c.book.is_some()).map(|v| (v.all_files)(&self.c));
         all.transpose()
     }
 }
-/// Restores some files. `chained`: see `decode_group()`.
+/// Restores some files. `chained`: see `decode_group()`. Ends at the first mistake, unless the target keeps a list of those.
 pub fn decode_items(c: &Container, items: &[Item], chained: bool, request: Request) -> Res {
+    if request.target.keeps_a_list() && request.limit.is_none() {
+        return salvage::decode(c, items, chained, request);
+    }
+    decode_on(c, items, chained, request, Way { at: &AtomicUsize::new(0), groups: None })
+}
+/// What `salvage` has to know, and what it knows.
+pub struct Way<'a> {
+    /// The group that is being restored; behind the last one when all of them are done.
+    pub at: &'a AtomicUsize,
+    /// Instead of those in the index.
+    pub groups: Option<&'a [Group]>,
+}
+/// Ends at the first mistake.
+pub fn decode_on(c: &Container, items: &[Item], chained: bool, request: Request, way: Way) -> Res {
     let _span = trace::span("(contents)");
     let Request { items: mut wanted, target, job, status, limit } = request;
     let item = |i: u32| &items[i as usize];
@@ -423,7 +448,7 @@ pub fn decode_items(c: &Container, items: &[Item], chained: bool, request: Reque
         }
         parts
     };
-    let groups = &c.index.groups;
+    let groups = way.groups.unwrap_or(&c.index.groups);
     let bytes: u64 = wanted.iter().map(|&i| size_of(item(i))).sum();
     let help = Help::ask(symbols_for_card(groups).min(bytes));
     let mut lending = Lending::new(groups);
@@ -438,7 +463,9 @@ pub fn decode_items(c: &Container, items: &[Item], chained: bool, request: Reque
         }
     }
     let mut first = 0;
+    let writers = OnceLock::new();
     for (k, g) in groups.iter().enumerate() {
+        way.at.store(k, Ordering::Relaxed);
         job.check()?;
         let parts = parts_of(g, &mut first);
         if parts.is_empty() && lending.of(k).is_none() {
@@ -460,9 +487,11 @@ pub fn decode_items(c: &Container, items: &[Item], chained: bool, request: Reque
                 }
             });
             for (from, which) in missing {
+                way.at.store(from, Ordering::Relaxed);
                 lending.kept[from] = Some(restore(c, &groups[from], &which, job, chained)?);
                 again.add(from);
             }
+            way.at.store(k, Ordering::Relaxed);
         }
         let keep = lending.of(k).is_some() && lending.has_room_for(k);
         if parts.is_empty() && !keep {
@@ -494,6 +523,7 @@ pub fn decode_items(c: &Container, items: &[Item], chained: bool, request: Reque
             keep: lending.of(k).filter(|_| keep),
             lending: &lending,
             help: help.as_ref(),
+            writers: &writers,
         };
         let kept = of_group.decode(chained)?;
         for from in again {
@@ -510,6 +540,7 @@ pub fn decode_items(c: &Container, items: &[Item], chained: bool, request: Reque
             }
         }
     }
+    way.at.store(groups.len(), Ordering::Relaxed);
     job.pool.trim_memory();
     for (s, &i) in states.iter().zip(&wanted) {
         let path = Path::new(&item(i).path);
@@ -552,6 +583,8 @@ struct OfGroup<'a> {
     keep: Option<&'a Ranges>,
     lending: &'a Lending<'a>,
     help: Option<&'a Help>,
+    /// Made when somebody needs them, see `OfGroup::writers()`.
+    writers: &'a OnceLock<Option<Pool>>,
 }
 /// How much is still to come of every part of the group, and of every leaf of those that have several.
 struct Left {
@@ -581,6 +614,16 @@ impl Left {
 }
 
 impl OfGroup<'_> {
+    /// Threads that write and close small files. The system, or a virus scanner, holds up whoever closes a file, for longer than it takes to restore one: with
+    /// thousands of files the processor had little to do for most of the time, and what comes last in a group only began when all of them had been closed.
+    fn writers(&self) -> Option<&Pool> {
+        const MANY_FILES: usize = 64;
+        let threads = self.request.job.pool.size();
+        if threads < MANY_THREADS || self.parts.len() < MANY_FILES || !self.target.makes_wait() {
+            return None;
+        }
+        self.writers.get_or_init(|| Pool::new(threads as u32).ok()).as_ref()
+    }
     fn done_with(&self, p: &Part, part: usize) {
         let needed = &self.states[p.state].parts;
         if !needed.is_empty() && needed.drop(part) {
@@ -678,17 +721,36 @@ impl OfGroup<'_> {
 
             // Every stretch goes out as soon as it is there, by the thread that has it in its cache. Checksums need whole
             // leaves; the thread that brings the last bytes of one computes it. Small files wait until they are complete and are
-            // written at once.
-            let arrived = |i: usize, at: u64, n: u64| -> Res {
+            // written at once, by whoever has time to wait for the system.
+            let data_of = |p: &Part, raw: *mut u8, at: u64, n: u64| unsafe {
+                core::slice::from_raw_parts(raw.add((p.offset + at) as usize), n as usize)
+            };
+            let finish_small = |i: usize| -> Res {
                 let (p, s) = (&parts[i], &self.states[parts[i].state]);
                 let (raw, direct) = place()?;
-                // the stretch is complete, and so is what the counters below say
-                let data = |at: u64, n: u64| unsafe {
-                    core::slice::from_raw_parts(raw.add((p.offset + at) as usize), n as usize)
-                };
-                let leaf_at = (p.item_offset / LEAF) as usize;
+                let data = data_of(p, raw, 0, p.size);
+                if check {
+                    s.leaves[(p.item_offset / LEAF) as usize].store(hash_leaf(data, 0), Ordering::Relaxed);
+                }
+                if !direct {
+                    unsafe { target.write(p.item, p.item_offset, data) }?;
+                }
+                if check {
+                    self.done_with(p, (p.item_offset / part_size) as usize);
+                }
+                one_less(p, p.size)
+            };
+            let finish_small = &finish_small;
+            let writers = self.writers();
+            let writing = Agenda::new(writers.unwrap_or(job.pool));
+            let arrived = |i: usize, at: u64, n: u64| -> Res {
+                let (p, s) = (&parts[i], &self.states[parts[i].state]);
                 let leaves = left.leaves_of(i);
                 if let Some(leaves) = leaves {
+                    let (raw, direct) = place()?;
+                    // the stretch is complete, and so is what the counters below say
+                    let data = |at: u64, n: u64| data_of(p, raw, at, n);
+                    let leaf_at = (p.item_offset / LEAF) as usize;
                     if !direct {
                         // the memory stays until the group is done
                         unsafe { target.write(p.item, p.item_offset + at, data(at, n)) }?;
@@ -709,18 +771,14 @@ impl OfGroup<'_> {
                 if left.parts[i].fetch_sub(n, Ordering::AcqRel) != n {
                     return Ok(());
                 }
-                if leaves.is_none() {
-                    if check {
-                        s.leaves[leaf_at].store(hash_leaf(data(0, p.size), 0), Ordering::Relaxed);
-                    }
-                    if !direct {
-                        unsafe { target.write(p.item, p.item_offset, data(0, p.size)) }?;
-                    }
-                    if check {
-                        self.done_with(p, (p.item_offset / part_size) as usize);
-                    }
+                if leaves.is_some() {
+                    return one_less(p, p.size);
                 }
-                one_less(p, p.size)
+                if writers.is_none() {
+                    return finish_small(i);
+                }
+                writing.add(move |_| finish_small(i));
+                Ok(())
             };
             let ready = |offset: u64, size: u64| {
                 let first = parts.partition_point(|p| p.offset + p.size <= offset);
@@ -757,11 +815,27 @@ impl OfGroup<'_> {
             let raw = || place().map(|(at, _)| at);
             let earlier = |at: u64, to: &mut [u8]| self.lending.copy(at, to);
             let ends = Ends { raw: &raw, payload: &payload, ready: &ready, earlier: &earlier };
-            decode_group(g, &wanted, ends, job, chained, self.help)?;
-            let kept = match self.keep {
-                Some(which) => Some(unsafe { Kept::new(g, which, raw()?, job.pool) }?),
-                None => None,
-            };
+            let kept = std::thread::scope(|scope| -> Res<Option<Kept>> {
+                /// Whatever happens, those who write do not wait for more.
+                struct End<'a, 'b>(&'a Agenda<'b>);
+                impl Drop for End<'_, '_> {
+                    fn drop(&mut self) {
+                        self.0.come_back(|| Ok(()));
+                    }
+                }
+                writing.send_away();
+                let end = End(&writing);
+                let written = match writers {
+                    Some(_) => Some(Aside::new(scope, || writing.run(0, usize::MAX, |_| Ok(())))?),
+                    None => None,
+                };
+                let restored = decode_group(g, &wanted, ends, job, chained, self.help).and_then(|()| match self.keep {
+                    Some(which) => unsafe { Kept::new(g, which, raw()?, job.pool) }.map(Some),
+                    None => Ok(None),
+                });
+                drop(end);
+                written.map_or(Ok(()), Aside::get).and(restored)
+            })?;
             for part in sources {
                 self.done_with(&parts[0], part);
             }

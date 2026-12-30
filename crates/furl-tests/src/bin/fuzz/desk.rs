@@ -123,8 +123,8 @@ impl Desk {
         note("test");
         let tested = a.test(NO_PROGRESS, &stop);
         judge("test", &tested);
-        check(!(expected.refused && tested.is_ok()), "test succeeds, though content is missing or wrong");
-        let good = tested.is_ok();
+        let good = tested.as_ref().is_ok_and(|r| r.skipped.is_empty());
+        check(!(expected.refused && good), "test succeeds, though content is missing or wrong");
         check(good || !expected.good || code(&tested) == Some(Errc::Cancelled), "test fails for a good archive");
         if big {
             return;

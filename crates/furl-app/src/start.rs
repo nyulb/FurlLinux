@@ -21,6 +21,7 @@ use crate::core::settings::{Settings, local_folder};
 use crate::dev;
 use crate::shell::explorer::{self, ExplorerWish, Software};
 use crate::shell::old_copy;
+use crate::shell::package;
 use crate::shell::platform::own_path;
 use crate::shell::processes::{ask_to_close, running};
 use crate::shell::window::{CLASS, Options, Window};
@@ -157,6 +158,8 @@ fn clean_up(settings_file: Option<&Path>, below: Option<&str>) {
     let exe = own_path();
     // its files could not be deleted otherwise
     close_others(&exe);
+    // nor these: Windows may give an Explorer of somebody else 40 seconds to let go of the library
+    package::remove(&package_name(below), &exe, Duration::from_secs(60));
     for store in [Software::of_everybody(), Software::of_user()] {
         explorer::apply(&mut store.below(below), ExplorerWish::default(), &exe);
     }
@@ -178,6 +181,10 @@ fn close_others(exe: &Path) {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+/// The installer's test must not take away the real one.
+fn package_name(below: Option<&str>) -> String {
+    format!("{}{}", package::NAME, if below.is_some() { ".Test" } else { "" })
+}
 /// What the installer wants, and the switches in the settings of an installed copy: always for everybody. `below`: another
 /// place in the registry, for its test. Nothing if it is about something else.
 fn for_everybody(verb: &str, more: &[OsString], settings: Option<&Path>, below: Option<&str>) -> Option<i32> {
@@ -190,6 +197,13 @@ fn for_everybody(verb: &str, more: &[OsString], settings: Option<&Path>, below: 
             let any = || explorer::state_of_any_version(&store, &own_path());
             let wish = if wish == "keep" { any() } else { ExplorerWish::from_text(wish) };
             let done = explorer::apply(&mut store, wish, &own_path());
+            // The package shows what is in the registry now. If Windows does not take it there is still the entry behind "Show more options".
+            let (name, exe, menu) = (package_name(below), own_path(), done && wish.menu);
+            let in_new_menu = menu && package::add(&name, &exe);
+            if !menu {
+                package::remove(&name, &exe, Duration::from_secs(5)); // it has nothing to show any more, so nobody has to wait
+            }
+            explorer::mark_archives(&mut store, &exe, in_new_menu);
             explorer::notify();
             i32::from(!done)
         }
@@ -276,6 +290,7 @@ fn run_app() -> i32 {
 
 /// The whole program.
 pub fn run() -> i32 {
+    furl_engine::load_nothing_from_current_folder();
     if EXTRACTOR {
         // the same for libraries that are only loaded later, see resources.rs
         _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };

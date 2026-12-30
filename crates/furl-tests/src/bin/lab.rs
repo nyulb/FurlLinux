@@ -16,8 +16,11 @@
 //!
 //! ```text
 //! runs      what the run coder is given, part by part
+//! weighed   the same for the coder that weighs
 //! sorted    blocks before they are sorted: the block sort and the run coder
 //! lz1       LZ with the search of the quick codec      lz2   the normal one     lz3   the thorough one
+//! mix       text foretold by many contexts
+//! foretell  programs and tables foretold bit by bit
 //! quick     the quick codec
 //! samples   pictures and sound
 //! ```
@@ -33,27 +36,34 @@ use furl_engine::archive::pieces::{lanes_for, part_begin, samples_payload};
 use furl_engine::base::Buffer;
 use furl_engine::base::pool::{Pool, Priority};
 use furl_engine::codec::samples::{self, Shape};
-use furl_engine::codec::{Vintage, bwt, lz, quick, runs};
+use furl_engine::codec::{Vintage, bwt, foretell, lz, mix, quick, runs, weighed};
 use furl_tests::system::stay_on;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Test {
     Runs,
+    Weighed,
     Sorted,
     /// How the blocks are searched, and the whole stream.
-    Lz(lz::Effort, lz::Effort),
+    Lz(lz::Effort, lz::Effort, lz::Contents),
+    Mix,
+    Foretell,
     Quick,
     Samples,
 }
 fn test_of(name: &str) -> Test {
+    let of = if name.ends_with(".text") { lz::Contents::Text } else { lz::Contents::Other };
     match name.split('.').next().unwrap() {
         "runs" => Test::Runs,
+        "weighed" => Test::Weighed,
         "sorted" => Test::Sorted,
-        "lz1" => Test::Lz(lz::Effort::Quick, lz::Effort::Quick),
-        "lz2" => Test::Lz(lz::Effort::Normal, lz::Effort::Normal),
-        "lz3" => Test::Lz(lz::Effort::Thorough, lz::Effort::Thorough),
-        "lz-much" => Test::Lz(lz::Effort::Normal, lz::Effort::Quick),
-        "lz-scattered" => Test::Lz(lz::Effort::Fast, lz::Effort::Fast),
+        "lz1" => Test::Lz(lz::Effort::Quick, lz::Effort::Quick, of),
+        "lz2" => Test::Lz(lz::Effort::Normal, lz::Effort::Normal, of),
+        "lz3" => Test::Lz(lz::Effort::Thorough, lz::Effort::Thorough, of),
+        "lz-much" => Test::Lz(lz::Effort::Normal, lz::Effort::Quick, of),
+        "lz-scattered" => Test::Lz(lz::Effort::Fast, lz::Effort::Fast, of),
+        "mix" => Test::Mix,
+        "foretell" => Test::Foretell,
         "quick" => Test::Quick,
         "samples" => Test::Samples,
         _ => stop(&format!("there is no test for {name}")),
@@ -70,7 +80,7 @@ struct Record {
     bytes: Buffer<u8>,
     /// Where its blocks lie, and what size the archiver got for each.
     blocks: Vec<(usize, usize, usize)>,
-    /// Of a sorted block.
+    /// Of a sorted block; for one that is foretold the size of its tables.
     parts: usize,
     /// All that were tried.
     shapes: Vec<Shape>,
@@ -83,7 +93,8 @@ impl Record {
         let whole = |size: usize| vec![(0, bytes.len(), size)];
         let mut r = Self { test, bytes: own, blocks: Vec::new(), parts: 1, shapes: Vec::new() };
         match test {
-            Test::Runs => r.blocks = whole(n(0)),
+            Test::Runs | Test::Weighed | Test::Mix => r.blocks = whole(n(0)),
+            Test::Foretell => (r.parts, r.blocks) = (n(0), whole(n(1))),
             Test::Sorted => (r.parts, r.blocks) = (n(0), whole(n(1))),
             // borders of blocks, then their sizes
             Test::Lz(..) | Test::Quick => {
@@ -127,7 +138,10 @@ fn load(path: &Path) -> Vec<Record> {
 struct Space {
     sort: bwt::Workspace,
     runs: runs::Workspace,
+    weighed: weighed::Workspace,
     lz: lz::Workspace,
+    mix: mix::Workspace,
+    foretell: foretell::Workspace,
     quick: quick::Workspace,
     samples: samples::Workspace,
     sorted: Buffer<u8>,
@@ -148,6 +162,10 @@ fn pack(r: &Record, block: usize, far: Option<&lz::FarIndex>, s: &mut Space) -> 
                 s.out.resize(runs::bound(n));
                 or_plain(runs::encode(from, n, s.out.mut_ptr(), &mut s.runs), n)
             }
+            Test::Weighed => {
+                s.out.resize(n);
+                or_plain(weighed::encode(from, n, s.out.mut_ptr(), &mut s.weighed), n)
+            }
             Test::Sorted => {
                 let mut starts = vec![0; lanes_for(n)];
                 s.sorted.resize(n);
@@ -159,13 +177,21 @@ fn pack(r: &Record, block: usize, far: Option<&lz::FarIndex>, s: &mut Space) -> 
                 };
                 (0..r.parts).map(part).sum()
             }
-            Test::Lz(effort, _) => {
+            Test::Lz(effort, _, of) => {
                 s.out.resize(lz::bound(n));
                 let mut room = core::mem::take(&mut s.lz.hints);
                 let hints = far.map_or(&[][..], |far| far.matches(block, &mut room));
-                let size = lz::encode(r.bytes.ptr(), begin, end, hints, effort, s.out.mut_ptr(), &mut s.lz);
+                let size = lz::encode(r.bytes.ptr(), begin, end, of, hints, effort, s.out.mut_ptr(), &mut s.lz);
                 s.lz.hints = room;
                 if size == 0 { n } else { size }
+            }
+            Test::Mix => {
+                s.out.resize(n);
+                or_plain(mix::encode(from, n, s.out.mut_ptr(), &mut s.mix), n)
+            }
+            Test::Foretell => {
+                s.out.resize(n);
+                or_plain(foretell::encode(from, n, r.parts, s.out.mut_ptr(), &mut s.foretell), n)
             }
             Test::Quick => {
                 s.out.resize(quick::bound(n));
@@ -251,7 +277,7 @@ fn sizes(a: &Args) {
     let pool = Pool::new(a.threads as u32).unwrap_or_else(|_| stop("there are no threads"));
     let far: Vec<Option<lz::FarIndex>> = (records.iter())
         .map(|(_, r)| match r.test {
-            Test::Lz(search, effort) if search != lz::Effort::Quick => {
+            Test::Lz(search, effort, _) if search != lz::Effort::Quick => {
                 let borders: Vec<usize> = [0].into_iter().chain(r.blocks.iter().map(|b| b.1)).collect();
                 unsafe { lz::FarIndex::new(&r.bytes, &borders, effort, &pool, Priority::Urgent) }.ok()
             }
@@ -326,8 +352,8 @@ fn pick(a: &Args) {
                 *sum += end - begin;
                 let (n, size) = ((end - begin) as u32, size as u32);
                 let numbers: Vec<u32> = match r.test {
-                    Test::Runs => vec![size],
-                    Test::Sorted => vec![r.parts as u32, size],
+                    Test::Runs | Test::Weighed | Test::Mix => vec![size],
+                    Test::Sorted | Test::Foretell => vec![r.parts as u32, size],
                     Test::Lz(..) | Test::Quick => vec![0, n, size],
                     Test::Samples => {
                         let s = &r.shapes[0];
@@ -435,11 +461,14 @@ fn unpack(r: &Record, input: &Buffer<u8>, starts: &[u32], to: &mut Buffer<u8>, s
     unsafe {
         match r.test {
             Test::Runs => runs::decode(from, size, to, n, &mut s.runs),
+            Test::Weighed => weighed::decode(from, size, to, n, &mut s.weighed),
             Test::Sorted => bwt::inverse(from, n, starts, to, &mut s.sort),
             Test::Lz(..) => {
                 s.copies.clear();
-                lz::decode(from, size, to, n, 0, &mut s.copies, &mut false, &mut s.lz)
+                lz::decode(from, size, to, n, 0, Vintage::Latest, &mut s.copies, &mut false, &mut s.lz)
             }
+            Test::Mix => mix::decode(from, size, to, n, n, &mut s.mix, &mut |_| ()),
+            Test::Foretell => foretell::decode(from, size, to, n, &mut s.foretell),
             Test::Quick => quick::decode(from, size, to, n, &mut s.quick),
             Test::Samples => samples::decode(from, size, to, n, &r.shapes[0], Vintage::Latest, &mut s.samples),
         }

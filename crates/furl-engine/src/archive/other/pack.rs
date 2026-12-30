@@ -1,19 +1,21 @@
 //! Packs a stream with many threads for the formats of others: cuts it into parts of a fixed size, packs each of them on its
 //! own and joins the results, so that they are one ordinary stream again. The parts are packed by the system's library,
-//! which does that with a single thread, or with as many as it is told, however much memory that takes.
+//! which does that with a single thread, or with as many as it is told, however much memory that takes. What that one does not
+//! know, as on Windows 10, the library of 7-Zip packs in the same way.
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 
 use super::library::*;
+use super::seven_zip::{Coder, SevenZip};
 use super::zip::crc32;
 use crate::archive::progress::Status;
 use crate::base::heap::{self, Roomy};
 use crate::base::memory;
 use crate::base::pool::{Pool, Priority};
-use crate::base::system::to_wide;
+use crate::base::system::{self, to_wide};
 use crate::base::{Fault, Res, trace};
 use crate::codec::deflate::{BitSource, Inflater, Whole};
-use crate::{Errc, Error, Level, StopToken};
+use crate::{Errc, Error, Format, Level, Result, StopToken};
 
 /// Where bytes go, one after the other.
 pub type Out<'a> = &'a mut dyn FnMut(&[u8]) -> Res;
@@ -41,13 +43,13 @@ struct Strength {
 /// For LZMA the sizes follow from the dictionary: a part of two or three times its size hardly loses anything.
 const fn strength_of(method: Method, level: Level) -> Strength {
     let (level, part, memory) = match (method, level) {
-        (Method::Deflate, Level::Maximum) => (9, 2 * MEGA, MEGA),
+        (Method::Deflate, Level::Maximum | Level::Ultra) => (9, 2 * MEGA, MEGA),
         (Method::Deflate, Level::Balanced) => (6, 2 * MEGA, MEGA),
         (Method::Deflate, _) => (1, 2 * MEGA, MEGA),
         // whole blocks of 900,000 bytes
-        (Method::Bzip2, Level::Maximum | Level::Balanced) => (9, 3_600_000, 8 * MEGA),
+        (Method::Bzip2, Level::Ultra | Level::Maximum | Level::Balanced) => (9, 3_600_000, 8 * MEGA),
         (Method::Bzip2, _) => (1, 3_600_000, 8 * MEGA),
-        (_, Level::Maximum) => (8, 64 * MEGA, 370 * MEGA),
+        (_, Level::Maximum | Level::Ultra) => (8, 64 * MEGA, 370 * MEGA),
         (_, Level::Balanced) => (6, 16 * MEGA, 94 * MEGA),
         (_, _) => (1, 3 * MEGA, 9 * MEGA),
     };
@@ -201,6 +203,7 @@ pub struct Zstd {
 }
 impl Zstd {
     pub fn new(options: &str) -> Res<Self> {
+        can_make(Format::TarZst)?;
         let filter = Filter::new(Library::get()?.write_add_filter_zstd, options)?;
         Ok(Self { filter, check: Some(Xxh64::new()), begun: false })
     }
@@ -438,15 +441,82 @@ fn xz_end(blocks: &[(u64, u64)], header: &[u8]) -> Vec<u8> {
     b
 }
 
+/// An .xz file with a single block, as the system's library makes it.
+fn xz_file(lzma2: &[u8], data: &[u8], dictionary: u8) -> Vec<u8> {
+    // the checksum of the content is CRC32
+    let mut header = b"\xfd7zXZ\0\0\x01".to_vec();
+    header.extend_from_slice(&crc32(0, &header[6..]).to_le_bytes());
+    let mut block = vec![2, 0, 0x21, 1, dictionary, 0, 0, 0];
+    block.extend_from_slice(&crc32(0, &block).to_le_bytes());
+    let check = crc32(0, data).to_le_bytes();
+    let bare = block.len() + lzma2.len() + check.len();
+    let mut b = heap::list(header.len() + bare + 40);
+    b.add_all(&header);
+    b.add_all(&block);
+    b.add_all(lzma2);
+    fill_up(&mut b);
+    b.add_all(&check);
+    b.add_all(&xz_end(&[(bare as u64, data.len() as u64)], &header));
+    b
+}
+
+/// What the library of 7-Zip makes of it, for a system that cannot do it itself. The settings are those behind the levels of the usual one.
+fn pack_with_7zip(method: Method, level: Level, data: &[u8], stop: &StopToken) -> Res<Vec<u8>> {
+    let library = SevenZip::get().ok_or_else(|| Error::new(Errc::Unsupported, system::NEEDS_7ZIP, ""))?;
+    let strength = strength_of(method, level).level;
+    if method == Method::Bzip2 {
+        return library.pack(&Coder::Bzip2 { block: strength * 100_000 }, data, stop);
+    }
+    let known = dictionary(level);
+    // No more than there is to look back to, or a header of some hundred bytes would take 370 MB.
+    let whole = (2 | u32::from(known & 1)) << (known / 2 + 11);
+    let dictionary = data.len().next_power_of_two().clamp(4096, whole as usize) as u32;
+    let coder = if strength == 1 {
+        Coder::Lzma2 { dictionary, thorough: false, good: 128, tries: 8 }
+    } else {
+        Coder::Lzma2 { dictionary, thorough: true, good: 64, tries: 48 }
+    };
+    let lzma2 = library.pack(&coder, data, stop)?;
+    Ok(if method == Method::Xz { xz_file(&lzma2, data, known) } else { lzma2 })
+}
+
+/// An error that says what is missing if archives of this kind cannot be made here.
+pub fn can_make(format: Format) -> Result<()> {
+    if format.is_own() || format == Format::Zip {
+        return Ok(());
+    }
+    let lib = Library::get()?;
+    let there = match format {
+        Format::SevenZip | Format::TarXz => lib.write_add_filter_xz.is_some(),
+        Format::TarBz2 => lib.write_add_filter_bzip2.is_some(),
+        Format::TarZst if lib.write_add_filter_zstd.is_none() => {
+            return Err(Error::new(Errc::Unsupported, system::NEEDS_ZSTD, ""));
+        }
+        _ => true,
+    };
+    if there || SevenZip::get().is_some() {
+        return Ok(());
+    }
+    Err(Error::new(Errc::Unsupported, system::NEEDS_7ZIP, ""))
+}
+
 /// Everything at once, with the calling thread alone.
 pub fn pack_part(method: Method, level: Level, data: &[u8], stop: &StopToken) -> Res<Vec<u8>> {
     let _span = trace::span("pack for others");
     let lib = Library::get()?;
+    let filter = match method {
+        Method::Deflate => lib.write_add_filter_gzip,
+        Method::Bzip2 => lib.write_add_filter_bzip2,
+        Method::Xz | Method::Lzma2 => lib.write_add_filter_xz,
+    };
+    if filter.is_none() && method != Method::Deflate {
+        return pack_with_7zip(method, level, data, stop);
+    }
     let strength = strength_of(method, level).level;
     match method {
         Method::Deflate => {
             let options = format!("gzip:!timestamp,gzip:compression-level={strength}");
-            let mut out = filtered(lib.write_add_filter_gzip, &options, data, stop)?;
+            let mut out = filtered(filter, &options, data, stop)?;
             const HEAD: usize = 10;
             const TAIL: usize = 8;
             if out.len() < HEAD + TAIL + 1 || out[3] != 0 {
@@ -456,12 +526,10 @@ pub fn pack_part(method: Method, level: Level, data: &[u8], stop: &StopToken) ->
             out.drain(..HEAD);
             Ok(out)
         }
-        Method::Bzip2 => {
-            filtered(lib.write_add_filter_bzip2, &format!("bzip2:compression-level={strength}"), data, stop)
-        }
+        Method::Bzip2 => filtered(filter, &format!("bzip2:compression-level={strength}"), data, stop),
         Method::Xz | Method::Lzma2 => {
             let options = format!("xz:compression-level={strength},xz:threads=1");
-            let out = filtered(lib.write_add_filter_xz, &options, data, stop)?;
+            let out = filtered(filter, &options, data, stop)?;
             if method == Method::Xz {
                 return Ok(out);
             }

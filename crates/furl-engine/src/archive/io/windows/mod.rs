@@ -1,6 +1,8 @@
 //! Files and folders through the Win32 API: positional reads and writes from many threads, long paths, times.
+mod fresh;
 mod mapping;
 mod names;
+mod volumes;
 
 use core::ffi::c_void;
 use core::ptr::{from_ref, null, null_mut};
@@ -20,14 +22,16 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, ReleaseMutex, Sleep, WaitForSingleObject};
 
+pub use fresh::Fresh;
 pub use mapping::{Mapping, View, load_soon};
 pub use names::{
     CASE_MATTERS, Name, archive_name, disk_name, key_of, key_of_path, name_for, name_for_others, name_from_outside,
-    pattern_for, shown_path, usual_path, without_case,
+    name_length, pattern_for, shown_path, usual_path, without_case,
 };
+pub use volumes::{Place, paths_of, places_of, volumes};
 
 use super::scan::Facts;
-use super::{Disk, MadeUp, error_of, is_only_a, of_a_link};
+use super::{Disk, MadeUp, Occupant, error_of, is_only_a, of_a_link};
 use crate::archive::attributes::{ARCHIVE, HIDDEN, READ_ONLY, SYSTEM};
 use crate::base::heap::Roomy;
 use crate::{Errc, Result};
@@ -42,6 +46,8 @@ pub const NO_SUCH_FOLDER: u32 = ERROR_PATH_NOT_FOUND;
 pub const NOT_A_NAME: &str = "Windows does not take this name for a file.";
 /// Whether links can be made of what archives say about them. Here only administrators may do that.
 pub const HAS_LINKS: bool = false;
+/// Folders have sizes and dates of their own for the files in them. They only follow when a file is closed, and only under the name by which it was open: not under its other names (hard links).
+pub const LISTINGS_LAG: bool = true;
 /// Whether files have the modes that TAR archives and others tell.
 pub const HAS_MODES: bool = false;
 
@@ -153,6 +159,8 @@ impl File {
     pub fn identity(&self) -> Option<Identity> {
         Some(id_of(self.raw(), &self.path))
     }
+    /// Linux needs something that lasts longer than the file is open. Here nobody can replace a file while somebody else has it open to do the same.
+    pub fn claim(&self) {}
     fn open_shared(path: &Path, share: u32) -> Result<Self> {
         let h = Self::open_handle(&name_for(path), GENERIC_READ, share, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN);
         let handle = h.ok_or_else(|| last_error(path))?;
@@ -268,6 +276,8 @@ impl File {
     }
     /// Does not come back before everything that has been written is on the disk, in whatever caches it was.
     pub fn flush(&self) -> Result {
+        #[cfg(test)]
+        crate::archive::io::FLUSHED.with(|n| n.set(n.get() + 1));
         if unsafe { FlushFileBuffers(self.raw()) } == 0 { Err(last_error(&self.path)) } else { Ok(()) }
     }
     fn set<T>(&self, what: FILE_INFO_BY_HANDLE_CLASS, info: &T) -> Result {
@@ -337,7 +347,7 @@ impl File {
     }
 }
 
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Identity {
     /// Which disk, and which file there.
     Number(u64, [u8; 16]),
@@ -692,6 +702,22 @@ fn own_facts_of(path: &Path) -> Result<Facts> {
 /// What a new file would replace, with its size and time.
 pub fn in_the_way(path: &Path) -> Option<(u64, u64)> {
     own_facts_of(path).ok().map(|facts| (facts.size, facts.modified))
+}
+/// What stands there, link or not.
+pub fn occupant(path: &Path) -> Option<Occupant> {
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    let (mut d, name) = (BY_HANDLE_FILE_INFORMATION::default(), name_for(path));
+    let file = File::open_handle(&name, FILE_READ_ATTRIBUTES, File::ALL, OPEN_EXISTING, flags);
+    // mostly there is nothing, and that is known now
+    if file.is_none() && matches!(unsafe { GetLastError() }, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        return None;
+    }
+    if let Some(h) = file.filter(|h| unsafe { GetFileInformationByHandle(h.as_raw_handle(), &mut d) } != 0) {
+        let size = joined(d.nFileSizeHigh, d.nFileSizeLow);
+        let which = Some(id_of(h.as_raw_handle(), path));
+        return Some(Occupant { which, size, modified: ticks(d.ftLastWriteTime) });
+    }
+    in_the_way(path).map(|(size, modified)| Occupant { which: None, size, modified })
 }
 struct Search(HANDLE);
 impl Drop for Search {

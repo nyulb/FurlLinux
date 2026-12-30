@@ -1,9 +1,14 @@
 //! Partition tables: which volumes there are on a disk, and the table for a disk that is made up around a single one.
+use std::path::Path;
+use std::sync::Mutex;
+
 use super::ntfs::Ntfs;
 use super::{Disk, MB};
+use crate::Result;
 use crate::archive::other::crc32;
 use crate::base::Res;
 use crate::base::heap::{self, Roomy};
+use crate::base::pool::lock;
 
 /// A part of a disk, in bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,6 +26,16 @@ pub enum Layout {
     Unknown,
 }
 
+#[cfg(any(windows, test))] // only Windows has anything to compare with
+impl Layout {
+    /// Whether each of these volumes lies in one of the partitions.
+    pub fn has_all(&self, volumes: &[Part]) -> bool {
+        let Layout::Parts(parts) = self else { return *self == Layout::Volume };
+        let is_in = |v: &Part, p: &Part| p.at <= v.at && v.at + v.size <= p.at + p.size;
+        volumes.iter().all(|v| parts.iter().any(|p| is_in(v, p)))
+    }
+}
+
 /// More than anybody can make with Windows.
 const MOST_PARTS: usize = 128;
 const SIGNATURE: &[u8] = b"EFI PART";
@@ -32,8 +47,40 @@ fn u64_at(data: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
 }
 
-/// With the size of a sector in which it counts.
-pub fn look(disk: &dyn Disk) -> Res<(Layout, u64)> {
+/// A disk that notes what has been read of it.
+struct Noting<'a> {
+    disk: &'a dyn Disk,
+    read: Mutex<Vec<Part>>,
+}
+impl Disk for Noting<'_> {
+    fn size(&self) -> u64 {
+        self.disk.size()
+    }
+    fn sector(&self) -> u32 {
+        self.disk.sector()
+    }
+    fn read(&self, at: u64, to: &mut [u8]) -> Result {
+        lock(&self.read).add(Part { at, size: to.len() as u64 });
+        self.disk.read(at, to)
+    }
+    fn path(&self) -> &Path {
+        self.disk.path()
+    }
+}
+/// What is known of a disk.
+pub struct Table {
+    pub layout: Layout,
+    /// The size of a sector in which it counts.
+    pub sector: u64,
+    /// All places where that stands. They can lie anywhere on the disk, and a copy without one of them has other partitions, or none.
+    pub places: Vec<Part>,
+}
+pub fn look(disk: &dyn Disk) -> Res<Table> {
+    let disk = Noting { disk, read: Mutex::default() };
+    let (layout, sector) = find(&disk)?;
+    Ok(Table { layout, sector, places: core::mem::take(&mut *lock(&disk.read)) })
+}
+fn find(disk: &dyn Disk) -> Res<(Layout, u64)> {
     let mut start = [0; 512];
     if disk.size() < 512 {
         return Ok((Layout::Unknown, 512));
@@ -49,7 +96,9 @@ pub fn look(disk: &dyn Disk) -> Res<(Layout, u64)> {
     };
     for &sector in sectors {
         for at in [1, (disk.size() / sector).saturating_sub(1)] {
-            if let Some(parts) = gpt(disk, sector, at)? {
+            if let Some((parts, other)) = gpt(disk, sector, at)? {
+                // There are two of these tables, and the other one is read as well, so that it is known where it lies: a disk that has become larger can have it in the middle.
+                _ = gpt(disk, sector, other);
                 return Ok((Layout::Parts(parts), sector));
             }
         }
@@ -66,16 +115,26 @@ pub fn look(disk: &dyn Disk) -> Res<(Layout, u64)> {
     }
     Ok((Layout::Unknown, sectors[0]))
 }
+#[test]
+fn volumes_in_partitions() {
+    let part = |at: u64, size: u64| Part { at, size };
+    let layout = Layout::Parts(vec![part(100, 50), part(200, 100)]);
+    assert!(layout.has_all(&[]) && layout.has_all(&[part(200, 100), part(110, 40)]));
+    for v in [part(150, 10), part(90, 20), part(290, 20), part(100, 200)] {
+        assert!(!layout.has_all(&[part(200, 100), v]), "{v:?}");
+    }
+    assert!(!Layout::Unknown.has_all(&[]) && Layout::Volume.has_all(&[part(0, 1000)]));
+}
 /// They lie on the disk, one behind the other.
 fn in_order(mut parts: Vec<Part>, disk: &dyn Disk) -> Option<Vec<Part>> {
     parts.sort_unstable_by_key(|p| p.at);
     let fit = parts.windows(2).all(|p| p[0].at + p[0].size <= p[1].at);
     (fit && parts.last().is_none_or(|p| p.at + p.size <= disk.size())).then_some(parts)
 }
-/// The table with its head in this sector. None if there is none, or a damaged one.
-fn gpt(disk: &dyn Disk, sector: u64, at: u64) -> Res<Option<Vec<Part>>> {
+/// The table with its head in this sector, and where the head of the other one is. None if there is none, or a damaged one.
+fn gpt(disk: &dyn Disk, sector: u64, at: u64) -> Res<Option<(Vec<Part>, u64)>> {
     let mut head: Vec<u8> = heap::filled(0, sector as usize);
-    if (at + 1) * sector > disk.size() {
+    if at >= disk.size() / sector {
         return Ok(None);
     }
     disk.read(at * sector, &mut head)?;
@@ -83,7 +142,7 @@ fn gpt(disk: &dyn Disk, sector: u64, at: u64) -> Res<Option<Vec<Part>>> {
     if &head[..8] != SIGNATURE || !(92..=512).contains(&size) {
         return Ok(None);
     }
-    let (check, first) = (u32_at(&head, 16), u64_at(&head, 72));
+    let (check, other, first) = (u32_at(&head, 16), u64_at(&head, 32), u64_at(&head, 72));
     let (count, each, of_all) = (u32_at(&head, 80), u32_at(&head, 84), u32_at(&head, 88));
     head[16..20].fill(0);
     let fits = (1..=1024).contains(&count) && each % 128 == 0 && (128..=4096).contains(&each);
@@ -106,7 +165,7 @@ fn gpt(disk: &dyn Disk, sector: u64, at: u64) -> Res<Option<Vec<Part>>> {
         }
         parts.add(Part { at, size });
     }
-    Ok(in_order(parts, disk))
+    Ok(in_order(parts, disk).map(|parts| (parts, other)))
 }
 /// The older kind: four entries in the first sector, one of which can lead to a chain of others.
 fn mbr(disk: &dyn Disk, sector: u64, start: &[u8; 512]) -> Res<Option<Vec<Part>>> {
@@ -223,6 +282,10 @@ mod tests {
     fn part(at: u64, size: u64) -> Part {
         Part { at, size }
     }
+    fn seen(disk: &[u8], sector: u32) -> (Layout, u64) {
+        let table = look(&Bytes(disk.to_vec(), sector)).ok().unwrap();
+        (table.layout, table.sector)
+    }
     /// An entry of the older kind of table.
     fn put(disk: &mut [u8], table: usize, i: usize, kind: u8, first: u32, count: u32) {
         let e = &mut disk[table + 446 + 16 * i..][..16];
@@ -243,14 +306,14 @@ mod tests {
             let end = disk.len() - f.back.len();
             disk[end..].copy_from_slice(&f.back);
             let layout = (Layout::Parts(vec![part(MB, volume)]), sector);
-            assert_eq!(look(&Bytes(disk.clone(), 0)).ok().unwrap(), layout);
+            assert_eq!(seen(&disk, 0), layout);
             // the front one is damaged: there is another one at the end
             disk[sector as usize + 40] ^= 1;
-            assert_eq!(look(&Bytes(disk.clone(), sector as u32)).ok().unwrap(), layout);
+            assert_eq!(seen(&disk, sector as u32), layout);
             // both are
             let last = disk.len() - sector as usize;
             disk[last + 40] ^= 1;
-            assert_eq!(look(&Bytes(disk, sector as u32)).ok().unwrap().0, Layout::Unknown);
+            assert_eq!(seen(&disk, sector as u32).0, Layout::Unknown);
         }
     }
 
@@ -264,18 +327,14 @@ mod tests {
         put(&mut disk, 1500 * 512, 0, 7, 1, 20);
         let of = |at: u64, size: u64| part(at * 512, size * 512);
         let parts = Layout::Parts(vec![of(100, 200), of(1010, 90), of(1501, 20)]);
-        assert_eq!(look(&Bytes(disk.clone(), 512)).ok().unwrap(), (parts, 512));
-        assert_eq!(
-            look(&Bytes(disk.clone(), 0)).ok().unwrap().0,
-            Layout::Unknown,
-            "nobody can tell the size of a sector"
-        );
+        assert_eq!(seen(&disk, 512), (parts, 512));
+        assert_eq!(seen(&disk, 0).0, Layout::Unknown, "nobody can tell the size of a sector");
 
         // a chain that leads back to itself, partitions one over the other, or beyond the end
         let bad = |change: &dyn Fn(&mut [u8])| {
             let mut disk = disk.clone();
             change(&mut disk);
-            look(&Bytes(disk, 512)).ok().unwrap().0 == Layout::Unknown
+            seen(&disk, 512).0 == Layout::Unknown
         };
         assert!(bad(&|d| put(d, 1500 * 512, 1, 5, 500, 100)));
         // the same with nothing in it, which would go on for ever

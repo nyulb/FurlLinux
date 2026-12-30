@@ -1,0 +1,470 @@
+{
+ "enwik8": {
+  "what": "the first 100 million bytes of the English Wikipedia of 2006, one file of text",
+  "by": "Matt Mahoney, Large Text Compression Benchmark",
+  "page": "https://mattmahoney.net/dc/textdata.html",
+  "terms": "text of Wikipedia: CC BY-SA and GFDL",
+  "only": "enwik8",
+  "parts": [
+   {
+    "url": "https://mattmahoney.net/dc/enwik8.zip",
+    "how": "zip",
+    "bytes": 36445475,
+    "sha256": "547994d9980ebed1288380d652999f38a14fe291a6247c157c3d33d4932534bc"
+   }
+  ],
+  "files": 1,
+  "bytes": 100000000,
+  "contents": "b4b6619cb78ee748304961bd811afa23fc0c11cc2ac99168caca0b75bdfa4977"
+ },
+ "linux-6.12.tar": {
+  "what": "source code of the Linux kernel 6.12, one TAR file",
+  "by": "kernel.org",
+  "page": "https://www.kernel.org/",
+  "terms": "GPL-2.0 with the exception for system calls",
+  "parts": [
+   {
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz",
+    "how": "xz",
+    "bytes": 147906904,
+    "sha256": "b1a2562be56e42afb3f8489d4c2a7ac472ac23098f1ef1c1e40da601f54625eb"
+   }
+  ],
+  "files": 1,
+  "bytes": 1546106880,
+  "contents": "0c0df73c6b324ae0d7b415111b983c00519ac6ac5eb6257495c2bdccb333d3c1"
+ },
+ "govdocs1-001": {
+  "what": "documents from web sites of the US government: PDF, Word, Excel, PowerPoint, HTML, text, pictures; 976 files, one of a thousand parts of that collection",
+  "by": "Digital Corpora, GovDocs1",
+  "page": "https://digitalcorpora.org/corpora/file-corpora/files/",
+  "terms": "may be used and passed on freely, says the page",
+  "parts": [
+   {
+    "url": "https://digitalcorpora.s3.amazonaws.com/corpora/files/govdocs1/zipfiles/001.zip",
+    "how": "zip",
+    "bytes": 290926059,
+    "sha256": "bb3d9c7a68c00b5da108a5614efd2922b53604a6824324f6ab392282d786e384"
+   }
+  ],
+  "files": 976,
+  "bytes": 649071391,
+  "contents": "690b6a2a6d840c359d5ad6ad1780176a2b2c3e931ac1e8b1ffde8672ccc5d41f"
+ },
+ "kodak": {
+  "what": "24 photographs without losses, PNG",
+  "by": "Eastman Kodak, by way of Rich Franzen",
+  "page": "https://r0k.us/graphics/kodak/",
+  "terms": "released by Kodak for unrestricted use, says the page",
+  "parts": [
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim01.png",
+    "how": "file",
+    "to": "kodim01.png",
+    "bytes": 736501,
+    "sha256": "a56e27cbf5f843c048b6af1d6e090760e9c92fadba88b7dee0205918a37523bd"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim02.png",
+    "how": "file",
+    "to": "kodim02.png",
+    "bytes": 617995,
+    "sha256": "4f4b74a79237e311d72cad958237b5f7088d8bce1c82305ebefe1a70e3022dfd"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim03.png",
+    "how": "file",
+    "to": "kodim03.png",
+    "bytes": 502888,
+    "sha256": "e25ca1ff2f0c0cb5fdfd5f9b0a0bb21ac4c3de3c84a67f35b09a85d3306249db"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim04.png",
+    "how": "file",
+    "to": "kodim04.png",
+    "bytes": 637432,
+    "sha256": "e3b946107c5d3441c022f678d0c3caf1e224d81b1604ba840a4f88e562de61aa"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim05.png",
+    "how": "file",
+    "to": "kodim05.png",
+    "bytes": 785610,
+    "sha256": "10349e963c5c813d327852f82c1795fa4148d69fedffc4c589bee458e3ac3d53"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim06.png",
+    "how": "file",
+    "to": "kodim06.png",
+    "bytes": 618959,
+    "sha256": "363510303b715d4cbc384e1ce227e466b613a09e1b71ae985882bf8e7fbd9b18"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim07.png",
+    "how": "file",
+    "to": "kodim07.png",
+    "bytes": 566322,
+    "sha256": "b77d3f006f42414bb242222e0482e750c0fb9e5ee8d4bed2f6f11c5605fe54a4"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim08.png",
+    "how": "file",
+    "to": "kodim08.png",
+    "bytes": 788470,
+    "sha256": "ba23983c76b4832ee0e8af0592664756841a16779acd69f792e268fb6d13d6e7"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim09.png",
+    "how": "file",
+    "to": "kodim09.png",
+    "bytes": 582899,
+    "sha256": "6a4361c2fc194feb4edaa9f9a4a0620fb9943e460ac7fdf037fb0f6dd6607a7d"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim10.png",
+    "how": "file",
+    "to": "kodim10.png",
+    "bytes": 593463,
+    "sha256": "9dfb70f5867c29ff9ed6313683f19b3d867849e40fbc0c4c54a4a89df341cf23"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim11.png",
+    "how": "file",
+    "to": "kodim11.png",
+    "bytes": 621023,
+    "sha256": "7936814b58b5387fce2e4e2488b4ec830dadd95fa9520f358ddb30990b50f2b6"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim12.png",
+    "how": "file",
+    "to": "kodim12.png",
+    "bytes": 531024,
+    "sha256": "d78c37c2f04f23761ed2367dd77e2db584ddd4c3950833fecf89f199a8126980"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim13.png",
+    "how": "file",
+    "to": "kodim13.png",
+    "bytes": 822712,
+    "sha256": "bc34a3ce58dea09dce1704c997171602de90cb34d0c8503a988b77f473d39b08"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim14.png",
+    "how": "file",
+    "to": "kodim14.png",
+    "bytes": 692201,
+    "sha256": "55a94550ff18f3246c4074fd32b77b0c74447c26b6ad274d564d999c0450ba6e"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim15.png",
+    "how": "file",
+    "to": "kodim15.png",
+    "bytes": 612582,
+    "sha256": "7538cbb80cb9103606c48b806eae57d56c885c7f90b9b3be70a41160f9cbb683"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim16.png",
+    "how": "file",
+    "to": "kodim16.png",
+    "bytes": 534247,
+    "sha256": "a89c7268ccd4718ba424a99fc4643c572cf692ca6eae887185ceb4e9f11d2e54"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim17.png",
+    "how": "file",
+    "to": "kodim17.png",
+    "bytes": 602078,
+    "sha256": "37afcc89fbdcb76d9518e04b2fc011027e2f4cd14b3b2f83cefd721641a47c5b"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim18.png",
+    "how": "file",
+    "to": "kodim18.png",
+    "bytes": 780947,
+    "sha256": "1a9258c365988961d87a0598725b609139c303ad48a5aad6c503c3b1a87849aa"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim19.png",
+    "how": "file",
+    "to": "kodim19.png",
+    "bytes": 671476,
+    "sha256": "b7450b264b1b0a411390d8931b112c27905a992520fc90569dc4b920aa32bbdc"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim20.png",
+    "how": "file",
+    "to": "kodim20.png",
+    "bytes": 492462,
+    "sha256": "3b46c71e3b92a563820ba32936be8330c586c41f938efd94be938386aae4328a"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim21.png",
+    "how": "file",
+    "to": "kodim21.png",
+    "bytes": 637051,
+    "sha256": "ac958597c82073f6bb65129c68f72b651db5b9efd82e11547d07350214bc268b"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim22.png",
+    "how": "file",
+    "to": "kodim22.png",
+    "bytes": 701970,
+    "sha256": "1cee58eb1f2d9c7ebb254d208a03c783ce6cf2c4d8c2cf45e235dd23b4ce1b29"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim23.png",
+    "how": "file",
+    "to": "kodim23.png",
+    "bytes": 557596,
+    "sha256": "e3111a2fd4da24af15d6459ef9eacfe54106b38e27b4a21821b75c3f5d2d5baf"
+   },
+   {
+    "url": "https://r0k.us/graphics/kodak/kodak/kodim24.png",
+    "how": "file",
+    "to": "kodim24.png",
+    "bytes": 706397,
+    "sha256": "1071c68372cc5a01435c2c225a5cf7d4bb803846ec08bb6b3d6721b156d7cb96"
+   }
+  ],
+  "files": 24,
+  "bytes": 15394305,
+  "contents": "13c76005a827c4358c541630cefe90f440d9da44aa7ad26b036838a38bc1b1f0"
+ },
+ "loghub": {
+  "what": "logs of servers, phones and programs: all sets of Loghub whose download is below 10 MB",
+  "by": "Loghub (Zhu, He, He, Liu, Lyu: a large collection of system log datasets, ISSRE 2023)",
+  "page": "https://zenodo.org/records/8196385",
+  "terms": "CC BY 4.0",
+  "parts": [
+   {
+    "url": "https://zenodo.org/api/records/8196385/files/Apache.tar.gz/content",
+    "how": "tar.gz",
+    "to": "Apache",
+    "bytes": 262905,
+    "sha256": "f2cb5014453c8a0f71596838e1639a2131ff6d360839ad280409f621a6cac452"
+   },
+   {
+    "url": "https://zenodo.org/api/records/8196385/files/Hadoop.zip/content",
+    "how": "zip",
+    "to": "Hadoop",
+    "bytes": 3416419,
+    "sha256": "79e63c6521e90ae164754a29d13e04e0c6c5e782490a7fe1e2b124f4f5737ced"
+   },
+   {
+    "url": "https://zenodo.org/api/records/8196385/files/HealthApp.tar.gz/content",
+    "how": "tar.gz",
+    "to": "HealthApp",
+    "bytes": 2296618,
+    "sha256": "157f5ae299b2cc3ece65d61541ade6f5f4282d428bb0cddb50f6b466d3ee6ffd"
+   },
+   {
+    "url": "https://zenodo.org/api/records/8196385/files/HPC.zip/content",
+    "how": "zip",
+    "to": "HPC",
+    "bytes": 2975898,
+    "sha256": "3df2d31235c441083d8bee41f15bebd9ca5997f1a2ba9e6a967118865dfb1811"
+   },
+   {
+    "url": "https://zenodo.org/api/records/8196385/files/Linux.tar.gz/content",
+    "how": "tar.gz",
+    "to": "Linux",
+    "bytes": 232039,
+    "sha256": "7e1f820d8d45ae086032e515d9ce8d079a102a9b37dcff5b41a8e60b1f857820"
+   },
+   {
+    "url": "https://zenodo.org/api/records/8196385/files/Mac.tar.gz/content",
+    "how": "tar.gz",
+    "to": "Mac",
+    "bytes": 1489372,
+    "sha256": "a3ebaae341af38f397924cc4f00f2e0e95ff9db4e97abd0dd23986eda239a5a3"
+   },
+   {
+    "url": "https://zenodo.org/api/records/8196385/files/OpenStack.tar.gz/content",
+    "how": "tar.gz",
+    "to": "OpenStack",
+    "bytes": 5394691,
+    "sha256": "87c98c5ed03262e05cdb7a6f3717033df76d88fda0f7d2db23bd9fa4200f1879"
+   },
+   {
+    "url": "https://zenodo.org/api/records/8196385/files/Proxifier.tar.gz/content",
+    "how": "tar.gz",
+    "to": "Proxifier",
+    "bytes": 172346,
+    "sha256": "b56d93eb87188e1284b5b35e92cb6f4151aec22975d82c5387d8e81a52d2a96d"
+   },
+   {
+    "url": "https://zenodo.org/api/records/8196385/files/SSH.tar.gz/content",
+    "how": "tar.gz",
+    "to": "SSH",
+    "bytes": 4596666,
+    "sha256": "296610a35773f58b7c295e5407fc5ccdf48beb3c544fc14a6309addf904a2712"
+   },
+   {
+    "url": "https://zenodo.org/api/records/8196385/files/Zookeeper.tar.gz/content",
+    "how": "tar.gz",
+    "to": "Zookeeper",
+    "bytes": 459911,
+    "sha256": "ea350b0d3ff22bca4764ae4a1521bd1b79c448db4ee99aac02fd82b9a0995f19"
+   }
+  ],
+  "files": 993,
+  "bytes": 277877992,
+  "contents": "f0410dfc3ba43b7b6b51499edcb0e151de25c356314fa75a39c44b657b57abef"
+ },
+ "covertype": {
+  "what": "a table of 581,012 pieces of forest with 55 numbers each, as text",
+  "by": "Jock Blackard, UCI Machine Learning Repository",
+  "page": "https://archive.ics.uci.edu/dataset/31/covertype",
+  "terms": "CC BY 4.0",
+  "then": [
+   "covtype.data.gz"
+  ],
+  "parts": [
+   {
+    "url": "https://archive.ics.uci.edu/static/public/31/covertype.zip",
+    "how": "zip",
+    "bytes": 11251206,
+    "sha256": "89a975c2457cd48e824238ae43c5a3cb762e42c4b4078d9b44a4514055105f6d"
+   }
+  ],
+  "files": 3,
+  "bytes": 75188774,
+  "contents": "e2fda8ef34ab9140ad26322fd05c0236995fec36ad9e791e53ddbd4cd2e58c8a"
+ },
+ "minilm.safetensors": {
+  "what": "a small neural network for language, 32-bit floating point numbers",
+  "by": "Sentence Transformers, all-MiniLM-L6-v2",
+  "page": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2",
+  "terms": "Apache-2.0",
+  "parts": [
+   {
+    "url": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/model.safetensors",
+    "how": "file",
+    "bytes": 90868376,
+    "sha256": "53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db"
+   }
+  ],
+  "files": 1,
+  "bytes": 90868376,
+  "contents": "a5473cfa36aec10fa20a9cc3051eefad979b41555ac540aa77b719732b292518"
+ },
+ "vlc-3.0.21": {
+  "what": "a program for Windows, 64 bits, with its libraries, skins and translations",
+  "by": "VideoLAN",
+  "page": "https://www.videolan.org/vlc/",
+  "terms": "GPL-2.0 or later",
+  "parts": [
+   {
+    "url": "https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.zip",
+    "how": "zip",
+    "bytes": 77665682,
+    "sha256": "a0b7ec02b50adf6417eed014fb8df50af39690505a4225b85b3dc2ed17d14843"
+   }
+  ],
+  "files": 591,
+  "bytes": 189355723,
+  "contents": "f73098ffc55da4826dcb50236095e4bb52dc3643b906306f3e04c34b1c88c92f"
+ },
+ "ubuntu-24.04.3.tar": {
+  "what": "the base system of Ubuntu 24.04.3 for Intel and AMD processors, one TAR file",
+  "by": "Canonical",
+  "page": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/",
+  "terms": "free software under many licences, each in the package",
+  "parts": [
+   {
+    "url": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-amd64.tar.gz",
+    "how": "gz",
+    "bytes": 29983772,
+    "sha256": "6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9"
+   }
+  ],
+  "files": 1,
+  "bytes": 84101120,
+  "contents": "bb5bfd841288965e1e40f0ed92a30beffbbbb113f609c252582021f16bc5a6a7"
+ },
+ "freedoom-0.13.0": {
+  "what": "a game: levels, pictures, sounds and music in two WAD files",
+  "by": "the Freedoom project",
+  "page": "https://freedoom.github.io/",
+  "terms": "BSD, 3 clauses",
+  "parts": [
+   {
+    "url": "https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip",
+    "how": "zip",
+    "bytes": 24143781,
+    "sha256": "3f9b264f3e3ce503b4fb7f6bdcb1f419d93c7b546f4df3e874dd878db9688f59"
+   }
+  ],
+  "files": 10,
+  "bytes": 61716528,
+  "contents": "381bda11350fec6015a202933ad8a96c8990bf7b3bb9d8625d4da3a4ab55553b"
+ },
+ "nsynth-test": {
+  "what": "4,096 notes of instruments, 16-bit WAV, and a JSON file about them",
+  "by": "Magenta, Google: NSynth, the part for tests",
+  "page": "https://magenta.tensorflow.org/datasets/nsynth",
+  "terms": "CC BY 4.0",
+  "parts": [
+   {
+    "url": "http://download.magenta.tensorflow.org/datasets/nsynth/nsynth-test.jsonwav.tar.gz",
+    "how": "tar.gz",
+    "bytes": 349501546,
+    "sha256": "0f9ba5d62beba9ec4612f918d19f5e87a681822f1c566124f05fe8b27a51934c"
+   }
+  ],
+  "files": 4097,
+  "bytes": 527324203,
+  "contents": "94a19f4527df5bccb3b80705ac45bd778ee72c72fe43c152af735ea578972368"
+ },
+ "stanford-dragon": {
+  "what": "a scanned figure as a mesh of points and triangles, in four resolutions, PLY as text",
+  "by": "Stanford 3D Scanning Repository",
+  "page": "https://graphics.stanford.edu/data/3Dscanrep/",
+  "terms": "free for research, not for commercial use without asking",
+  "parts": [
+   {
+    "url": "https://graphics.stanford.edu/pub/3Dscanrep/dragon/dragon_recon.tar.gz",
+    "how": "tar.gz",
+    "bytes": 11197764,
+    "sha256": "74ac1d90989c9b1732edee82d57e9ce71452144cf4355f108d8c9c616d28d02f"
+   }
+  ],
+  "files": 5,
+  "bytes": 43189125,
+  "contents": "ae5e55440529cde093f32f71f3a815832c7c7f219819aa3c6dfdd226e66da5ae"
+ },
+ "github-users": {
+  "what": "records about users of GitHub, a small JSON file each",
+  "by": "the zstd project, as a sample for its dictionaries",
+  "page": "https://github.com/facebook/zstd/releases/tag/v1.1.3",
+  "terms": "published with zstd 1.1.3, without terms of its own",
+  "parts": [
+   {
+    "url": "https://github.com/facebook/zstd/releases/download/v1.1.3/github_users_sample_set.tar.zst",
+    "how": "tar.zst",
+    "bytes": 585218,
+    "sha256": "e35074abe4db6a888f19bcc12ad56c760bec2ca86bb7dff18bb4967789fc0de1"
+   }
+  ],
+  "files": 9114,
+  "bytes": 7484607,
+  "contents": "41837c537eca656d4835e32b365a0c96c125ad724529dbe28da9c97f6f383894"
+ },
+ "flowers17": {
+  "what": "1,360 photographs of flowers, JPEG",
+  "by": "Visual Geometry Group, University of Oxford",
+  "page": "https://www.robots.ox.ac.uk/~vgg/data/flowers/17/",
+  "terms": "for research; the photographs belong to those who took them",
+  "parts": [
+   {
+    "url": "https://www.robots.ox.ac.uk/~vgg/data/flowers/17/17flowers.tgz",
+    "how": "tar.gz",
+    "bytes": 60270631,
+    "sha256": "fe38a60f8b4a95e657551247d3e7d799a3fafcdbc595be504b12839967823d70"
+   }
+  ],
+  "files": 1362,
+  "bytes": 60640185,
+  "contents": "bfcd7bff4828b6125eb2f8a8ceff9c8a9a05dee2d59b083812bc968a0fc50188"
+ }
+}

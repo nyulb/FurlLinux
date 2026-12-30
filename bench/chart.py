@@ -1,32 +1,9 @@
-"""Draws the chart in the README from measured numbers, for light and for dark pages, and writes the tables in docs/BENCHMARKS.md.
+"""Draws the graphs for bench/evidence.py: plain bars that begin at zero, with a number on each, because people have to understand them at first sight. Furl has a colour, everything else is there to compare with.
 
-    python bench/compare.py --json docs/benchmarks.json input...      measures and writes the numbers down
-    python bench/chart.py                                             docs/images/benchmarks-light.svg, -dark.svg, docs/BENCHMARKS.md
-
-One block for every input, with a bar for every tool: size, time to pack, time to unpack. Bars begin at zero, and every one says its value, so
-there are no axes. Furl has a colour, everything else is there to compare with. The tables stand between "<!-- numbers: INPUT -->" and "<!-- end -->".
+SVG files for light and for dark pages, without anything that has to be installed. After a change look at them: numbers can run into each other.
 """
-import json, os, re
 from xml.sax.saxutils import escape
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# input, title, what it is
-PANELS = [
-    ("py", "A folder", "Python's source code, {mb} in {files} files"),
-    ("silesia.tar", "One large file", "The Silesia corpus with mixed contents, {mb}"),
-    ("packages", "Files that are packed already", "Packages for .NET, Java and Rust, which are ZIP and GZIP files, {mb} in {files} files"),
-    ("bigfolder", "A large folder with much in common", "A project with all that its compiler left there, {mb} in {files} files"),
-]
-# names in the measurements, name in the chart, whether it is Furl
-TOOLS = [
-    (("Furl -1",), "Furl Fast", True),
-    (("Furl -2 (default)",), "Furl Balanced", True),
-    (("Furl -3",), "Furl Maximum", True),
-    (("zstd (default, -3)", "tar + zstd (default, -3)"), "zstd", False),
-    (("7-Zip (default, -mx5)",), "7-Zip", False),
-    (("7-Zip -mx9",), "7-Zip Ultra", False),
-]
-COLUMNS = [("Size", lambda r: r["size"] / 1e6), ("Time to pack", lambda r: r["pack"][0]), ("Time to unpack", lambda r: r["unpack"][0])]
 # Furl's coral from the app, one step for each background; all others from the usual greys
 THEMES = {
     "light": dict(furl="#e0562a", other="#8d939a", ink="#191919", second="#5c6167", line="#c9ccd0"),
@@ -43,94 +20,77 @@ def number(v, unit):
     return f"{text} {unit}"
 
 
-def bar(x, y, w, color):
-    """Square where it begins, round where it ends."""
-    w = max(w, 1.5)
-    r = min(4, w / 2)
-    return (f'<path fill="{color}" d="M{x:.1f} {y}h{w - r:.1f}a{r:.1f} {r:.1f} 0 0 1 {r:.1f} {r:.1f}v{BAR - 2 * r:.1f}'
-            f'a{r:.1f} {r:.1f} 0 0 1 {-r:.1f} {r:.1f}h{-(w - r):.1f}z"/>')
+def bar(x, y, w, color, high=BAR):
+    """Square where it begins, round where it ends. To the left if `w` is below zero."""
+    way, w = (-1 if w < 0 else 1), max(abs(w), 1.5)
+    r = min(4, w / 2, high / 2)
+    turn = 1 if way > 0 else 0
+    return (f'<path fill="{color}" d="M{x:.1f} {y:.1f}h{way * (w - r):.1f}a{r:.1f} {r:.1f} 0 0 {turn} {way * r:.1f} {r:.1f}v{high - 2 * r:.1f}'
+            f'a{r:.1f} {r:.1f} 0 0 {turn} {-way * r:.1f} {r:.1f}h{-way * (w - r):.1f}z"/>')
 
 
-def draw(results, theme):
+def words(x, y, text, kind="", end=False):
+    return f'<text x="{x:.1f}" y="{y:.1f}"' + (f' class="{kind}"' if kind else "") + (' text-anchor="end"' if end else "") + f">{escape(text)}</text>"
+
+
+def begin(title, below):
+    return [words(0, 18, title, "title"), words(0, 37, below, "second")]
+
+
+def beside(theme, title, below, heads, rows, left=112, note="Shorter bars are better"):
+    """Bars from zero, some columns of them next to each other. `heads`: what a column has, and its unit. `rows`: name, whether it is Furl, a value for each column (None: there is none).
+    A row without any values is a heading for those below it."""
+    c, top = THEMES[theme], 74
+    inside = 12 if any(values is None for _, _, values in rows) else 0
+    column = (WIDTH - left - (len(heads) - 1) * GAP) / len(heads)
+    out = begin(title, below) + ([words(WIDTH, 18, note, end=True)] if note else [])
+    for i, (head, unit) in enumerate(heads):
+        x = left + i * (column + GAP)
+        out.append(words(x, top - 9, head, "head"))
+        most = max(values[i] for _, _, values in rows if values and values[i] is not None)
+        for k, (_, is_furl, values) in enumerate(rows):
+            if not values or values[i] is None:
+                continue
+            y, w = top + k * ROW + (ROW - BAR) / 2, values[i] / most * (column - VALUE)
+            out += [bar(x, y, w, c["furl" if is_furl else "other"]), words(x + max(w, 1.5) + 6, y + BAR - 2, number(values[i], unit), "furl" if is_furl else "value")]
+        out.append(f'<path stroke="{c["line"]}" d="M{x - .5:.1f} {top}v{len(rows) * ROW}"/>')
+    out += [words(inside if values else 0, top + k * ROW + ROW / 2 + 4, name, "furl" if is_furl or not values else "value") for k, (name, is_furl, values) in enumerate(rows)]
+    said = "; ".join(f"{name}: " + ", ".join(f"{head.lower()} {number(v, unit)}" for (head, unit), v in zip(heads, values) if v is not None) if values else name for name, _, values in rows)
+    return page(top + len(rows) * ROW + 4, theme, f"{title}{'' if title.endswith('?') else '.'} {said}", out)
+
+
+def both_sides(theme, title, below, rows, series, left=196, heads=("Furl is smaller", "7-Zip is smaller")):
+    """Percent below and above zero. `rows`: name and a value for each of `series`, which stand beside each other. What is below zero has Furl's colour, what is above the grey of the others."""
+    c, row, room = THEMES[theme], ROW + 4, 46
+    top = 74 if len(series) == 1 else 84
+    values = [v for _, all_ in rows for v in all_ if v is not None]
+    low, much = min(min(values), 0), max(max(values), 0)
+    column = (WIDTH - left - (len(series) - 1) * GAP) / len(series)
+    scale = (column - 2 * room) / (much - low)
+    signed = lambda v: "same" if abs(v) < .0005 else (f"{v:+.0%}" if abs(v) >= .0095 else f"{v:+.1%}").replace("-", "\u2212").replace("%", " %")
+    out = begin(title, below)
+    if len(series) > 1:
+        out.append(words(WIDTH, 18, f"\u2190 {heads[0]}, {heads[1][0].lower() if heads[1][1:2].islower() else heads[1][0]}{heads[1][1:]} \u2192", end=True))
+    for i, name in enumerate(series):
+        zero = left + i * (column + GAP) + room - low * scale
+        if len(series) > 1:
+            out.append(words(zero, top - 9, name, "furl middle"))
+        else:
+            out += [words(zero - 8, top - 9, "\u2190 " + heads[0], "furl", end=True), words(zero + 8, top - 9, heads[1] + " \u2192", "value")]
+        for k, (_, all_) in enumerate(rows):
+            if (v := all_[i]) is None:
+                continue
+            y, side = top + k * row + (row - BAR) / 2, -1 if v < 0 else 1
+            out += [bar(zero + side, y, side * abs(v) * scale, c["furl" if v < 0 else "other"]), words(zero + v * scale + side * 7, y + BAR - 2, signed(v), "furl" if v < 0 else "value", end=v < 0)]
+        out.append(f'<path stroke="{c["line"]}" d="M{zero:.1f} {top - 2}v{len(rows) * row + 4}"/>')
+    out += [words(0, top + k * row + row / 2 + 4, name, "furl" if all_[0] < 0 else "value") for k, (name, all_) in enumerate(rows)]
+    said = "; ".join(f"{name}: " + ", ".join(f"{s} {signed(v)}" for s, v in zip(series, all_) if v is not None) for name, all_ in rows)
+    return page(top + len(rows) * row + 6, theme, f"{title}{'' if title.endswith('?') else '.'} {said}", out)
+
+
+def page(height, theme, said, out):
     c = THEMES[theme]
-    out, y = [], 0
-    column = (WIDTH - LEFT - 2 * GAP) / 3
-    text = lambda x, y, s, kind: out.append(f'<text x="{x:.1f}" y="{y:.1f}" class="{kind}">{escape(s)}</text>')
-    right = lambda y, s: out.append(f'<text x="{WIDTH}" y="{y}" text-anchor="end">{escape(s)}</text>')
-    right(18, "Shorter bars are better")
-    for key, title, what in PANELS:
-        if key not in results:
-            continue
-        r = results[key]
-        size = f"{r['bytes'] / 1e9:.1f} GB" if r["bytes"] >= 1e9 else f"{r['bytes'] / 1e6:.0f} MB"
-        y += 18
-        text(0, y, title, "title")
-        y += 18
-        text(0, y, what.format(mb=size, files=f"{r['files']:,}"), "second")
-        y += 25
-        for i, (name, _) in enumerate(COLUMNS):
-            text(LEFT + i * (column + GAP), y, name, "head")
-        y += 9
-        rows = [(name, is_furl, next((r["tools"][n] for n in names if n in r["tools"]), None)) for names, name, is_furl in TOOLS]
-        rows = [x for x in rows if x[2]]
-        for i, (_, value) in enumerate(COLUMNS):
-            x = LEFT + i * (column + GAP)
-            most = max(value(t) for _, _, t in rows)
-            for k, (_, is_furl, t) in enumerate(rows):
-                top, v = y + k * ROW + (ROW - BAR) / 2, value(t)
-                w = v / most * (column - VALUE)
-                out.append(bar(x, top, w, c["furl" if is_furl else "other"]))
-                text(x + max(w, 1.5) + 6, top + BAR - 2, number(v, "MB" if i == 0 else "s"), "furl" if is_furl else "value")
-            out.append(f'<path stroke="{c["line"]}" d="M{x - .5:.1f} {y}v{len(rows) * ROW}"/>')
-        for k, (name, is_furl, _) in enumerate(rows):
-            text(0, y + k * ROW + ROW / 2 + 4, name, "furl" if is_furl else "value")
-        y += len(rows) * ROW + 26
-    y -= 20
     style = (f'text{{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:{c["second"]}}}.title{{font-size:15px;font-weight:600;fill:{c["ink"]}}}'
-             f'.second{{font-size:13px}}.furl{{font-weight:600;fill:{c["ink"]}}}.value{{fill:{c["second"]}}}.head{{fill:{c["second"]}}}')
-    said = "; ".join(describe(results, key, title) for key, title, _ in PANELS if key in results)
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {y:.0f}" width="{WIDTH}" height="{y:.0f}" role="img">'
+             f'.second{{font-size:13px}}.furl{{font-weight:600;fill:{c["ink"]}}}.value{{fill:{c["second"]}}}.head{{fill:{c["second"]}}}.middle{{text-anchor:middle}}')
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height:.0f}" width="{WIDTH}" height="{height:.0f}" role="img">'
             f'<title>{escape(said)}</title><style>{style}</style>' + "".join(out) + "</svg>\n")
-
-
-def describe(results, key, title):
-    """What a chart says to those who cannot see it."""
-    t = results[key]["tools"]
-    size = lambda *names: next((f"{number(t[n]['size'] / 1e6, 'MB')} in {number(t[n]['pack'][0], 's')}" for n in names if n in t), "nothing")
-    return (f"{title}: Furl Balanced {size('Furl -2 (default)')}, zstd {size('zstd (default, -3)', 'tar + zstd (default, -3)')}, "
-            f"7-Zip Ultra {size('7-Zip -mx9')}")
-
-
-def table(r):
-    raw = r["bytes"]
-    lines = [f"**{raw:,} bytes" + (f" in {r['files']:,} files**" if r["files"] > 1 else "**"), "",
-             "| | size | of original | pack: best / middle | MB/s | unpack: best / middle | MB/s | memory pack / unpack |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
-    for name, t in r["tools"].items():
-        name = "**Furl -2** (default)" if name.startswith("Furl -2") else name
-        p, u, m = t["pack"], t["unpack"], t["memory"]
-        lines.append(f"| {name} | {t['size']:,} | {100 * t['size'] / raw:.2f} % | {p[0]:.3f} / {p[1]:.3f} s | {raw / p[0] / 1e6:,.0f} | "
-                     f"{u[0]:.3f} / {u[1]:.3f} s | {raw / u[0] / 1e6:,.0f} | {m[0]:,} / {m[1]:,} MB |")
-    return "\n".join(lines)
-
-
-def write_tables(results):
-    path = os.path.join(ROOT, "docs", "BENCHMARKS.md")
-    with open(path, encoding="utf-8") as f:
-        text = f.read()
-    fill = lambda m: f"{m[1]}\n{table(results[m[2]])}\n{m[3]}" if m[2] in results else m[0]
-    text = re.sub(r"(<!-- numbers: (\S+) -->)\n.*?(<!-- end -->)", fill, text, flags=re.S)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-
-
-def main():
-    with open(os.path.join(ROOT, "docs", "benchmarks.json"), encoding="utf-8") as f:
-        results = json.load(f)["inputs"]
-    write_tables(results)
-    for theme in THEMES:
-        with open(os.path.join(ROOT, "docs", "images", f"benchmarks-{theme}.svg"), "w", encoding="utf-8", newline="\n") as f:
-            f.write(draw(results, theme))
-    print("; ".join(describe(results, key, title) for key, title, _ in PANELS if key in results))
-
-
-main()

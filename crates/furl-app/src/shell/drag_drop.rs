@@ -1,5 +1,5 @@
 //! OLE drag and drop, both ways.
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::OsString;
 use std::mem::ManuallyDrop;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use furl_engine::archive::io::local_path;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
@@ -87,17 +88,21 @@ pub struct DropCalls {
 struct Target {
     window: HWND,
     calls: DropCalls,
-    helper: Option<IDropTargetHelper>,
+    /// Shows the picture of what is dragged. Only made when somebody drags: it loads half of Explorer.
+    helper: OnceCell<Option<IDropTargetHelper>>,
     wanted: Cell<bool>,
 }
 /// Files dragged from elsewhere onto the window.
 #[implement(IDropTarget, Agile = false)]
 struct DropTarget(Here<Target>);
 pub fn drop_target(window: HWND, calls: DropCalls) -> IDropTarget {
-    let helper = unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }.ok();
-    DropTarget(Here::new(Target { window, calls, helper, wanted: Cell::new(false) })).into()
+    DropTarget(Here::new(Target { window, calls, helper: OnceCell::new(), wanted: Cell::new(false) })).into()
 }
 impl Target {
+    fn helper(&self) -> Option<&IDropTargetHelper> {
+        let make = || unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }.ok();
+        self.helper.get_or_init(make).as_ref()
+    }
     /// What the pointer shows.
     fn effect(&self, out: *mut DROPEFFECT) -> DROPEFFECT {
         let effect = if self.wanted.get() { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
@@ -116,7 +121,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
             let files = dropped_files(data.as_ref());
             self.0.wanted.set(!files.is_empty() && (self.0.calls.enter)(files));
             let effect = self.0.effect(effect);
-            if let Some(helper) = &self.0.helper {
+            if let Some(helper) = self.0.helper() {
                 _ = unsafe { helper.DragEnter(self.0.window, data.as_ref(), &pixel(at), effect) };
             }
             Ok(())
@@ -125,7 +130,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         guarded(|| {
             let effect = self.0.effect(effect);
-            if let Some(helper) = &self.0.helper {
+            if let Some(helper) = self.0.helper() {
                 _ = unsafe { helper.DragOver(&pixel(at), effect) };
             }
             if self.0.wanted.get() {
@@ -136,7 +141,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
     }
     fn DragLeave(&self) -> Result<()> {
         guarded(|| {
-            if let Some(helper) = &self.0.helper {
+            if let Some(helper) = self.0.helper() {
                 _ = unsafe { helper.DragLeave() };
             }
             self.0.wanted.set(false);
@@ -147,7 +152,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
     fn Drop(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         guarded(|| {
             let effect = self.0.effect(effect);
-            if let Some(helper) = &self.0.helper {
+            if let Some(helper) = self.0.helper() {
                 _ = unsafe { helper.Drop(data.as_ref(), &pixel(at), effect) };
             }
             if self.0.wanted.replace(false) {
@@ -216,7 +221,7 @@ impl Dragged {
         // Some targets look at the names while the drag is still going on; the files come later.
         let there = |path: &PathBuf| folder.is_none() || path.symlink_metadata().is_ok(); // damaged; the app has said so
         let base = folder.clone().unwrap_or_else(|| std::env::temp_dir().join("Furl\\dragging"));
-        let paths = self.names.iter().map(|name| base.join(name.replace('/', "\\")));
+        let paths = self.names.iter().map(|name| local_path(&base, name));
         let paths: Vec<PathBuf> = paths.filter(there).collect();
         if paths.is_empty() { failure(E_ABORT) } else { file_list(&paths) }
     }

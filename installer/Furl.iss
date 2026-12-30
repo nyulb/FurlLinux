@@ -27,6 +27,7 @@
   #define More " --below Software\FurlTest --settings """ + Test + "\settings.json"""
   ; what the others write into those is not for the app that is started after an update
   #define ForApp " --below Software\FurlTest --settings """ + Test + "\app.json"""
+  #define Package Test + "\Furl.msix"
 #else
   #define AppName "Furl"
   #define Id "{E6A8C772-4A80-4EC4-AA5F-BCE8049E0667}"
@@ -34,6 +35,7 @@
   #define OldCopy ""
   #define More ""
   #define ForApp ""
+  #define Package SourceDir + "\Furl.msix"
 #endif
 
 [Setup]
@@ -88,6 +90,10 @@ Source: "{#SourceDir}\FurlApp.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\furl.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\Furl.sfx"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\7z.dll"; DestDir: "{app}"; Flags: ignoreversion
+; for the right-click menu that only Windows 11 has. The app adds the package to Windows, and the settings of Windows show the picture.
+Source: "{#SourceDir}\FurlMenu.dll"; DestDir: "{app}"; Flags: ignoreversion; MinVersion: 10.0.22000; BeforeInstall: MakeRoomForLibrary
+Source: "{#Package}"; DestDir: "{app}"; Flags: ignoreversion; MinVersion: 10.0.22000
+Source: "..\assets\furl.png"; DestDir: "{app}"; DestName: "Furl.png"; Flags: ignoreversion; MinVersion: 10.0.22000
 Source: "{#SourceDir}\7-Zip License.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\License.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\Third-party notices.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -111,6 +117,7 @@ Filename: "{app}\{#ExeName}"; Parameters: "--clean-up{#StringChange(More, '"', '
 
 [UninstallDelete]
 Type: files; Name: "{autodesktop}\{#AppName}.lnk"
+Type: files; Name: "{app}\FurlMenu.*.old"
 #ifndef Test
 Type: filesandordirs; Name: "{localappdata}\{#AppName}\Updates"
 #endif
@@ -250,6 +257,26 @@ begin
     CreateShellLink(DesktopIcon, '', ExpandConstant('{app}\{#ExeName}'), '', ExpandConstant('{app}'), '', 0, SW_SHOWNORMAL)
   else if FileExists(DesktopIcon) then
     DeleteFile(DesktopIcon);
+end;
+
+// ---- the library for the menu of Windows 11
+
+// Explorer may keep it for minutes after a right click, and nobody can write to it or delete it for so long. But it can have another name. Windows deletes that
+// one when it starts the next time.
+procedure MakeRoomForLibrary;
+var
+  Library, Old: String;
+begin
+  Library := ExpandConstant('{app}\FurlMenu.dll');
+  if not FileExists(Library) or DeleteFile(Library) then
+    exit;
+  Old := ExpandConstant('{app}\FurlMenu.') + GetDateTimeString('yyyymmddhhnnss', #0, #0) + '.old';
+  if RenameFile(Library, Old) then
+    try
+      RestartReplace(Old, '');
+    except
+      Log(GetExceptionMessage);
+    end;
 end;
 
 // ---- boxes and steps

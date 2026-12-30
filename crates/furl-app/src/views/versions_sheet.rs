@@ -8,6 +8,7 @@ use furl_engine::Version;
 use super::dialogs::confirm;
 use crate::base::format;
 use crate::base::geom::*;
+use crate::base::words;
 use crate::core::app::{App, Session};
 use crate::core::archive_model::ArchiveModel;
 use crate::core::scan::name_of;
@@ -31,7 +32,7 @@ pub const ONE_STAYS: &str = "One version has to stay";
 fn contents(v: &Version) -> String {
     let mut text = format!("{}, {}", format::plural(v.files.into(), "file", "files"), format::size(v.bytes));
     if v.left_out != 0 {
-        text += &format!(", {} could not be read", format::count(v.left_out.into()));
+        text += &t!(", {} could not be read", format::count(v.left_out.into()));
     }
     if !v.comment.is_empty() {
         text += &format!(". {}", v.comment.replace(['\r', '\n'], " "));
@@ -42,9 +43,9 @@ fn contents(v: &Version) -> String {
 /// What there was to read for it.
 fn news(v: &Version) -> String {
     match v.read {
-        0 => "nothing changed".into(),
-        all if all == v.bytes => "everything new".into(),
-        some => format!("{} changed", format::size(some)),
+        0 => t!("nothing changed").into(),
+        all if all == v.bytes => t!("everything new").into(),
+        some => t!("{} changed", format::size(some)),
     }
 }
 
@@ -127,14 +128,14 @@ impl List for VersionList {
         c.text(line.cut_left(40.0 * room, 14.0), &v.number.to_string(), Type::Heading.end().tabular(), c[Tok::Text2]);
         let mut words = line.middle(line.w, 38.0);
         let (mut upper, mut lower) = (words.cut_top(20.0, 0.0), words);
-        let added = format!("{} added", format::size(v.added));
+        let added = t!("{} added", format::size(v.added));
         c.text(upper.cut_right(120.0 * room, 12.0), &added, Type::Row.end().tabular(), c[Tok::Text1]);
         let used = c.text(upper, &format::date(v.created), Type::RowStrong.tabular(), c[Tok::Text1]);
         if v.number == self.shown {
-            let width = c.measure(ON_SCREEN, Type::Caption).w + 14.0;
+            let width = c.measure(words::of(ON_SCREEN), Type::Caption).w + 14.0;
             let chip = rect(upper.x + used + 10.0, upper.centre().y - 9.0, width, 18.0);
             c.stroke(chip, c[Tok::Accent], 9.0);
-            c.text(chip, ON_SCREEN, Type::Caption.centre(), c[Tok::Accent]);
+            c.text(chip, words::of(ON_SCREEN), Type::Caption.centre(), c[Tok::Accent]);
         }
         let ink = c[Tok::Text2];
         c.text(lower.cut_right(120.0 * room, 12.0), &news(v), Type::Caption.end().tabular(), ink);
@@ -145,10 +146,10 @@ impl List for VersionList {
     }
     fn row_label(&self, row: usize) -> String {
         let v = &self.rows[row];
-        let shown = if v.number == self.shown { ", on screen" } else { "" };
+        let shown = if v.number == self.shown { t!(", on screen") } else { "" };
         let added = format::size(v.added);
         let when = format::date(v.created);
-        format!("Version {}{shown}, {when}, {}, {}, {added} added", v.number, contents(v), news(v))
+        t!("Version {}{}, {}, {}, {}, {} added", v.number, shown, when, contents(v), news(v), added)
     }
     fn activate(&self, _: usize) {
         self.open.call();
@@ -160,12 +161,12 @@ impl List for VersionList {
         let one = self.wanted().is_some();
         let run = |what: fn(&Self) -> &Handler| when(&self.me, move |list: &Self| what(list).call());
         let entries = vec![
-            MenuItem::new("Open", Icon::OpenFile, run(|list| &list.open)).shortcut("Enter").enabled(one),
-            MenuItem::new("Unfurl to...", Icon::Extract, run(|list| &list.extract))
-                .help("Extract to a folder")
+            MenuItem::new(t!("Open"), Icon::OpenFile, run(|list| &list.open)).shortcut("Enter").enabled(one),
+            MenuItem::new(t!("Unfurl to..."), Icon::Extract, run(|list| &list.extract))
+                .help(t!("Extract to a folder"))
                 .enabled(one),
             MenuItem::line(),
-            MenuItem::new("Delete", Icon::Delete, run(|list| &list.delete))
+            MenuItem::new(t!("Delete"), Icon::Delete, run(|list| &list.delete))
                 .shortcut("Del")
                 .enabled(self.can_delete())
                 .danger(),
@@ -248,7 +249,7 @@ impl Widget for VersionList {
         true
     }
     fn label(&self) -> String {
-        "Versions".into()
+        t!("Versions").into()
     }
 }
 
@@ -257,20 +258,24 @@ pub fn versions_sheet(app: &Rc<App>, session: &Session, model: &ArchiveModel) ->
     let (info, name, app) = (model.info(), name_of(&session.path), &Rc::downgrade(app));
     let next = when(app, |app: &App| app.new_version());
     if info.versions.is_empty() {
-        let note = "This archive keeps no versions so far. If you add one, what is in it now stays as the first version. \
-                    Each new one only takes what has changed, and you can look into all of them and extract them.";
-        let dialog = Dialog::new(format!("Versions of {name}"), note, Dialog::WIDTH);
+        let note =
+            t!("This archive keeps no versions so far. If you add one, what is in it now stays as the first version. \
+                    Each new one only takes what has changed, and you can look into all of them and extract them.");
+        let dialog = Dialog::new(t!("Versions of {}", name), note, Dialog::WIDTH);
         dialog.set_tag("versions-sheet");
-        dialog.add_button("New version...", Look::Accent, next).set_tag("new-version");
-        dialog.add_button("Close", Look::Plain, || {}).set_tag("cancel");
+        dialog.add_button(t!("New version..."), Look::Accent, next).set_tag("new-version");
+        dialog.add_button(t!("Close"), Look::Plain, || {}).set_tag("cancel");
         return dialog;
     }
-    let count = format::plural(info.versions.len() as u64, "version takes", "versions take");
-    let mut note = format!("{count} {} together.", format::size(info.bytes_packed));
-    if info.damaged {
-        note += " There is a newer one, but it is damaged.";
+    let bytes = format::size(info.bytes_packed);
+    let mut note = match info.versions.len() as u64 {
+        1 => t!("1 version takes {} together.", bytes),
+        n => t!("{} versions take {} together.", format::count(n), bytes),
+    };
+    if !info.flaw.is_empty() {
+        note += &format!(" {}", words::of_any(&info.flaw));
     }
-    let dialog = Dialog::new(format!("Versions of {name}"), note, 620.0);
+    let dialog = Dialog::new(t!("Versions of {}", name), note, 620.0);
     dialog.set_tag("versions-sheet");
     let list = dialog.set_body(VersionList::new(&info.versions, info.version));
     dialog.set_first_focus(&*list);
@@ -285,7 +290,7 @@ pub fn versions_sheet(app: &Rc<App>, session: &Session, model: &ArchiveModel) ->
         }
     };
     let open = dialog.add_button(
-        "Open",
+        t!("Open"),
         Look::Accent,
         with(|app, list| {
             if let Some(version) = list.wanted() {
@@ -294,7 +299,7 @@ pub fn versions_sheet(app: &Rc<App>, session: &Session, model: &ArchiveModel) ->
         }),
     );
     let extract = dialog.add_button(
-        "Unfurl to...",
+        t!("Unfurl to..."),
         Look::Plain,
         with(|app, list| {
             if let Some(version) = list.wanted() {
@@ -302,9 +307,9 @@ pub fn versions_sheet(app: &Rc<App>, session: &Session, model: &ArchiveModel) ->
             }
         }),
     );
-    let delete = dialog.add_button("Delete", Look::Plain, with(|app, list| ask_to_delete(app, list.chosen())));
-    dialog.add_button("Close", Look::Plain, || {}).set_tag("cancel");
-    let new = dialog.set_corner(Button::plain("New version..."));
+    let delete = dialog.add_button(t!("Delete"), Look::Plain, with(|app, list| ask_to_delete(app, list.chosen())));
+    dialog.add_button(t!("Close"), Look::Plain, || {}).set_tag("cancel");
+    let new = dialog.set_corner(Button::plain(t!("New version...")));
     let sheet = Rc::downgrade(&dialog);
     new.on_click(move || {
         if let Some(sheet) = sheet.upgrade() {
@@ -313,10 +318,10 @@ pub fn versions_sheet(app: &Rc<App>, session: &Session, model: &ArchiveModel) ->
         next();
     });
     for (button, tag, tip) in [
-        (&open, "open-version", "Look into it"),
-        (&extract, "extract-version", "Extract what it has to a folder"),
+        (&open, "open-version", t!("Look into it")),
+        (&extract, "extract-version", t!("Extract what it has to a folder")),
         (&delete, "delete-versions", ""),
-        (&new, "new-version", "Add what has changed since the last one"),
+        (&new, "new-version", t!("Add what has changed since the last one")),
     ] {
         button.set_tag(tag);
         button.set_tooltip(tip);
@@ -336,7 +341,11 @@ pub fn versions_sheet(app: &Rc<App>, session: &Session, model: &ArchiveModel) ->
         extract.enable(list.wanted().is_some());
         delete.enable(list.can_delete());
         let all = list.chosen().len() == list.count();
-        delete.set_tooltip(if all { ONE_STAYS } else { "Take them out of the archive  (Del)" });
+        delete.set_tooltip(&if all {
+            words::of(ONE_STAYS).to_string()
+        } else {
+            words::with_keys("Take them out of the archive", "Del")
+        });
     });
     list.list.on_selection.set(changed);
     let shown = list.rows.iter().position(|v| v.number == list.shown).unwrap_or(0);
@@ -349,12 +358,13 @@ pub fn versions_sheet(app: &Rc<App>, session: &Session, model: &ArchiveModel) ->
 fn ask_to_delete(app: &App, numbers: Vec<u32>) {
     let title = match numbers[..] {
         [] => return,
-        [one] => format!("Delete version {one}?"),
-        _ => format!("Delete {} versions?", format::count(numbers.len() as u64)),
+        [one] => t!("Delete version {}?", one),
+        _ => t!("Delete {} versions?", format::count(numbers.len() as u64)),
     };
-    let note =
-        "Files that no other version has are gone then. The other versions stay as they are. This cannot be undone.";
+    let note = t!(
+        "Files that no other version has are gone then. The other versions stay as they are. This cannot be undone."
+    );
     let me = app.weak();
     let delete = when(&me, move |app: &App| app.forget_versions(numbers.clone()));
-    confirm(&app.ui, &title, note, ("Delete", Look::Danger), "Cancel", delete);
+    confirm(&app.ui, &title, note, (t!("Delete"), Look::Danger), t!("Cancel"), delete);
 }

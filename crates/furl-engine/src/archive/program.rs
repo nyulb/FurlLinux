@@ -12,14 +12,16 @@
 use std::path::{Path, PathBuf};
 
 use super::container::SIGNATURE;
-use super::io::File;
+use super::index::LATEST_VERSION;
+use super::io::{File, Readable};
 use crate::base::heap::{self, Roomy};
 use crate::base::{Fault, Res};
 use crate::{Errc, Error};
 
 /// Every copy of `Furl.sfx` has this inside. It has to understand what this version of Furl writes, so an archive that is changed gets
-/// the program of this version, unless it has that already.
-pub const MARK: &str = concat!("Furl unpacks itself, ", env!("CARGO_PKG_VERSION"), ".");
+/// the program of this version, unless it has that already. Between two releases the number of the version stays, but the format may not.
+pub const MARK: &str = concat!("Furl unpacks itself, ", env!("CARGO_PKG_VERSION"), ", format 5.");
+const _: () = assert!(LATEST_VERSION == 5, "the mark has to say the same");
 const MODULE: &str = "Furl.sfx";
 const LARGEST_MODULE: u64 = 64 << 20;
 
@@ -33,13 +35,13 @@ fn u16_at(p: &[u8], i: usize) -> usize {
 fn u32_at(p: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(p[i..i + 4].try_into().unwrap())
 }
-fn take<const N: usize>(file: &File, at: u64) -> Res<Option<[u8; N]>> {
+fn take<const N: usize>(file: &impl Readable, at: u64) -> Res<Option<[u8; N]>> {
     let mut to = [0; N];
     Ok((file.read_at(at, &mut to)? == N).then_some(to))
 }
 
 /// Of a program for Windows: where its header is, and where the part ends that Windows loads. None for everything else.
-fn sections(file: &File) -> Res<Option<(u64, u64)>> {
+pub fn sections(file: &impl Readable) -> Res<Option<(u64, u64)>> {
     let Some(dos) = take::<64>(file, 0)?.filter(|h| h.starts_with(b"MZ")) else { return Ok(None) };
     let header = u64::from(u32_at(&dos, 60));
     let Some(pe) = take::<24>(file, header)?.filter(|h| h.starts_with(b"PE\0\0")) else { return Ok(None) };
@@ -65,13 +67,17 @@ pub struct Behind {
     program: u64,
 }
 /// Furl's, 7z and RAR archives. ZIP archives are found from their end.
-pub fn archive_behind(file: &File) -> Res<Option<Behind>> {
+pub fn archive_behind(file: &impl Readable) -> Res<Option<Behind>> {
     let Some((_, program)) = sections(file)? else { return Ok(None) };
     let own = |b: &[u8]| b.starts_with(&SIGNATURE);
     let known = |b: &[u8]| own(b) || b.starts_with(b"7z\xbc\xaf\x27\x1c") || b.starts_with(b"Rar!\x1a\x07");
     let mut between = heap::filled(0u8, (file.size()? - program).min(MOST_BETWEEN) as usize);
     let n = file.read_at(program, &mut between)?;
     let between = &between[..n];
+    // The first file of a ZIP archive. It can have archives in it as they are, and these are not what the program unpacks.
+    if between.starts_with(b"PK\x03\x04") {
+        return Ok(None);
+    }
     let found = (0..n).find(|&i| known(&between[i..]));
     Ok(found.map(|i| Behind { start: program + i as u64, own: own(&between[i..]), program }))
 }

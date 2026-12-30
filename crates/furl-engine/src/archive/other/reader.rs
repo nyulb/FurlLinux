@@ -206,7 +206,7 @@ impl Unpacker for Gunzip {
     }
 }
 
-/// Windows' library unpacks XZ and BZIP2 with a single thread, that of 7-Zip with many. It hands over what it has, while the
+/// Windows' library unpacks XZ and BZIP2 with a single thread, if at all, that of 7-Zip with many. It hands over what it has, while the
 /// reader wants to fetch it. So it works on a thread of its own, some way ahead.
 struct Fetched {
     ahead: Arc<Ahead>,
@@ -337,6 +337,8 @@ pub struct Manner {
     pub old_names: bool,
     /// What is packed, or the file itself, whatever it looks like.
     pub one_file: bool,
+    /// A ZIP file from front to back, as the directory at its end is not its own.
+    pub no_directory: bool,
 }
 
 /// What the callbacks need. It stays where it is as long as the library may call.
@@ -397,6 +399,8 @@ pub struct Reader {
     damaged: bool,
     has_password: bool,
     first: bool,
+    /// It says that it is packed in a way that the library does not know, and nobody else has unpacked it: the reason.
+    still_packed: Option<Errc>,
 }
 impl Drop for Reader {
     fn drop(&mut self) {
@@ -406,29 +410,36 @@ impl Drop for Reader {
     }
 }
 
+fn unsupported(path: &Path) -> Error {
+    Error::unknown_method(None, path)
+}
+
 impl Reader {
     pub fn open(path: &Path, password: &str, stop: &StopToken, manner: Manner) -> Res<Self> {
         let lib = Library::get()?;
-        let file = Arc::new(Volumes::open(path)?);
+        let file = Volumes::open(path)?;
+        let file = Arc::new(if manner.no_directory { file.behind_program()? } else { file });
         let input =
             || Input { file: file.clone(), at: Arc::default(), buffer: heap::filled(0, 256 << 10), stop: stop.clone() };
         let mut head = [0; 6];
-        let known = file.read_at(0, &mut head)?;
-        let begins = |with: &[u8]| head[..known].starts_with(with);
+        let there = file.read_at(0, &mut head)?;
+        let begins = |with: &[u8]| head[..there].starts_with(with);
         let mut source = Box::new(Source { input: input(), unpacker: None, fault: None });
         let mut filter = NONE;
-        let xz = begins(b"\xfd7zXZ\0");
+        let theirs = [(&b"\xfd7zXZ\0"[..], XZ), (b"BZh", BZIP2), (b"\x28\xb5\x2f\xfd", ZSTD)];
+        // ZSTD only if nobody else can
+        let known = theirs.iter().find(|(x, f)| begins(x) && (*f != ZSTD || lib.read_support_filter_zstd.is_none()));
         if begins(b"\x1f\x8b\x08") {
             let own = Input { at: source.input.at.clone(), ..input() };
             source.unpacker = Some(Box::new(Gunzip::new(own)));
             filter = GZIP;
-        } else if (xz || begins(b"BZh"))
+        } else if let Some((_, by)) = known
             && let Some(library) = SevenZip::get()
         {
             match Fetched::new(library, path, stop) {
                 Ok(fetched) => {
                     source.unpacker = Some(Box::new(fetched));
-                    filter = if xz { XZ } else { BZIP2 };
+                    filter = *by;
                 }
                 Err(Fault::Error(_)) => {} // then the library may have a try
                 Err(fault) => return Err(fault),
@@ -443,6 +454,18 @@ impl Reader {
                 source.unpacker = Some(Box::new(whole)); // else it does not know how
             }
         }
+
+        let missing = [
+            (&b"\xfd7zXZ\0"[..], lib.read_support_filter_xz),
+            (b"BZh", lib.read_support_filter_bzip2),
+            (b"\x28\xb5\x2f\xfd", lib.read_support_filter_zstd),
+            (b"LZIP", lib.read_support_filter_lzip),
+            (b"\x04\x22\x4d\x18", lib.read_support_filter_lz4),
+        ];
+        let still_packed = filter == NONE && missing.iter().any(|(x, by)| begins(x) && by.is_none());
+        // 7-Zip knows some of them, so if it does not take one there is something wrong with it
+        let damaged = known.is_some() && SevenZip::get().is_some();
+        let still_packed = still_packed.then_some(if damaged { Errc::Corrupt } else { Errc::Unsupported });
 
         let a = unsafe { (lib.read_new)() };
         if a.is_null() {
@@ -460,6 +483,7 @@ impl Reader {
             damaged: false,
             has_password: !password.is_empty(),
             first: true,
+            still_packed,
         };
         unsafe {
             // Not all there are: one kind makes the library start other programs, another one makes it read files that the
@@ -491,7 +515,7 @@ impl Reader {
                 lib.read_support_format_rar,
                 lib.read_support_format_rar5,
                 lib.read_support_format_iso9660,
-                lib.read_support_format_zip,
+                if manner.no_directory { lib.read_support_format_zip_streamable } else { lib.read_support_format_zip },
             ];
             for support in filters.iter().chain(if manner.one_file { &[][..] } else { &formats }).flatten() {
                 support(a);
@@ -537,11 +561,10 @@ impl Reader {
             return self.error(if self.has_password { Errc::WrongPassword } else { Errc::PasswordRequired });
         }
         if about("ncrypt") || about("nsupported") || about("not supported") {
-            let detail = if about("ncrypt") {
-                "This archive is encrypted in a way that Furl does not support."
-            } else {
-                "This archive uses a method that Furl does not support."
-            };
+            if !about("ncrypt") {
+                return unsupported(&self.path).into();
+            }
+            let detail = "This archive is encrypted in a way that Furl does not support.";
             return Error::new(Errc::Unsupported, detail, &self.path).into();
         }
         if about("allocate") || about("ut of memory") {
@@ -589,7 +612,10 @@ impl Reader {
         }
         // It also takes any file for an archive that holds just that. Only packed ones are.
         if self.is_single_file() && self.filter() == NONE && !self.one_file {
-            return Err(self.error(Errc::NotAnArchive));
+            return Err(match self.still_packed {
+                Some(Errc::Unsupported) => unsupported(&self.path).into(),
+                why => self.error(why.unwrap_or(Errc::NotAnArchive)),
+            });
         }
         Ok(true)
     }

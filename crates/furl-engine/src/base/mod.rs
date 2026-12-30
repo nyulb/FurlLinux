@@ -14,6 +14,7 @@ pub mod per_thread;
 pub mod pool;
 pub mod processor;
 pub mod sha256;
+pub mod simd;
 pub mod system;
 pub mod topology;
 pub mod trace;
@@ -86,6 +87,14 @@ impl From<Errc> for Fault {
     }
 }
 impl Fault {
+    /// Whether this is about what is in the archive, and not about the disk, the memory or somebody who cancels.
+    pub fn is_damage(&self) -> bool {
+        match self {
+            Fault::Damaged => true,
+            Fault::Error(e) => e.code == Errc::Corrupt,
+            _ => false,
+        }
+    }
     /// Keeps the first one that comes, unless a later one says more: what cannot be read looks damaged to others.
     pub fn keep(first: &mut Option<Fault>, e: Fault) {
         if first.is_none()

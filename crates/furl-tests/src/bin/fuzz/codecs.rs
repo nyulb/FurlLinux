@@ -8,13 +8,16 @@ use furl_engine::base::{Buffer, SLACK, system};
 use furl_engine::codec::exe::{self, Region};
 use furl_engine::codec::jpeg::{self, Decoder, Piece};
 use furl_engine::codec::quick::odd::odd_block;
-use furl_engine::codec::replay::{self, foresight::MANNERS};
+use furl_engine::codec::replay::{self, foresight::MANNERS, gif, letters};
 use furl_engine::codec::samples;
 use furl_engine::codec::text::lzp;
 use furl_engine::codec::text::wide::{narrow, narrow_bound, widen};
 use furl_engine::codec::text::words::{self, Dictionary, WordCounter};
-use furl_engine::codec::{Vintage, bwt, lz, quick, runs};
-use furl_tests::{Content, Kind, Packer, Rng, any_shape, photo};
+use furl_engine::codec::{Vintage, bwt, columns, foretell, lz, mix, quick, runs, targets, weighed};
+use furl_tests::{
+    Content, GifPacker, Kind, Packer, Rng, Typist, any_dots, any_layout, any_shape, bytes_with_streams, opened_in,
+    photo, runs_of_letters,
+};
 
 use crate::damage::{below, odd_number, spoil_bytes};
 use crate::model::{Bytes, odd_sequences, with_slack, write_sequences};
@@ -134,23 +137,38 @@ impl Codecs {
         let size = 1 + rng.size(most);
         self.content.any(size)
     }
+    /// Now and then enough for several segments, so that one of them can be damaged when those before it were good.
+    fn data_in_segments(&mut self, rng: &mut Rng) -> Bytes {
+        if rng.one_in(8) {
+            let size = MOST / 2 + rng.below(MOST / 2);
+            return self.content.any(size);
+        }
+        self.some_data(rng, 60_000)
+    }
     fn one(&mut self, rng: &mut Rng) {
         let cases = [
             Self::runs,
+            Self::weighed,
             Self::sorted,
             Self::repeats,
             Self::words,
             Self::lz,
             Self::lz,
             Self::code,
+            Self::targets,
             Self::code,
             Self::quick,
             Self::quick,
             Self::samples,
+            Self::columns,
+            Self::mixed,
+            Self::foretold,
             Self::photos,
             Self::photos,
             Self::small,
             Self::wide,
+            Self::gif,
+            Self::letters,
             Self::replay,
             Self::replay,
         ];
@@ -173,6 +191,27 @@ impl Codecs {
         let to = self.target.place(n, rng);
         let ok = runs::decode(self.source.with_slack(&coded, rng), coded.len(), to, n, &mut space);
         judge("runs", ok, spoiled, bytes(to, n), &data);
+    }
+
+    unsafe fn weighed(&mut self, rng: &mut Rng) {
+        note("weighed runs");
+        let data = self.some_data(rng, 40_000);
+        let (input, mut space) = (with_slack(&data), weighed::Workspace::default());
+        let mut out = Buffer::<u8>::with_size(data.len());
+        let size = weighed::encode(input.ptr(), data.len(), out.mut_ptr(), &mut space);
+        if size == 0 {
+            return;
+        }
+        let mut coded = out[..size].to_vec();
+        let mut spoiled = spoil(&mut coded, rng);
+        let mut n = data.len();
+        if rng.one_in(8) {
+            n = 1 + rng.size(60_000);
+            spoiled |= n != data.len();
+        }
+        let to = self.target.place(n, rng);
+        let ok = weighed::decode(self.source.with_slack(&coded, rng), coded.len(), to, n, &mut space);
+        judge("weighed runs", ok, spoiled, bytes(to, n), &data);
     }
 
     unsafe fn sorted(&mut self, rng: &mut Rng) {
@@ -316,7 +355,8 @@ impl Codecs {
             let mut out = Buffer::<u8>::with_size(lz::bound(n));
             use lz::Effort::*;
             let effort = *rng.pick(&[Quick, Fast, Normal, Thorough]);
-            let size = lz::encode(input.ptr(), before, data.len(), &[], effort, out.mut_ptr(), &mut space);
+            let of = *rng.pick(&[lz::Contents::Text, lz::Contents::Other]);
+            let size = lz::encode(input.ptr(), before, data.len(), of, &[], effort, out.mut_ptr(), &mut space);
             coded = out[..size].to_vec();
             spoiled = spoil(&mut coded, rng);
         }
@@ -328,7 +368,8 @@ impl Codecs {
         let to = all.add(before);
         let (mut copies, mut open) = (Vec::new(), false);
         let from = self.source.with_slack(&coded, rng);
-        let ok = lz::decode(from, coded.len(), to, n, before as u64, &mut copies, &mut open, &mut space);
+        let ok =
+            lz::decode(from, coded.len(), to, n, before as u64, Vintage::Latest, &mut copies, &mut open, &mut space);
         if ok && open {
             lz::resolve(to, n, &copies);
         }
@@ -411,6 +452,39 @@ impl Codecs {
         judge("programs", ok, spoiled, bytes(to, size), &data);
     }
 
+    unsafe fn targets(&mut self, rng: &mut Rng) {
+        note("programs for ARM64");
+        let size = rng.size(200_000);
+        let data = if rng.one_in(4) { self.content.any(size) } else { self.content.make(Kind::Arm, size) };
+        let (place, mut list) = (rng.number() as u32, Vec::new());
+        if !rng.one_in(4) {
+            targets::find(&data, place, &mut list);
+        } else {
+            // anything can be called code
+            let mut at = 0;
+            loop {
+                let (gap, count) = (rng.below(5000), rng.size(10_000));
+                if at + gap + 4 * count > size {
+                    break;
+                }
+                list.push(targets::Stretch { at: (at + gap) as u32, count: count as u32 });
+                at += gap + 4 * count;
+            }
+        }
+        let (mut changed, mut side) = (data.clone(), Vec::new());
+        targets::apply(&mut changed, place, &list, &mut side);
+        let mut spoiled = !rng.one_in(3) && spoil(&mut side, rng);
+        if rng.one_in(3) {
+            note("instructions");
+            spoiled |= spoil(&mut changed, rng);
+        }
+        let to = core::slice::from_raw_parts_mut(self.target.place(changed.len(), rng), changed.len());
+        to.copy_from_slice(&changed);
+        let side = bytes(self.second.with_slack(&side, rng), side.len());
+        let ok = targets::restore(to, side);
+        judge("programs for ARM64", ok, spoiled, to, &data);
+    }
+
     unsafe fn samples(&mut self, rng: &mut Rng) {
         note("samples");
         let size = 1 + rng.size(200_000);
@@ -454,6 +528,88 @@ impl Codecs {
         let from = self.source.with_slack(&coded, rng);
         let ok = samples::decode(from, coded.len(), to, n, &shape, Vintage::Latest, &mut space);
         judge("samples", ok, spoiled, bytes(to, n), &data);
+    }
+
+    /// Tables of numbers, and other data as if it was one.
+    unsafe fn columns(&mut self, rng: &mut Rng) {
+        note("columns");
+        let size = 1 + rng.size(200_000);
+        let data = if rng.one_in(4) { self.content.any(size) } else { self.content.make(Kind::Readings, size) };
+        let mut space = columns::Workspace::default();
+        let input = with_slack(&data);
+        let copy = |at: usize, to: &mut [u8]| to.copy_from_slice(&data[at..at + to.len()]);
+        let layout = match columns::find(&input, size, &copy, &mut space) {
+            Some((layout, _)) if !rng.one_in(4) => layout,
+            _ => any_layout(rng),
+        };
+        let Some(mut coded) = columns::encode(self.source.exactly(&data, rng), &layout, &mut space) else { return };
+        let mut spoiled = spoil(&mut coded, rng);
+        let mut n = size;
+        if rng.one_in(8) {
+            n = 1 + rng.size(MOST);
+            spoiled |= n != size;
+        }
+        let to = self.target.place(n, rng);
+        let from = bytes(self.source.with_slack(&coded, rng), coded.len());
+        let ok = columns::decode(from, std::slice::from_raw_parts_mut(to, n), &mut space);
+        judge("columns", ok, spoiled, bytes(to, n), &data);
+    }
+
+    /// Text that many contexts foretell, all of it or the first part.
+    unsafe fn mixed(&mut self, rng: &mut Rng) {
+        note("mixed");
+        let data = self.data_in_segments(rng);
+        let (size, input, mut space) = (data.len(), with_slack(&data), mix::Workspace::default());
+        let mut out = Buffer::<u8>::with_size(size);
+        let coded_size = mix::encode(input.ptr(), size, out.mut_ptr(), &mut space);
+        if coded_size == 0 {
+            return;
+        }
+        let mut coded = out[..coded_size].to_vec();
+        let mut spoiled = spoil(&mut coded, rng);
+        let mut n = size;
+        if rng.one_in(8) {
+            n = 1 + rng.size(MOST);
+            spoiled |= n != size;
+        }
+        let wanted = if rng.one_in(4) { rng.below(n + 1) } else { n };
+        // some more can be read behind the text, but nobody writes there
+        let to = self.target.place(n + SLACK, rng);
+        to.add(n).write_bytes(0xa5, SLACK);
+        let mut done = 0;
+        let mut ready = |x: usize| {
+            check(x >= done && x <= wanted, "mixed: something is ready that cannot be");
+            done = x;
+        };
+        let from = self.source.with_slack(&coded, rng);
+        let ok = mix::decode(from, coded.len(), to, n, wanted, &mut space, &mut ready);
+        check(bytes(to.add(n), SLACK).iter().all(|b| *b == 0xa5), "mixed: something was written behind the text");
+        judge("mixed", ok, spoiled, bytes(to, wanted), &data[..wanted.min(size)]);
+    }
+
+    /// Programs and tables that are foretold bit by bit.
+    unsafe fn foretold(&mut self, rng: &mut Rng) {
+        note("foretold");
+        let data = self.data_in_segments(rng);
+        let (size, input, mut space) = (data.len(), with_slack(&data), foretell::Workspace::default());
+        let mut out = Buffer::<u8>::with_size(size);
+        let coded_size = foretell::encode(input.ptr(), size, rng.below(foretell::SIZES), out.mut_ptr(), &mut space);
+        if coded_size == 0 {
+            return;
+        }
+        let mut coded = out[..coded_size].to_vec();
+        let mut spoiled = spoil(&mut coded, rng);
+        let mut n = size;
+        if rng.one_in(8) {
+            n = 1 + rng.size(MOST);
+            spoiled |= n != size;
+        }
+        let to = self.target.place(n + SLACK, rng);
+        to.add(n).write_bytes(0xa5, SLACK);
+        let from = self.source.with_slack(&coded, rng);
+        let ok = foretell::decode(from, coded.len(), to, n, &mut space);
+        check(bytes(to.add(n), SLACK).iter().all(|b| *b == 0xa5), "foretold: something was written behind the data");
+        judge("foretold", ok, spoiled, bytes(to, n), &data);
     }
 
     /// Files that are read, and then the parts of some of them in one block.
@@ -554,6 +710,93 @@ impl Codecs {
         let to = std::slice::from_raw_parts_mut(self.target.place(n, rng), n);
         let ok = replay::play(self.source.exactly(&notes, rng), self.second.exactly(&all, rng), window, to);
         judge("streams of DEFLATE", ok, bad, to, wanted);
+    }
+
+    unsafe fn gif(&mut self, rng: &mut Rng) {
+        note("pictures of GIF files");
+        let mut packer = GifPacker::any(rng);
+        packer.short = rng.one_in(8).then(|| 2 + rng.size(500));
+        let size = 1 + rng.size(100_000);
+        let dots = any_dots(&mut self.content, size, packer.depth);
+        let mut packed = packer.pack(&dots, rng);
+        // whatever comes out of a picture that somebody has spoiled goes in again
+        if spoil(&mut packed, rng) {
+            let whole = self.source.exactly(&packed, rng);
+            let all = whole.len().max(1) - 1;
+            let n = if rng.one_in(4) { rng.below(all + 3) } else { all };
+            let Some(u) = gif::follow(whole, n as u64, 1 << 22) else {
+                return count("pictures of GIF files, spoiled, nothing");
+            };
+            count("pictures of GIF files, spoiled, something");
+            let (mut same, mut again) = (vec![0; u.size as usize], vec![0; n]);
+            check(gif::unpack(whole, &u, &mut same), "pictures of GIF files: not unpacked");
+            if let Some(notes) = gif::note(whole, &u, &mut same) {
+                let good = replay::play(&notes, &same, 0, &mut again) && again == whole[1..][..n];
+                check(good, "pictures of GIF files: made again wrong");
+            }
+            return;
+        }
+        // without a code for the end there can be more dots than somebody has packed
+        let u = gif::follow(&packed, packed.len() as u64 - 1, u64::MAX);
+        check(u.is_some(), "pictures of GIF files: a good one is none");
+        let Some(u) = u else { return };
+        let mut content = vec![0; u.size as usize];
+        let Some(mut notes) = gif::note(&packed, &u, &mut content) else {
+            return count("pictures of GIF files, stay closed");
+        };
+        check(content.starts_with(&dots), "pictures of GIF files: other dots");
+        let mut bad = spoil(&mut notes, rng);
+        let (mut size, before) = (packed.len() - 1, content.clone());
+        match rng.below(8) {
+            0 => size = rng.size(200_000),
+            1 => content.truncate(rng.below(content.len() + 1)),
+            2 => spoil_bytes(&mut content, rng),
+            _ => {}
+        }
+        content.truncate(MOST);
+        bad |= size != packed.len() - 1 || content != before;
+        let to = std::slice::from_raw_parts_mut(self.target.place(size, rng), size);
+        let ok = replay::play(self.source.exactly(&notes, rng), self.second.exactly(&content, rng), 0, to);
+        judge("pictures of GIF files", ok, bad, to, &packed[1..]);
+    }
+
+    unsafe fn letters(&mut self, rng: &mut Rng) {
+        note("letters");
+        let (typist, count_of) = (Typist::any(rng), rng.below(3));
+        let (bytes, streams) = bytes_with_streams(&mut self.content, count_of, 20_000);
+        let mut text = typist.set(&bytes);
+        // whatever is found in letters that somebody has spoiled goes in again
+        if spoil(&mut text, rng) {
+            let whole = self.source.exactly(&text, rng);
+            for run in runs_of_letters(whole) {
+                let (bytes, mut again) = (letters::read(whole, &run), vec![0; run.size]);
+                let good = replay::play(&letters::note(&run.setting, &[]), &bytes, 0, &mut again);
+                check(good && again == whole[run.at..][..run.size], "letters: made again wrong");
+                count("letters, spoiled, something");
+            }
+            return;
+        }
+        let runs = runs_of_letters(&text);
+        // two `=` can stand in different lines
+        let Some(run) = runs.first().filter(|r| r.at == 0 && r.bytes == bytes.len()) else {
+            return count("letters, not all of them found");
+        };
+        let (inner, contents) = opened_in(&bytes, &streams, 1000 + rng.size(20_000) as u64);
+        let mut content = [letters::take_out(&bytes, &inner), contents].concat();
+        let mut notes = letters::note(&run.setting, &inner);
+        let mut bad = spoil(&mut notes, rng);
+        let (mut size, before) = (run.size, content.clone());
+        match rng.below(8) {
+            0 => size = rng.size(200_000),
+            1 => content.truncate(rng.below(content.len() + 1)),
+            2 => spoil_bytes(&mut content, rng),
+            _ => {}
+        }
+        content.truncate(MOST);
+        bad |= size != run.size || content != before;
+        let to = std::slice::from_raw_parts_mut(self.target.place(size, rng), size);
+        let ok = replay::play(self.source.exactly(&notes, rng), self.second.exactly(&content, rng), 0, to);
+        judge("letters", ok, bad, to, &text[..run.size]);
     }
 
     unsafe fn small(&mut self, rng: &mut Rng) {

@@ -3,17 +3,19 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use furl_engine::archive::container::{Container, HEADER_SIZE, Header, INDEX_CONTEXT, cipher_context, stored_size};
+use furl_engine::archive::container::{
+    Container, HEADER_SIZE, Header, block_context, index_context, join_halves, stored_size,
+};
 use furl_engine::archive::crypto::Cipher;
 use furl_engine::archive::decode::unpack_small;
 use furl_engine::archive::group::{IN_PARTS, pack_small};
 use furl_engine::archive::index::{Block, Codec, Group, Index, Item, Lane, Piece, oldest_version_for};
 use furl_engine::archive::pieces::{part_begin, sorted_payload};
-use furl_engine::base::Buffer;
 use furl_engine::base::bytes::{ByteReader, ByteWriter};
 use furl_engine::base::hash::{hash_bytes, hash_leaf};
+use furl_engine::base::{Buffer, SLACK};
 use furl_engine::codec::lz::Sequence;
-use furl_engine::codec::{bwt, lz, quick, runs};
+use furl_engine::codec::{Vintage, bwt, foretell, lz, mix, quick, runs, weighed};
 use furl_engine::{CreateOptions, Input, Level, StopToken};
 use furl_tests::{Rng, make};
 
@@ -31,7 +33,7 @@ pub fn with_slack(b: &[u8]) -> Buffer<u8> {
 
 // ---- payloads of blocks
 
-pub fn sort_block(text: &[u8], lanes: usize, coded: bool) -> Bytes {
+pub fn sort_block(text: &[u8], lanes: usize, behind: Codec) -> Bytes {
     let n = text.len();
     let input = with_slack(text);
     let mut symbols = Buffer::<u8>::with_size(n);
@@ -39,15 +41,18 @@ pub fn sort_block(text: &[u8], lanes: usize, coded: bool) -> Bytes {
     unsafe { bwt::forward(input.ptr(), n, symbols.mut_ptr(), &mut starts, &mut Default::default()) };
     symbols.clear_slack();
     let count = ((n + (1 << 19)) >> 20).max(1);
-    let mut space = runs::Workspace::default();
+    let (mut space, mut other) = (runs::Workspace::default(), weighed::Workspace::default());
     let parts: Vec<Bytes> = (0..count)
         .map(|k| {
             let part = &symbols[part_begin(n, k, count)..part_begin(n, k + 1, count)];
             let mut out = Buffer::<u8>::with_size(runs::bound(part.len()));
-            let size = if coded {
-                unsafe { runs::encode(part.as_ptr(), part.len(), out.mut_ptr(), &mut space) }
-            } else {
-                part.len()
+            let size = match behind {
+                Codec::Sorted => unsafe { runs::encode(part.as_ptr(), part.len(), out.mut_ptr(), &mut space) },
+                Codec::Weighed => {
+                    let size = unsafe { weighed::encode(part.as_ptr(), part.len(), out.mut_ptr(), &mut other) };
+                    if size == 0 { part.len() } else { size }
+                }
+                _ => part.len(),
             };
             if size < part.len() { out[..size].to_vec() } else { Bytes::new() }
         })
@@ -55,13 +60,13 @@ pub fn sort_block(text: &[u8], lanes: usize, coded: bool) -> Bytes {
     let parts: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
     sorted_payload(&symbols, &starts, &parts).to_vec()
 }
-fn unsort_block(payload: &[u8]) -> Bytes {
+fn unsort_block(payload: &[u8], behind: Codec) -> Bytes {
     let mut r = ByteReader::new(payload);
     let n = r.number() as usize;
     let starts: Vec<u32> = (0..r.number()).map(|_| u32::from_le_bytes(r.bytes(4).try_into().unwrap())).collect();
     let sizes: Vec<usize> = (0..r.number()).map(|_| r.number() as usize).collect();
     let mut symbols = Buffer::<u8>::with_size(n);
-    let mut space = runs::Workspace::default();
+    let (mut space, mut other) = (runs::Workspace::default(), weighed::Workspace::default());
     for (k, size) in sizes.iter().enumerate() {
         let place = part_begin(n, k, sizes.len())..part_begin(n, k + 1, sizes.len());
         if *size == 0 {
@@ -70,7 +75,11 @@ fn unsort_block(payload: &[u8]) -> Bytes {
         }
         let input = with_slack(r.bytes(*size as u64));
         let out = symbols[place.clone()].as_mut_ptr();
-        if !unsafe { runs::decode(input.ptr(), *size, out, place.len(), &mut space) } {
+        let good = match behind {
+            Codec::Weighed => unsafe { weighed::decode(input.ptr(), *size, out, place.len(), &mut other) },
+            _ => unsafe { runs::decode(input.ptr(), *size, out, place.len(), &mut space) },
+        };
+        if !good {
             die("a good block cannot be read", 1);
         }
     }
@@ -166,7 +175,8 @@ pub fn write_sequences(content: &[u8], list: &[Sequence]) -> Bytes {
     }
     let n = content.len();
     let mut out = Buffer::<u8>::with_size(lz::bound(n));
-    let size = unsafe { lz::encode_sequences(block.ptr(), n, list, out.mut_ptr(), &mut Default::default()) };
+    let of = if list.len() % 2 == 0 { lz::Contents::Text } else { lz::Contents::Other };
+    let size = unsafe { lz::encode_sequences(block.ptr(), n, of, list, out.mut_ptr(), &mut Default::default()) };
     out[..size].to_vec()
 }
 
@@ -230,16 +240,16 @@ pub fn write(m: &mut Model, lie: &mut dyn FnMut(Part)) -> Bytes {
     let mut h = Header { version, encrypted: !m.password.is_empty(), rounds: 3, ..Default::default() };
     let cipher = h.encrypted.then(|| Cipher::new(&m.password, &h.salt, h.rounds).unwrap());
     let mut file = vec![0; HEADER_SIZE];
-    let put = |file: &mut Bytes, b: &[u8], context: u64| {
+    let put = |file: &mut Bytes, b: &[u8], context: &[u64]| {
         let Some(cipher) = &cipher else { return file.extend_from_slice(b) };
         let at = file.len();
         file.resize(at + b.len() + Cipher::OVERHEAD, 0);
         cipher.seal(b, context, &mut file[at..]).unwrap();
     };
     for (g, payloads) in m.payloads.iter().enumerate() {
-        let start = m.index.groups.get(g).map_or(0, |g| g.start);
+        let (vintage, start) = m.index.groups.get(g).map_or_else(Default::default, |g| (g.vintage, g.start));
         for (b, payload) in payloads.iter().enumerate() {
-            put(&mut file, payload, cipher_context(start, b));
+            put(&mut file, payload, &block_context(vintage, start, b));
         }
     }
     let mut groups = m.groups_as_bytes();
@@ -270,13 +280,11 @@ pub fn write(m: &mut Model, lie: &mut dyn FnMut(Part)) -> Bytes {
         w.sized(&first);
         first = w.into_data();
     }
-    let mut packed = (first.len() as u32).to_le_bytes().to_vec();
-    packed.extend_from_slice(&first);
-    packed.extend_from_slice(&second);
+    let mut packed = join_halves(&first, &second, version);
     lie(Part::Packed(&mut packed));
     h.index_at = file.len() as u64;
-    put(&mut file, &packed, INDEX_CONTEXT);
-    h.index_size = file.len() as u64 - h.index_at;
+    h.index_size = (packed.len() + if h.encrypted { Cipher::OVERHEAD } else { 0 }) as u64;
+    put(&mut file, &packed, &index_context(&h));
     h.index_check = hash_leaf(&file[h.index_at as usize..], 0);
     lie(Part::Header(&mut h));
     file[..HEADER_SIZE].copy_from_slice(&h.pack());
@@ -370,8 +378,20 @@ fn inside(k: &Block, payload: &[u8], stream: &mut Bytes) -> Bytes {
     let n = k.content() as usize;
     match k.codec {
         Codec::Stored => payload.to_vec(),
-        Codec::Samples | Codec::Photos => Bytes::new(),
-        Codec::Sorted => unsort_block(payload),
+        Codec::Samples | Codec::Photos | Codec::Columns => Bytes::new(),
+        Codec::Mixed => {
+            let z = Matched::parse(payload, n);
+            if z.packed == 0 {
+                return z.body;
+            }
+            let (body, mut out) = (with_slack(&z.body), Buffer::<u8>::with_size(n));
+            let space = &mut mix::Workspace::default();
+            if !unsafe { mix::decode(body.ptr(), z.packed, out.mut_ptr(), n, n, space, &mut |_| ()) } {
+                die("a good block of mixed text cannot be read", 1);
+            }
+            out[..n].to_vec()
+        }
+        Codec::Sorted | Codec::Weighed => unsort_block(payload, k.codec),
         Codec::Dictionary => unpack_small(payload).unwrap_or_else(|| die("a good dictionary cannot be read", 1)),
         Codec::Quick => {
             let z = Matched::parse(payload, n);
@@ -395,12 +415,21 @@ fn inside(k: &Block, payload: &[u8], stream: &mut Bytes) -> Bytes {
             unsafe {
                 let to = stream.as_mut_ptr().add(at);
                 let space = &mut lz::Workspace::default();
-                if !lz::decode(body.ptr(), z.packed, to, n, at as u64, &mut copies, &mut open, space) {
+                if !lz::decode(body.ptr(), z.packed, to, n, at as u64, Vintage::Latest, &mut copies, &mut open, space) {
                     die("a good LZ block cannot be read", 1);
                 }
                 lz::resolve(to, n, &copies);
             }
             stream[at..].to_vec()
+        }
+        Codec::Foretold => {
+            let z = Matched::parse(payload, n);
+            let (body, mut out) = (with_slack(&z.body), Buffer::<u8>::with_size(n + SLACK));
+            if !unsafe { foretell::decode(body.ptr(), z.packed, out.mut_ptr(), n, &mut Default::default()) } {
+                die("a good block in which programs are foretold cannot be read", 1);
+            }
+            stream.extend_from_slice(&out[..n]);
+            out[..n].to_vec()
         }
     }
 }
@@ -410,7 +439,8 @@ fn inside(k: &Block, payload: &[u8], stream: &mut Bytes) -> Bytes {
 /// Something that `create()` would never make but that is right: pieces all over the place, blocks that refer to each other
 /// in every way, copies of copies. It has to come out as the plainest reading of the format says, whole or in parts.
 pub mod unlikely {
-    use furl_engine::archive::index::{BETWEEN, REPEATS, REVERSED, Remake, Repeat};
+    use furl_engine::archive::index::{BETWEEN, Picture, REPEATS, REVERSED, Remake, Repeat};
+    use furl_engine::codec::lines::{Lines, MOST_STEP, redo};
     use furl_engine::codec::quick::odd::odd_block;
     use furl_engine::codec::replay::{follow, note as take_notes};
     use furl_engine::codec::text::lzp;
@@ -478,9 +508,10 @@ pub mod unlikely {
                 }
                 1 => {
                     let first = loose.len();
-                    cut(g, block_of(Codec::Sorted, lane, Vec::new()), &data, &mut loose, rng);
+                    let codec = *rng.pick(&[Codec::Sorted, Codec::Weighed]);
+                    cut(g, block_of(codec, lane, Vec::new()), &data, &mut loose, rng);
                     let text = transform(g.blocks.last_mut().unwrap(), &loose[first..], rng);
-                    payloads.push(sort_block(&text, 1 + rng.below(20), rng.one_in(2)));
+                    payloads.push(sort_block(&text, 1 + rng.below(20), *rng.pick(&[codec, Codec::Stored])));
                 }
                 6..=7 => {
                     let size = 1 + rng.size(300_000);
@@ -634,6 +665,19 @@ pub mod unlikely {
                     (from, data) = (Some(at), raw[at..at + n].to_vec());
                 }
             }
+            // the content of a picture lies there without its filters
+            let mut lines = None;
+            if from.is_none() && rng.one_in(3) {
+                let l = Lines { size: 1 + rng.size(2000), step: 1 + rng.below(MOST_STEP), count: 0 };
+                let l = Lines { count: (data.len() / (l.size + 1)).max(1), ..l };
+                data.resize(l.whole(), 7);
+                data[..l.count].fill_with(|| rng.below(5) as u8);
+                lines = Some(l);
+            }
+            let stored = data.clone();
+            if let Some(l) = &lines {
+                assert!(redo(&stored, l, 0..l.count, &mut data));
+            }
             let stream = Packer::any(rng).pack(&data, rng);
             let size = *rng.pick(&[2000, 20_000, u64::MAX]);
             let (units, _) = follow([&stream, &[]], 0, &[], size, u64::MAX);
@@ -656,6 +700,7 @@ pub mod unlikely {
                     content: u.size,
                     window: u.window.len() as u64,
                     notes_size: made.len() as u64,
+                    picture: lines.map(|lines| Picture { at, lines }),
                     ..Default::default()
                 };
                 let mut left = bytes;
@@ -673,9 +718,9 @@ pub mod unlikely {
             }
             match from {
                 Some(from) => copies.push(Repeat { to: at, from: from as i64, size: data.len() as u64 }),
-                None => own_contents.extend(&data),
+                None => own_contents.extend(&stored),
             }
-            contents.extend(data);
+            contents.extend(stored);
         }
         if g.remakes.is_empty() {
             // nothing but bytes that lie behind the others
@@ -685,7 +730,10 @@ pub mod unlikely {
         }
         g.raw_size = raw.len() as u64;
         g.opened = (contents.len() + notes.len()) as u64;
-        g.remakes.iter_mut().for_each(|x| x.from += g.raw_size);
+        for x in &mut g.remakes {
+            x.from += g.raw_size;
+            x.picture.iter_mut().for_each(|p| p.at += g.raw_size);
+        }
         g.repeats.extend(copies.iter().map(|c| Repeat { to: c.to + g.raw_size, ..*c }));
         raw.extend(contents);
         raw.extend(&notes);

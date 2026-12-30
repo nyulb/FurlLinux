@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use furl_engine::*;
 
 use super::archive_model::ArchiveModel;
-use super::worker::{Inbox, Sender};
+use super::worker::{Inbox, Sender, or_error};
 use crate::engine::{create, forget, snapshot, update};
 use crate::gfx::roll::Stripe;
 use crate::ui::host::Host;
@@ -147,8 +147,8 @@ impl Job {
         };
         let (tell, count) = (done.sender(host), Running::new());
         let run = move || {
-            let result = runner.run();
-            drop(runner); // with the archive that it may hold
+            // with the runner goes the archive that it may hold
+            let result = or_error(move || runner.run());
             tell.send(result);
             drop(count);
         };
@@ -311,7 +311,7 @@ impl Runner {
             }
             if start.elapsed() > Duration::from_secs(10) {
                 const SHARING_VIOLATION: u32 = 32;
-                let detail = "The archive is still being read.";
+                let detail = t!("The archive is still being read.");
                 let e = Error::new(Errc::AccessDenied, detail, &w.archive);
                 return Err(Error { os_code: SHARING_VIOLATION, ..e });
             }
@@ -321,7 +321,7 @@ impl Runner {
         let progress: Option<ProgressFn> = Some(&progress);
         let archive = || {
             let archive = w.source.as_ref().and_then(|s| s.archive());
-            archive.ok_or_else(|| Error::new(Errc::InvalidArgument, "The archive is not open.", &w.archive))
+            archive.ok_or_else(|| Error::new(Errc::InvalidArgument, t!("The archive is not open."), &w.archive))
         };
         // people may not know what links in their folders lead to, and whom they are about to send it to
         let asker = self.asker.clone();
@@ -335,7 +335,7 @@ impl Runner {
                 let request = UpdateRequest { add: w.inputs.clone(), remove: w.remove.clone(), comment: None };
                 update(&w.archive, &request, &options, progress, stop)
             }
-            JobKind::Test => archive()?.test(progress, stop),
+            JobKind::Test => archive()?.test_with_threads(w.options.threads, progress, stop),
             JobKind::Extract => {
                 let ask = |c: &ConflictInfo| self.ask(c);
                 let options = ExtractOptions {

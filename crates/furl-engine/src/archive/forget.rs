@@ -10,13 +10,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::classify::Survey;
-use super::container::{Container, cipher_context, stored_size};
+use super::container::{Container, block_context, stored_size};
 use super::contents::thread_count;
 use super::crypto::Cipher;
 use super::decode::{Ends, Ranges, Stretch, decode_group, needed};
 use super::encode::encode_group;
 use super::group::{FilePart, Job, Owner, PATIENCE, RawBytes, RawGroup};
-use super::index::{Group, Item, LiveMap, Remake, Repeat, group_at};
+use super::index::{Group, Item, LiveMap, Remake, Repeat, Vintage, group_at};
 use super::io::{File, FrontToBack};
 use super::ledger::{Book, Edition, FIRST_DATA, Ledger, PayloadPiece, Scribe, Undo, VERSIONS, mistake, pieces_of};
 use super::older::{Prints, note, write_prints};
@@ -173,7 +173,7 @@ impl Work<'_> {
         self.status.phase(Phase::Compressing);
         let pool = Pool::new(thread_count(self.options.threads))?;
         let file = &c.file;
-        let _undo = Undo::new(file.clone(), &book.ledger);
+        let _undo = Undo::new(file, book);
         let write = |at: u64, data: &[u8]| -> Res { Ok(file.write_at(at, data)?) };
         let (at, serial) = (book.ledger.end, book.ledger.next_serial);
         let mut scribe = Scribe { write: &write, cipher: c.cipher.as_deref(), pool: &pool, at, serial };
@@ -285,7 +285,11 @@ impl Work<'_> {
         // Contents stay behind the files as far as something is made of them or somebody copies from there. Notes follow.
         let mut all = live.wanted.clone();
         let remakes: Vec<&Remake> = heap::gather(old.remakes.iter().filter(|m| live.wanted.has_some_of(m)));
-        remakes.iter().for_each(|m| all.add(m.from - m.window, m.window + m.content));
+        // A file has all of what is made again in it, and nobody else may refer to that. If the list of files says something else, the archive is damaged.
+        if !remakes.iter().flat_map(|m| m.places()).all(|(at, size)| live.wanted.has_all_of(at, size)) {
+            return Err(Fault::Damaged);
+        }
+        remakes.iter().flat_map(|m| m.needs()).for_each(|(at, size)| all.add(at, size));
         let contents_end = all.iter().last().map_or(0, |s| s.offset + s.size).max(old.raw_size);
         let notes: u64 = remakes.iter().map(|m| m.notes_size).sum();
         let whole = contents_end + notes;
@@ -426,7 +430,7 @@ impl Work<'_> {
             last: true,
             alone: false,
             small,
-            thorough: level == Level::Maximum || (level == Level::Balanced && small),
+            thorough: level >= Level::Maximum || (level == Level::Balanced && small),
             much: false,
             nearly_done: &|| {},
         };
@@ -436,7 +440,7 @@ impl Work<'_> {
             let (mut at, mut data) = (position + at, payload);
             if let Some(cipher) = &c.cipher {
                 sealed.resize(payload.len() + Cipher::OVERHEAD);
-                cipher.seal(payload, cipher_context(old.start, block), &mut sealed)?;
+                cipher.seal(payload, &block_context(Vintage::Latest, old.start, block), &mut sealed)?;
                 (at, data) = (at + (block * Cipher::OVERHEAD) as u64, &sealed);
             }
             Ok(unsafe { order.write(&c.file, at, data, false) }?)

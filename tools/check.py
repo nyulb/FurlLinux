@@ -34,18 +34,31 @@ def main():
                 bad.append(name)
                 print(f"---- {name}: {' '.join(command)}\n{p.stdout[-6000:]}", flush=True)
                 break
+            # a test that failed at first is a finding, also if it was good the second time
         else:
             last = p.stdout.strip().splitlines()[-1] if p.stdout.strip() else "good"
             print(f"{name:8}{time.perf_counter() - begin:6.0f} s   {last}", flush=True)
+            if "went well alone" in p.stdout:  # good in the end, but somebody has to look for the reason
+                print(p.stdout[-6000:], flush=True)
 
     python = lambda tool, *more: [sys.executable, os.path.join(ROOT, "tools", tool), *more]
     step("format", ["cargo", "fmt", "--all", "--", "--check"])
     step("scripts", python("alike.py"), python("selftest.py"))
     lints = [["cargo", "clippy", "-q", "-j", "8", *x, "--all-targets", "--message-format", "short", "--", "-D", "warnings"] for x in LINTS]
-    aside = threading.Thread(target=step, args=("lints", *lints), kwargs={"CARGO_TARGET_DIR": os.path.join(ROOT, "target", "lint")})
+
+    def beside_the_tests():
+        try:
+            step("lints", *lints, CARGO_TARGET_DIR=os.path.join(ROOT, "target", "lint"))
+        except BaseException as e:  # it would only end this thread, and nobody would miss the lints
+            bad.append("lints")
+            print(f"---- lints: {e!r}", flush=True)
+
+    aside = threading.Thread(target=beside_the_tests)
     aside.start()
     step("tests", python("suite.py", *(["--only", o.only] if o.only else [])))
     aside.join()
+    if not o.only:
+        step("readers", python("readers.py"))
     if o.fuzz:
         step("fuzzer", python("fuzz.py", "--seconds", o.fuzz))
     if o.sizes:

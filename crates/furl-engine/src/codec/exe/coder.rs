@@ -4,7 +4,7 @@
 //! All field models are written once, over a `Port`: `SymbolSink` records symbols (the encoder), `SymbolSource` decodes
 //! them. Both adapt the tables in exactly the same way. Models work on a copy of the port, its `Cursor`, so that its
 //! state can stay in registers.
-use core::arch::x86_64::*;
+use crate::base::simd::*;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU32;
 
@@ -149,41 +149,109 @@ pub struct SinkCursor {
     next: *mut u32,
 }
 impl SymbolSink {
-    const FIRST_CAPACITY: usize = 1 << 17; // enough for 1 MB of code
-
     pub const fn new() -> Self {
         Self { intervals: Buffer::new(), size: 0 }
     }
-    pub fn clear(&mut self) {
+    /// Empty, with room for as many as there will probably be.
+    pub fn begin(&mut self, symbols: usize) {
         self.size = 0;
+        if self.intervals.capacity() < symbols {
+            self.intervals.resize(symbols);
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.size == 0
     }
-    /// The coded stream: the initial state (4 bytes), then 16-bit words. It is written downwards from `end`, as the
-    /// symbols are coded last to first; returns where it begins. Takes at most `max_size()` bytes.
-    pub unsafe fn finish(&self, end: *mut u8) -> *mut u8 {
-        let mut at = end;
-        let mut x = STATE_MIN;
-        for i in (0..self.size).rev() {
-            let interval = *self.intervals.ptr().add(i);
-            let low = interval & 0xffff;
-            let frequency = NonZeroU32::new_unchecked(interval >> 16);
-            if x as u64 >= (frequency.get() as u64) << 17 {
-                // a symbol never needs more than one word
-                at = at.sub(2);
-                store(at, x as u16);
-                x >>= 16;
-            }
-            x = ((x / frequency) << PROB_BITS) + x % frequency + low;
-        }
-        at = at.sub(4);
-        store(at, x);
-        at
-    }
     pub fn max_size(&self) -> usize {
         4 + 2 * self.size
     }
+}
+/// A stream on its way into bytes.
+#[derive(Clone, Copy)]
+struct Lane {
+    /// Which one it is.
+    number: usize,
+    /// Its symbols that are left, the last one first.
+    intervals: *const u32,
+    left: usize,
+    state: u32,
+    at: *mut u8,
+}
+impl Lane {
+    const NOTHING: Self =
+        Self { number: 0, intervals: core::ptr::null(), left: 0, state: STATE_MIN, at: core::ptr::null_mut() };
+
+    #[inline(always)]
+    unsafe fn code(&mut self, i: usize) {
+        let interval = *self.intervals.add(i);
+        let low = interval & 0xffff;
+        let frequency = NonZeroU32::new_unchecked(interval >> 16);
+        // A symbol never needs more than one word. Whether it needs one is as good as random, so there is no branch.
+        let x = self.state;
+        store(self.at.sub(2), x as u16);
+        let full = x as u64 >= (frequency.get() as u64) << 17;
+        self.at = self.at.sub(2 * full as usize);
+        let x = x >> (16 * full as u32);
+        self.state = ((x / frequency) << PROB_BITS) + x % frequency + low;
+    }
+}
+/// The coded streams: the initial state (4 bytes), then 16-bit words. Each is written downwards from its end, as the symbols are coded last to first, and takes at
+/// most `max_size()` bytes, with two more in front of them that may be overwritten. Returns where they begin, those without symbols at their end.
+///
+/// Every symbol waits for the division of the one before, so several streams are coded at the same time.
+pub unsafe fn finish<const N: usize>(streams: &[SymbolSink; N], ends: &[*mut u8; N]) -> [*mut u8; N] {
+    const LANES: usize = 4;
+    let mut begins = *ends;
+    // the longest first, so that all lanes have something to do for as long as possible
+    let mut order: [usize; N] = core::array::from_fn(|i| i);
+    order.sort_unstable_by_key(|&i| (core::cmp::Reverse(streams[i].size), i));
+    let mut waiting = order.into_iter().filter(|&i| !streams[i].is_empty()).map(|number| {
+        let s = &streams[number];
+        Lane { number, intervals: s.intervals.ptr(), left: s.size, state: STATE_MIN, at: ends[number] }
+    });
+    let mut close = |l: &Lane| {
+        let at = l.at.sub(4);
+        store(at, l.state);
+        begins[l.number] = at;
+    };
+    let mut lanes = [Lane::NOTHING; LANES];
+    let mut count = 0;
+    loop {
+        while count < LANES
+            && let Some(next) = waiting.next()
+        {
+            lanes[count] = next;
+            count += 1;
+        }
+        if count < LANES {
+            break;
+        }
+        let steps = lanes.iter().map(|l| l.left).min().unwrap_or(0);
+        let mut now = lanes; // in registers, as far as there are enough
+        for k in 1..=steps {
+            for l in &mut now {
+                l.code(l.left - k);
+            }
+        }
+        for l in &mut now {
+            l.left -= steps;
+            if l.left == 0 {
+                close(l);
+            }
+        }
+        count = 0;
+        for l in now.into_iter().filter(|l| l.left != 0) {
+            lanes[count] = l;
+            count += 1;
+        }
+    }
+    for l in &mut lanes[..count] {
+        for i in (0..l.left).rev() {
+            l.code(i);
+        }
+        close(l);
+    }
+    begins
 }
 impl Port for SymbolSink {
     type Cursor = SinkCursor;
@@ -191,7 +259,7 @@ impl Port for SymbolSink {
     fn open(&mut self, symbols: usize) -> SinkCursor {
         if self.intervals.capacity() < self.size + symbols {
             self.intervals.resize(self.size); // it does not know how much of it is in use
-            self.intervals.grow((self.size + symbols).max(Self::FIRST_CAPACITY));
+            self.intervals.grow((self.size + symbols).max(2 * self.intervals.capacity()));
         }
         SinkCursor { next: unsafe { self.intervals.mut_ptr().add(self.size) } }
     }

@@ -100,7 +100,7 @@ pub fn newest_release(web: &dyn Web, current: Version, public_key: &str) -> Verd
     match latest.status {
         404 => return Verdict::NothingNewer, // no release so far
         403 | 429 => {
-            let text = "GitHub does not answer that many questions. Try again in an hour.";
+            let text = t!("GitHub does not answer that many questions. Try again in an hour.");
             return Verdict::Unknown(text.into());
         }
         _ => {}
@@ -111,7 +111,7 @@ pub fn newest_release(web: &dyn Web, current: Version, public_key: &str) -> Verd
     let json: Value = serde_json::from_slice(&latest.body).unwrap_or_default();
     let tag = json["tag_name"].as_str().unwrap_or("");
     let Some(version) = Version::parse(tag) else {
-        return Verdict::Unknown("GitHub's answer makes no sense.".into());
+        return Verdict::Unknown(t!("GitHub's answer makes no sense.").into());
     };
     if version <= current {
         return Verdict::NothingNewer;

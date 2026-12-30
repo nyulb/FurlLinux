@@ -4,10 +4,9 @@ use std::path::{Path, PathBuf};
 use super::catalog::{Belongs, Catalog};
 use super::seven_zip::SevenZip;
 use super::volumes::Volumes;
-use super::zip::ZipDirectory;
+use super::zip::{Without, ZipDirectory};
 use super::{Originals, Receiver, borrowed, library, seven_zip, system, volumes, zip_archive};
 use crate::archive::contents::{Contents, Kind, Listing, Request};
-use crate::archive::io::File;
 use crate::archive::program::archive_behind;
 use crate::base::{Fault, Res};
 use crate::{Errc, Error, StopToken};
@@ -74,6 +73,9 @@ impl Kind for Other {
     fn tells_in_the_end(&self) -> bool {
         self.kind().tells_in_the_end()
     }
+    fn may_lack(&self) -> Option<Error> {
+        self.kind().may_lack()
+    }
 }
 fn other<K>(c: Contents<K>, which: fn(K) -> Other) -> Contents<Other> {
     Contents { list: c.list, kind: which(c.kind) }
@@ -90,18 +92,33 @@ pub fn open(path: &Path, password: &str, stop: &StopToken) -> Res<Contents<Other
     })
 }
 fn open_what_is_there(path: &Path, password: &str, stop: &StopToken) -> Res<Contents<Other>> {
-    let file = File::open(path)?;
+    // All its parts, before anybody looks at how it ends: the first one can end with an archive that lies in this one.
+    let file = Volumes::open(path)?;
     // takes a few milliseconds to load, which ZIP files hardly ever need
     let seven = SevenZip::get;
     let mut head = [0; 6];
     // programs that unpack themselves are what lies in them
     file.read_at(archive_behind(&file)?.map_or(0, |b| b.start), &mut head)?;
     let mut rare = false;
-    let mut no_directory = !Volumes::is_in_parts(path); // several parts can do without
-    if let Some(directory) = ZipDirectory::read(&file) {
-        no_directory = false;
-        // Windows itself packs large files in a way that its own library cannot unpack
-        let known = |method: u16| matches!(method, 0 | 8 | 9 | 12 | 14 | 93 | 95 | 99);
+    let directory = ZipDirectory::look_for(&file);
+    let another = matches!(directory, Err(Without::Another));
+    // the first of several parts whose others are missing, and nobody knows what it begins with: that may be a part of something else
+    let is_doubtful = directory.as_ref().is_ok_and(|d| d.is_strange && file.is_alone(path));
+    let no_directory = directory.is_err() || is_doubtful;
+    if let Ok(directory) = directory
+        && !is_doubtful
+    {
+        // Windows itself packs large files in a way that its own library cannot unpack, and what unpacks other methods in there is what unpacks
+        // files that are packed like that
+        let known = |method: u16| match method {
+            0 | 8 | 9 | 99 => true,
+            12 | 14 | 93 | 95 => library::Library::get().is_ok_and(|lib| match method {
+                12 => lib.read_support_filter_bzip2.is_some(),
+                93 => lib.read_support_filter_zstd.is_some(),
+                _ => lib.read_support_filter_xz.is_some(),
+            }),
+            _ => false,
+        };
         rare = directory.entries.iter().any(|e| !known(directory.record(e).method()));
         if !rare || seven().is_none() {
             return Ok(other(zip_archive::open(path, file, directory, password, stop)?, Other::Zip));
@@ -119,12 +136,12 @@ fn open_what_is_there(path: &Path, password: &str, stop: &StopToken) -> Res<Cont
     }
     if library::Library::get().is_err() && seven().is_none() {
         // nobody asks for a library because of a file that is no archive
-        let Some(kind) = seven_zip::kind_of(&Volumes::open(path)?) else {
+        let Some(kind) = seven_zip::kind_of(&Volumes::open(path)?, 0) else {
             return Err(Error::new(Errc::NotAnArchive, "", path).into());
         };
         return Err(Error::new(Errc::Unsupported, format!("{kind}: {}", library::no_support().detail), path).into());
     }
-    let why = match system::open(path, password, stop, no_directory) {
+    let why = match system::open(path, password, stop, no_directory, another) {
         Err(Fault::Error(e)) => e,
         done => return Ok(other(done?, Other::Library)),
     };

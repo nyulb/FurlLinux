@@ -4,15 +4,16 @@
 //! between, all versions that were there before are still there:
 //!
 //! ```text
-//!       0  header, like that of every archive; nobody ever writes there again
+//!       0  header, like that of every archive; nobody ever writes there again, but see `renew_header`
 //!    4096  first page   \  the newer one of these two counts
 //!    8192  second page  /
 //!   12288  payloads of groups, and sheets, in any order
 //! ```
 //!
-//! A page is a small list of sheets, with a checksum, and a number that goes up with every change. New data goes behind everything that the
+//! A page is a small list of sheets, with a checksum, a number that goes up with every change, and a copy of the header at its end. New data goes behind everything that the
 //! current page knows of. When all of it is on the disk for sure, the other page is written, and from then on that one counts. If anything
 //! happens before, or to that page while it is being written, the current one still does, and nothing that it knows of has been touched.
+//! A page with the count 0 and nothing on it says that nobody has written there so far. A new archive has one where its second state is going to be, so that nobody takes one that is lost for one that never was.
 //!
 //! What the index is in other archives stands on sheets, which are never changed either: the groups, the versions, for every version a
 //! list of its files, mostly as the difference to an earlier version, and fingerprints of what is in the groups. A sheet with little on it is
@@ -21,7 +22,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::container::{Container, Header, Versions, corrupt, stored_size};
+use super::container::{Container, FOR_PAGES, FOR_SHEETS, HEADER_SIZE, Header, Versions, corrupt, stored_size};
 use super::crypto::Cipher;
 use super::decode::unpack_parts;
 use super::group::pack_in_parts;
@@ -33,12 +34,14 @@ use crate::base::hash::hash_leaf;
 use crate::base::heap::{self, Roomy};
 use crate::base::pool::Pool;
 use crate::base::{Buffer, Fault, Res};
-use crate::{Errc, Error, Level, StopToken, Version};
+use crate::{Errc, Error, Level, StopToken, VERSION_NUMBER, Version};
 
 /// Of a page, which is not to share anything that a disk writes at once with something else.
 pub const PAGE: usize = 4096;
 /// Where everything else begins.
 pub const FIRST_DATA: u64 = 3 * PAGE as u64;
+/// Where the copy of the header lies on a page.
+const COPY: usize = PAGE - HEADER_SIZE;
 /// On one shelf. Each has at least twice as much on it as the one behind it, so this is more than anybody will ever need, and as many
 /// as fit on a page.
 const MOST_SHEETS: usize = 24;
@@ -79,7 +82,7 @@ impl Sheet {
 /// What stands on a page.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Ledger {
-    /// Goes up with every change.
+    /// Goes up with every change. 0: this is no state, but says that there is none.
     pub count: u64,
     /// The end of the stream and of all that groups have. What has been there once is never used for something else, even if it has gone.
     pub stream: u64,
@@ -91,10 +94,16 @@ pub struct Ledger {
     pub versions: Vec<Sheet>,
     pub groups: Vec<Sheet>,
     pub prints: Vec<Sheet>,
+    /// Which Furl has written this page, as in `Header`.
+    pub program: u32,
 }
-/// So that nothing that was encrypted for one purpose can be used for another.
-const FOR_PAGES: u64 = 1;
-const FOR_SHEETS: u64 = 2;
+/// What is authenticated along with a page that is encrypted. `header`: the copy on it. Pages of version 4 have none and say so with a zero.
+fn page_context(count: u64, header: Option<&[u8; HEADER_SIZE]>) -> Vec<u64> {
+    match header {
+        Some(h) => [&[FOR_PAGES, count][..], &Header::context(h)].concat(),
+        None => vec![FOR_PAGES, count, 0],
+    }
+}
 impl Ledger {
     pub fn new() -> Self {
         Self { next_version: 1, end: FIRST_DATA, ..Default::default() }
@@ -103,8 +112,9 @@ impl Ledger {
     pub fn place(&self) -> u64 {
         PAGE as u64 * (1 + self.count % 2)
     }
-    /// Check, count, size, and what is on it.
-    pub fn page(&self, cipher: Option<&Cipher>) -> Res<[u8; PAGE]> {
+    /// Check, count, size, and what is on it. `header`: as it stands at the beginning of the file. Without it nobody could read anything, least of all if there is a password, whose salt it has. So each
+    /// page ends with a copy.
+    pub fn page(&self, header: &[u8; HEADER_SIZE], cipher: Option<&Cipher>) -> Res<[u8; PAGE]> {
         let mut w = ByteWriter::new();
         for n in [self.stream, self.held, self.next_version, self.next_serial, self.end] {
             w.number(n);
@@ -116,12 +126,13 @@ impl Ledger {
         let mut data = w.into_data();
         if let Some(cipher) = cipher {
             let mut sealed = heap::filled(0, data.len() + Cipher::OVERHEAD);
-            cipher.seal_in(&data, &[FOR_PAGES, self.count, 0], &mut sealed)?;
+            cipher.seal(&data, &page_context(self.count, Some(header)), &mut sealed)?;
             data = sealed;
         }
         let mut page = [0; PAGE];
         page[8..16].copy_from_slice(&self.count.to_le_bytes());
         page[16..20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        page[COPY..].copy_from_slice(header);
         page[20..20 + data.len()].copy_from_slice(&data); // it always fits, see `MOST_SHEETS`
         let check = hash_leaf(&page[8..], 0);
         page[..8].copy_from_slice(&check.to_le_bytes());
@@ -138,8 +149,8 @@ impl Ledger {
             number(0) == hash_leaf(&page[8..], 0) && number(8) > count
         })
     }
-    /// None if this page was never written, or not completely.
-    fn unpack(page: &[u8], cipher: Option<&Cipher>, path: &Path) -> Res<Option<Self>> {
+    /// None if this page was never written, or not completely. `header`: that of the archive.
+    fn unpack(page: &[u8], header: &Header, cipher: Option<&Cipher>, path: &Path) -> Res<Option<Self>> {
         let number = |i: usize| u64::from_le_bytes(page[i..i + 8].try_into().unwrap());
         let size = number(16) as u32 as usize;
         if page.len() != PAGE || number(0) != hash_leaf(&page[8..], 0) || size > PAGE - 20 {
@@ -149,8 +160,18 @@ impl Ledger {
         let count = number(8);
         if let Some(cipher) = cipher {
             let mut plain = heap::filled(0, size.saturating_sub(Cipher::OVERHEAD));
-            if !cipher.open_in(&data, &[FOR_PAGES, count, 0], &mut plain) {
+            let copy = page.last_chunk().filter(|h| Header::is_whole(h));
+            if !cipher.open(&data, &page_context(count, copy), &mut plain) {
                 return Err(Error { code: Errc::WrongPassword, path: path.to_path_buf(), ..Default::default() }.into());
+            }
+            // The page knows its copy of the header, so that has to be the header, but for the Furl that has written it and for the version: a later one may have been written since. Before that, only a page without a state has the
+            // later one.
+            if let Some(copy) = copy {
+                let own = Header::unpack(copy, path)?;
+                let same = Header { version: own.version, program: own.program, ..header.clone() }.pack() == *copy;
+                if !same || (own.version > header.version && count != 0) {
+                    return Err(corrupt(path));
+                }
             }
             data = plain;
         }
@@ -163,21 +184,46 @@ impl Ledger {
             let n = r.number_up_to(MOST_SHEETS as u64);
             *shelf = heap::gather((0..n).map(|_| Sheet::read(&mut r)));
         }
-        Ok((r.ok() && r.at_end()).then_some(x))
+        let is_right = r.ok() && r.at_end() && (count != 0 || x == Self::new());
+        let copy = page.last_chunk().filter(|h| Header::is_whole(h));
+        x.program = copy.and_then(|h| Header::unpack(h, path).ok()).map_or(0, |h| h.program);
+        Ok(is_right.then_some(x))
     }
-    /// What stands on the pages, the newer one first.
-    fn read(file: &File, start: u64, cipher: Option<&Cipher>) -> Res<Vec<Self>> {
+    /// What stands on the pages, the newer one first, and whether there was, or may have been, a still newer one that nobody can read.
+    fn read(
+        file: &File, start: u64, file_size: u64, header: &Header, cipher: Option<&Cipher>,
+    ) -> Res<(Vec<Self>, bool)> {
         let mut pages = [0; 2 * PAGE];
         file.read_at(start + PAGE as u64, &mut pages)?;
         let (mut all, mut fault) = (Vec::new(), None);
-        for page in pages.chunks(PAGE) {
-            match Self::unpack(page, cipher, file.path()) {
-                Ok(x) => all.extend(x),
-                Err(e) => fault = Some(e),
+        // A page whose checksum is wrong cannot be read. If one is complete, but cannot be opened, or stands where one with its count does not belong, that is no accident: somebody has changed the file, and nobody can
+        // say what the newest state was.
+        let (mut broken, mut is_changed, mut is_open) = ([false; 2], false, false);
+        for (i, page) in pages.chunks(PAGE).enumerate() {
+            match Self::unpack(page, header, cipher, file.path()) {
+                // nobody has written there so far, and nobody can go back to that
+                Ok(Some(x)) if x.count == 0 => is_open = true,
+                Ok(Some(x)) => {
+                    is_changed |= x.place() != ((1 + i) * PAGE) as u64;
+                    all.push((x, i));
+                }
+                Ok(None) => broken[i] = true,
+                Err(e) => (is_changed, fault) = (true, Some(e)),
             }
         }
-        all.sort_by_key(|x| core::cmp::Reverse(x.count));
-        if all.is_empty() { Err(fault.unwrap_or_else(|| corrupt(file.path()))) } else { Ok(all) }
+        all.sort_by_key(|(x, _)| core::cmp::Reverse(x.count));
+        let Some((newest, right)) = all.first() else {
+            // the password is right if it has opened a page
+            return Err(fault.filter(|_| !is_open).unwrap_or_else(|| corrupt(file.path())));
+        };
+        // Of a page that cannot be read it matters whether it was the newer one. If its count is the next one, it was. Otherwise the file tells: what is new
+        // goes behind all that the page before knows of. If there is nothing, only the older page is damaged, which nobody needs any more. In an archive of version 4 it may never have been written: there were zeros
+        // until the second state came, and whether that is lost or was never finished nobody can tell.
+        let goes_on = file_size.saturating_sub(start) > newest.end;
+        let count = u64::from_le_bytes(pages[(1 - right) * PAGE + 8..][..8].try_into().unwrap());
+        let is_next = count == newest.count.wrapping_add(1);
+        let is_newer = is_changed || broken[1 - right] && (is_next || goes_on);
+        Ok((all.into_iter().map(|x| x.0).collect(), is_newer))
     }
 }
 /// Cuts an archive to the size that it had if nothing has come of what was written behind it. That can end in many ways, also in the middle
@@ -188,8 +234,10 @@ pub struct Undo {
     count: u64,
 }
 impl Undo {
-    pub fn new(file: Arc<File>, before: &Ledger) -> Self {
-        Self { file, size: before.end, count: before.count }
+    /// None if there is a newer state that nobody can read: what is left of it tells that there was one.
+    pub fn new(file: &Arc<File>, before: &Book) -> Option<Self> {
+        let Ledger { end: size, count, .. } = before.ledger;
+        before.lost.is_none().then(|| Self { file: file.clone(), size, count })
     }
 }
 impl Drop for Undo {
@@ -216,7 +264,13 @@ pub struct Fresh<'a> {
 /// Makes a page the one that counts. Everything that it knows of has been written by then: somebody reads what is fresh, because after that
 /// there is no way back.
 pub fn turn_page(file: &Arc<File>, ledger: &Ledger, cipher: &Option<Arc<Cipher>>, fresh: Fresh) -> Res {
-    let page = ledger.page(cipher.as_deref())?;
+    let mut header = Header::read(file, 0)?;
+    if header.version != LATEST_VERSION {
+        (header.version, header.program) = (LATEST_VERSION, VERSION_NUMBER);
+    }
+    // The header stays what it is, and the copy on the page says who has written that.
+    let copy = Header { program: VERSION_NUMBER, ..header.clone() }.pack();
+    let (header, page) = (header.pack(), ledger.page(&copy, cipher.as_deref())?);
     let look = || {
         let mut index = Index::default();
         let (file_size, header) = (file.size()?, Header::default());
@@ -234,12 +288,95 @@ pub fn turn_page(file: &Arc<File>, ledger: &Ledger, cipher: &Option<Arc<Cipher>>
         }
         if fresh.files.is_empty() { Ok(()) } else { read_back(&c, fresh.files, fresh.pool, fresh.stop) }
     };
-    look().map_err(|e| if matches!(e, Fault::Damaged) { mistake(file.path()) } else { e })?;
+    if let Err(e) = look() {
+        return Err(if !matches!(e, Fault::Damaged) {
+            e
+        } else if is_damaged(file, cipher, &fresh) {
+            corrupt(file.path())
+        } else {
+            mistake(file.path())
+        });
+    }
     file.flush()?;
+    renew_header(file, &header, ledger.place(), cipher.as_deref())?;
     file.write_at(ledger.place(), &page)?;
     file.flush()?;
     let mut there = [0; PAGE];
     if file.read_at(ledger.place(), &mut there)? == PAGE && there == page { Ok(()) } else { Err(mistake(file.path())) }
+}
+
+/// Whether what counts so far cannot be read either: what is new may be made of that. Takes long, so only when something is wrong.
+fn is_damaged(file: &Arc<File>, cipher: &Option<Arc<Cipher>>, fresh: &Fresh) -> bool {
+    // a new archive has nothing that could have been damaged before
+    let Ok(header) = Header::read(file, 0) else { return false };
+    let Ok(file_size) = file.size() else { return false };
+    if Ledger::read(file, 0, file_size, &header, cipher.as_deref()).is_err() {
+        return false;
+    }
+    let look = || {
+        let index = Index::default();
+        let (file, cipher) = (file.clone(), cipher.clone());
+        let mut c =
+            Container { file, start: 0, header, file_size, cipher, index, book: None, versions: Some(&VERSIONS) };
+        c.open_book(None)?;
+        // that a still newer state is lost is known, and no reason why this one could not be read
+        c.book.as_mut().unwrap().lost = None;
+        for s in &c.book.as_ref().unwrap().ledger.prints {
+            c.read_sheet(s)?;
+        }
+        read_back(&c, &c.all_files()?, fresh.pool, fresh.stop)
+    };
+    look()
+        .is_err_and(|e: Fault| matches!(&e, Fault::Damaged) || matches!(&e, Fault::Error(e) if e.code == Errc::Corrupt))
+}
+
+/// An older Furl takes what a newer one has added for damage: it goes on from the page before, and the next time it writes over all that is new. So an archive says that it takes a newer one before
+/// anything new counts. That is the only time that somebody writes to its header: once for a version of the format, and if it was damaged. Should the power fail in the middle of that, there may be
+/// nothing left of it. So its copy goes to the disk first, where the next page is to be: nobody needs what is there, and it shares nothing with the header that a disk writes at once. It stands on a page that says
+/// that there is no such state so far. Whenever this ends, the archive still is what it was.
+fn renew_header(file: &File, header: &[u8; HEADER_SIZE], next_page: u64, cipher: Option<&Cipher>) -> Res {
+    let is_at = |at: u64| {
+        let mut there = [0; HEADER_SIZE];
+        file.read_at(at, &mut there).is_ok_and(|n| n == HEADER_SIZE) && there == *header
+    };
+    let write = |at: u64, data: &[u8], of_header: usize| -> Res {
+        file.write_at(at, data)?;
+        file.flush()?;
+        if is_at(at + of_header as u64) { Ok(()) } else { Err(mistake(file.path())) }
+    };
+    if is_at(0) {
+        return Ok(());
+    }
+    // if somebody was interrupted before, it may be the only one
+    if !is_at(next_page + COPY as u64) {
+        write(next_page, &Ledger::new().page(header, cipher)?, COPY)?;
+    }
+    write(0, header, 0)
+}
+/// What stands at the end of the pages, for an archive whose beginning cannot be used. None if there is no such copy, or if this is something else: a page has to be where it belongs, because a file that holds
+/// an archive somewhere inside may have such copies as well. If they differ, somebody was about to write the higher version, and then an older Furl must not go on from what the other one says.
+pub fn copy_of_header(file: &File) -> Option<Res<Header>> {
+    let mut pages = [0; 2 * PAGE];
+    if file.read_at(PAGE as u64, &mut pages).ok()? != pages.len() {
+        return None;
+    }
+    let is_page = |(i, page): (usize, &[u8])| {
+        let number = |at: usize| u64::from_le_bytes(page[at..at + 8].try_into().unwrap());
+        number(0) == hash_leaf(&page[8..], 0) && number(8) % 2 == i as u64
+    };
+    if !pages.chunks(PAGE).enumerate().any(is_page) {
+        return None;
+    }
+    let mut best: Option<Header> = None;
+    let copies = pages.chunks(PAGE).filter_map(|page| page.last_chunk()).filter(|h| Header::is_whole(h));
+    for copy in copies {
+        match Header::unpack(copy, file.path()) {
+            Ok(x) if x.keeps_versions && best.as_ref().is_none_or(|b| b.version < x.version) => best = Some(x),
+            Err(Fault::Error(e)) if e.code == Errc::UnsupportedVersion => return Some(Err(Fault::Error(e))),
+            _ => {}
+        }
+    }
+    best.map(Ok)
 }
 
 /// A version as it stands on a sheet.
@@ -247,10 +384,18 @@ pub fn turn_page(file: &Arc<File>, ledger: &Ledger, cipher: &Option<Arc<Cipher>>
 pub struct Edition {
     pub about: Version,
     pub level: Level,
+    /// Which Furl has made it, see `VERSION_NUMBER`. 0: one of those up to 1.5.7, which do not say so.
+    pub by: u32,
+    /// Every file in there has its own contents, and not those of another one with the same name, size and date. Up to 1.5.6 that could happen if several inputs had such names.
+    pub proven: bool,
     /// Its files, told as the difference to the version that comes so many before it. 0: all of them.
     pub back: u32,
     pub items: Sheet,
 }
+
+/// In the byte with the level, from version 5 of the format on: `Edition::by` follows, and `Edition::proven`.
+const WITH_NUMBER: u32 = 128;
+const PROVEN: u32 = 64;
 
 /// Everything that an archive knows about its versions.
 #[derive(Default)]
@@ -261,9 +406,34 @@ pub struct Book {
     /// How many of them stand on each sheet, and how many of the groups.
     of_versions: Vec<usize>,
     of_groups: Vec<usize>,
-    /// There is a newer page, but what it tells of is not there. That takes a disk that says that something is written when it is not,
-    /// and a power failure; or damage.
-    pub lost_the_newest: bool,
+    /// There is a newer state than this one, but nobody can read it.
+    pub lost: Option<Lost>,
+}
+
+/// Why the newest state of an archive is not to be had.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lost {
+    /// Its page is right, but what that tells of is not there. All of it has been on the disk before the page was written, so this is damage, or a disk that
+    /// says that something is written when it is not.
+    Damaged,
+    /// Its page cannot be read. Either the power went off while that was written, or it is damaged: nothing in the file tells which.
+    Unreadable,
+}
+impl Lost {
+    /// For people. `newest`: the number of the last version that is there, 0 if there is none.
+    pub fn text(self, newest: u32) -> String {
+        match self {
+            Lost::Damaged => format!("There is a newer version than number {newest}, but it is damaged."),
+            Lost::Unreadable => {
+                let before =
+                    if newest == 0 { String::new() } else { format!(", with version {newest} as the last one") };
+                format!(
+                    "The newest state of this archive cannot be read: either the power went off while it was written, or the file is damaged. \
+                     This is the state before it{before}."
+                )
+            }
+        }
+    }
 }
 
 fn refuse(b: bool) -> Res {
@@ -276,7 +446,7 @@ fn read_sheet(file: &File, start: u64, s: &Sheet, cipher: Option<&Cipher>) -> Re
     refuse(n == stored.len() && hash_leaf(&stored, 0) == s.check)?;
     if let Some(cipher) = cipher {
         let mut plain = Buffer::<u8>::with_size(n.checked_sub(Cipher::OVERHEAD).ok_or(Fault::Damaged)?);
-        refuse(cipher.open_in(&stored, &[FOR_SHEETS, s.serial], &mut plain))?;
+        refuse(cipher.open(&stored, &[FOR_SHEETS, s.serial], &mut plain))?;
         stored = plain;
     }
     unpack_parts(&stored).ok_or(Fault::Damaged)
@@ -380,7 +550,11 @@ impl Book {
             let a = &v.about;
             w.number(a.number.into());
             w.fixed64(a.created);
-            w.byte(v.level as u32);
+            let how = if v.by != 0 { WITH_NUMBER | u32::from(v.proven) * PROVEN } else { 0 };
+            w.byte(v.level as u32 | how);
+            if v.by != 0 {
+                w.number(v.by.into());
+            }
             w.sized(a.comment.as_bytes());
             for n in [a.files.into(), a.folders.into(), a.bytes, a.read, a.added, a.left_out.into(), v.back.into()] {
                 w.number(n);
@@ -395,7 +569,11 @@ impl Book {
         for _ in 0..r.number_up_to(data.len() as u64 / 30) {
             let number = r.number_up_to(next.checked_sub(1)?) as u32;
             check(r.ok() && self.versions.last().map_or(0, |v| v.about.number) < number)?;
-            let (created, level) = (r.fixed64(), *Level::ALL.get(usize::from(r.byte()))?);
+            let (created, how) = (r.fixed64(), u32::from(r.byte()));
+            let level = *Level::ALL.get((how & !(PROVEN | WITH_NUMBER)) as usize)?;
+            let (has_number, proven) = (how & WITH_NUMBER != 0, how & PROVEN != 0);
+            let by = if has_number { r.number_up_to(u32::MAX.into()) as u32 } else { 0 };
+            check((by != 0) == has_number && (has_number || !proven))?;
             let comment = String::from_utf8_lossy(r.sized()).into_owned();
             let mut small = || r.number_up_to(u32::MAX.into());
             let (files, folders) = (small() as u32, small() as u32);
@@ -404,11 +582,15 @@ impl Book {
             let back = r.number_up_to(self.versions.len() as u64) as u32;
             let items = Sheet::read(&mut r);
             let about = Version { number, created, comment, files, folders, bytes, read, added, left_out };
-            self.versions.add(Edition { about, level, back, items });
+            self.versions.add(Edition { about, level, by, proven, back, items });
         }
         check(r.ok() && r.at_end())
     }
 
+    /// What to say if there is a newer state that nobody can read.
+    pub fn why_lost(&self) -> Option<String> {
+        self.lost.map(|lost| lost.text(self.versions.last().map_or(0, |v| v.about.number)))
+    }
     /// Where the version with this number is in the list; the last one if it is `None`.
     pub fn find(&self, number: Option<u32>) -> Option<usize> {
         match number {
@@ -450,13 +632,24 @@ impl Container {
         let (cipher, path) = (self.cipher.as_deref(), self.file.path());
         let damaged = |e: Fault| if matches!(e, Fault::Damaged) { corrupt(path) } else { e };
         let mut open = Err(corrupt(path));
-        for (i, ledger) in Ledger::read(&self.file, self.start, cipher)?.into_iter().enumerate() {
+        let (ledgers, broken) = Ledger::read(&self.file, self.start, self.file_size, &self.header, cipher)?;
+        let claimed = ledgers[0].next_version;
+        for (i, ledger) in ledgers.into_iter().enumerate() {
             let mut index = Index::default();
             open = Book::open(ledger, &self.file, self.start, self.file_size, cipher, &mut index)
                 .map(|book| (book, index));
             match &mut open {
                 Err(Fault::Damaged) => continue,
-                Ok((book, _)) => book.lost_the_newest = i != 0,
+                Ok((book, _)) => {
+                    book.lost = match i {
+                        0 => broken.then_some(Lost::Unreadable),
+                        _ => Some(Lost::Damaged),
+                    };
+                    // No number is ever given to another version, not even that of a lost one. A change adds one at most, whatever its page claims.
+                    let next = &mut book.ledger.next_version;
+                    let had_one = broken || claimed > *next;
+                    *next = (*next + u64::from(had_one)).min(u32::MAX.into());
+                }
                 _ => {}
             }
             break;
@@ -481,8 +674,8 @@ impl Container {
     /// The files of all versions, each once.
     fn all_files(&self) -> Res<Vec<Item>> {
         let book = self.book.as_ref().unwrap();
-        if book.lost_the_newest {
-            return Err(Error::new(Errc::Corrupt, "The newest version is damaged.", self.file.path()).into());
+        if let Some(why) = book.why_lost() {
+            return Err(Error::new(Errc::Corrupt, why, self.file.path()).into());
         }
         let mut files: BTreeMap<u64, Item> = BTreeMap::new();
         for k in 0..book.versions.len() {
@@ -556,7 +749,7 @@ impl Scribe<'_> {
         let mut stored = pack_in_parts(plain, self.pool)?;
         if let Some(cipher) = self.cipher {
             let mut sealed = heap::filled(0, stored.len() + Cipher::OVERHEAD);
-            cipher.seal_in(&stored, &[FOR_SHEETS, self.serial], &mut sealed)?;
+            cipher.seal(&stored, &[FOR_SHEETS, self.serial], &mut sealed)?;
             stored = sealed;
         }
         let size = stored.len() as u64;
@@ -684,12 +877,38 @@ fn write_groups(groups: &[Group]) -> Vec<u8> {
     w.into_data()
 }
 
-/// The header of a new one.
-pub fn new_header(header: &mut Header) {
-    header.version = LATEST_VERSION;
+/// Writes the beginning of a new archive that keeps versions, but for the page of its first one. On the page for the second one it says that this has not come so far. Before version 5 of the format there were zeros,
+/// and nobody could tell a second version whose page is lost from one that never was.
+pub fn begin(file: &File, mut header: Header, cipher: Option<&Cipher>) -> Res {
+    (header.version, header.program) = (LATEST_VERSION, VERSION_NUMBER);
     header.keeps_versions = true;
     (header.index_at, header.index_size, header.index_check) = (PAGE as u64, PAGE as u64, 0);
+    let (header, nothing) = (header.pack(), Ledger::new());
+    file.write_at(0, &header)?;
+    Ok(file.write_at(nothing.place(), &nothing.page(&header, cipher)?)?)
 }
 pub fn is_book(header: &Header) -> bool {
     header.keeps_versions && (header.index_at, header.index_size) == (PAGE as u64, PAGE as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever the numbers are, a page has room for as many sheets as there can be, and for the copy of the header.
+    #[test]
+    fn the_fullest_page() {
+        let sheet = Sheet { at: u64::MAX, size: u64::MAX, check: 1, serial: u64::MAX, plain: u64::MAX };
+        let shelf = || vec![sheet; MOST_SHEETS];
+        let (n, versions, groups, prints) = (u64::MAX, shelf(), shelf(), shelf());
+        let (count, stream, held, next_version, next_serial, end) = (n, n, n, n, n, n);
+        let ledger =
+            Ledger { count, stream, held, next_version, next_serial, end, versions, groups, prints, program: 0 };
+        let (header, cipher) = (Header::default().pack(), Cipher::new("secret", &[0; Cipher::SALT], 1).ok());
+        for cipher in [None, cipher.as_ref()] {
+            let page = ledger.page(&header, cipher).ok().unwrap();
+            assert!(20 + u32::from_le_bytes(page[16..20].try_into().unwrap()) as usize <= COPY);
+            assert_eq!(page[COPY..], header);
+        }
+    }
 }

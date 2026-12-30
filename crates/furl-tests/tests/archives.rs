@@ -3,20 +3,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use furl_engine::archive::container::Container;
 use furl_engine::archive::group::PATIENCE;
+use furl_engine::archive::index::{Codec, TARGETS, Vintage};
 use furl_engine::archive::io::{
     CASE_MATTERS, Disk, File, HAS_LINKS, IN_USE, View, never_map, part_size, pretend, set_part_size,
 };
 use furl_engine::archive::program::{MARK, PLACE, Settings, settings_of};
 use furl_engine::archive::read::KEEP_AT_MOST;
+use furl_engine::base::hash::hash_leaf;
 use furl_engine::card::{Program, has_failed};
+use furl_engine::codec::lz::MOST_SAMPLES;
 use furl_engine::*;
 use furl_tests::system::{
-    LOCKS_FILES, busy_time, hide_link, junction_to, link_to, open_to_write, set_attributes, write_at,
+    LOCKS_FILES, busy_time, hide_link, junction_to, link_to, modified, open_to_write, set_attributes, write_at,
 };
 use furl_tests::*;
 
@@ -26,6 +31,24 @@ fn alone() -> MutexGuard<'static, ()> {
     let guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
     set_part_size(1 << 20); // so that many files have several
     guard
+}
+
+/// Tests that take long and consist of parts which need nothing of each other: a test for each, so that they can run at the same time.
+macro_rules! one_for_each {
+    ($with:ident: $($name:ident $what:expr;)+) => { $(#[test] fn $name() { $with($what); })+ };
+}
+
+/// f(0) to f(n - 1), several at the same time.
+fn side_by_side<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let work =
+        || core::iter::from_fn(|| Some(next.fetch_add(1, Relaxed)).filter(|i| *i < n)).map(|i| (i, f(i))).collect();
+    let mut all: Vec<(usize, T)> = thread::scope(|scope| {
+        let hands: Vec<_> = (0..n.min(12)).map(|_| scope.spawn(work)).collect();
+        hands.into_iter().flat_map(|h| -> Vec<_> { h.join().unwrap() }).collect()
+    });
+    all.sort_by_key(|x| x.0);
+    all.into_iter().map(|x| x.1).collect()
 }
 
 /// All ways to pack. What the standard level does depends on how large the files are, how much there is of them, and how much text, so that
@@ -42,15 +65,17 @@ enum Way {
     /// As for a large folder, if there are several groups.
     Folder,
     Maximum,
+    Ultra,
 }
 use Way::*;
-const WAYS: [Way; 7] = [Store, Fast, Balanced, Little, Much, Folder, Maximum];
+const WAYS: [Way; 8] = [Store, Fast, Balanced, Little, Much, Folder, Maximum, Ultra];
 impl Way {
     fn level(self) -> Level {
         match self {
             Store => Level::Store,
             Fast => Level::Fast,
             Maximum => Level::Maximum,
+            Ultra => Level::Ultra,
             _ => Level::Balanced,
         }
     }
@@ -104,7 +129,11 @@ fn every_size() {
 }
 #[test]
 fn every_size_for_much_text_and_large_folders() {
-    every_size_with("more sizes", &[Much, Folder, Maximum]);
+    every_size_with("more sizes", &[Much, Folder]);
+}
+#[test]
+fn every_size_for_the_highest_levels() {
+    every_size_with("most sizes", &[Maximum, Ultra]);
 }
 fn every_size_with(name: &str, ways: &[Way]) {
     let _alone = alone();
@@ -176,6 +205,52 @@ fn passwords() {
     good(a.check(), "test after update");
 }
 
+/// Whoever does not know the password can make all checksums right. From version 5 of the format on the index has been encrypted along with the header, so nobody can lead to another place either.
+/// Before that, a copy of the index somewhere else was as good as the index.
+#[test]
+fn a_header_that_somebody_has_changed() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("changed-header"), Content::new("changed-header"));
+    save(s.join("in/letter.txt"), c.make(Kind::Text, 50_000));
+    let options = CreateOptions { password: "secret".into(), ..Fast.options() };
+    let archive = good(pack(s.join("a.furl"), &s.join("in"), &options), "create").archive;
+    let old = load("tests/released/1.4.1-3-source-secret.furl");
+    for (name, sound) in [("new", load(&archive)), ("old", old)] {
+        let number = |at: usize| u64::from_le_bytes(sound[at..at + 8].try_into().unwrap()) as usize;
+        let (at, size) = (number(16), number(24));
+        let with = |what: &str, change: &dyn Fn(&mut Vec<u8>)| {
+            let mut bytes = sound.clone();
+            change(&mut bytes);
+            let check = hash_leaf(&bytes[..56], 0);
+            bytes[56..64].copy_from_slice(&check.to_le_bytes());
+            let path = s.join(format!("{name}, {what}.furl"));
+            save(&path, bytes);
+            open_with(&path, "secret").and_then(|a| a.check())
+        };
+        good(with("as it was", &|_| ()), name);
+        let elsewhere = with("another place", &|b| {
+            b.extend_from_slice(&sound[at..at + size]);
+            b[16..24].copy_from_slice(&(sound.len() as u64).to_le_bytes());
+        });
+        if name == "new" {
+            fails(elsewhere, Errc::WrongPassword, "the index lies elsewhere");
+            assert_eq!(sound[7], 5);
+            for version in 1..5 {
+                // there was nothing yet where it says which Furl has written it
+                let older = |b: &mut Vec<u8>| {
+                    b[7] = version;
+                    b[9..12].fill(0);
+                };
+                fails(with(&format!("version {version}"), &older), Errc::WrongPassword, "an older version");
+            }
+            fails(with("another Furl", &|b| b[9] ^= 1), Errc::WrongPassword, "that another one has written it");
+        } else {
+            good(elsewhere, "nobody can tell in old archives");
+            fails(with("version 5", &|b| b[7] = 5), Errc::WrongPassword, "a newer version");
+        }
+    }
+}
+
 /// Up to 1.5.5 a password for something new in an archive that has none was taken, and everything stored openly.
 #[test]
 fn a_password_for_an_archive_without_one() {
@@ -230,13 +305,15 @@ fn changes() {
     change_at_random("update", Balanced);
 }
 /// Groups stay for as long as somebody needs something of them, if only another group.
-#[test]
-fn changes_when_groups_copy_from_others() {
+fn change_in_small_groups(way: Way) {
     let _alone = alone();
     let _small = SmallGroups::of(1);
-    for way in [Fast, Maximum] {
-        change_at_random("update groups", way);
-    }
+    change_at_random("update groups", way);
+}
+one_for_each! { change_in_small_groups:
+    changes_when_groups_copy_from_others_fast Fast;
+    changes_when_groups_copy_from_others_maximum Maximum;
+    changes_when_groups_copy_from_others_ultra Ultra;
 }
 fn change_at_random(name: &str, way: Way) {
     let (s, mut c) = (Scratch::new(name), Content::new(name));
@@ -247,9 +324,9 @@ fn change_at_random(name: &str, way: Way) {
     let verify = |want: &Files, what: &str| {
         let a = good(open_with(&archive, ""), what);
         good(a.check(), what);
-        let files = a.entries().iter().enumerate().filter(|(_, e)| !e.is_folder());
-        let have: Files = files.map(|(i, e)| (e.path.clone(), good(a.whole(i), what))).collect();
-        same_files(&have, want, what);
+        let files: Vec<_> = a.entries().iter().enumerate().filter(|(_, e)| !e.is_folder()).collect();
+        let read = side_by_side(files.len(), |k| (files[k].1.path.clone(), good(a.whole(files[k].0), what)));
+        same_files(&read.into_iter().collect(), want, what);
         a.info().comment.clone()
     };
     verify(&want, "fresh");
@@ -321,9 +398,14 @@ fn save_versions(folder: &Path, c: &mut Content) {
     save(folder.join("version 3/all of them.dat"), first.concat());
 }
 
-/// What groups have in common is only there once, and every file comes back, whether together with the others or not.
-#[test]
-fn groups_that_copy_from_others() {
+// What groups have in common is only there once, and every file comes back, whether together with the others or not.
+one_for_each! { groups_that_copy_from_others:
+    groups_that_copy_from_others_1 &[(0, Fast), (1, Balanced)];
+    groups_that_copy_from_others_2 &[(2, Little), (3, Much)];
+    groups_that_copy_from_others_3 &[(4, Folder), (5, Maximum)];
+    groups_that_copy_from_others_4 &[(6, Ultra)];
+}
+fn groups_that_copy_from_others(ways: &[(usize, Way)]) {
     let _alone = alone();
     let (s, mut c) = (Scratch::new("versions"), Content::new("versions"));
     let (folder, archive) = (s.join("in"), s.join("a.furl"));
@@ -334,7 +416,7 @@ fn groups_that_copy_from_others() {
     for (n, b) in &first {
         save(s.join("first").join(n), b);
     }
-    for (round, way) in [Fast, Balanced, Little, Much, Folder, Maximum].into_iter().enumerate() {
+    for &(round, way) in ways {
         let what = format!("{way:?}");
         let password = if round % 2 == 0 { "" } else { "secret" };
         let options = CreateOptions { password: password.into(), ..way.options() };
@@ -406,6 +488,279 @@ fn lists_of_keys() {
             }
         }
     }
+}
+/// Somebody's way as a GPS receiver writes it down: time, position, height. Rows of 28 bytes.
+fn track(rng: &mut Rng, rows: usize) -> Vec<u8> {
+    let (mut b, mut now) = (Vec::new(), [1_700_000_000_000i64, 481_000_000, 115_000_000, 5200]);
+    for _ in 0..rows {
+        for (x, (least, most)) in now.iter_mut().zip([(995, 11), (-300, 601), (-300, 601), (-3, 7)]) {
+            *x += least + rng.below(most) as i64;
+        }
+        b.extend(now[0].to_le_bytes());
+        b.extend((now[1] as f64 / 1e7).to_le_bytes());
+        b.extend((now[2] as f64 / 1e7).to_le_bytes());
+        b.extend((now[3] as f32 / 10.0).to_le_bytes());
+    }
+    b
+}
+/// Tables of numbers go out column by column, wherever they lie: that is far less than LZ makes of them.
+#[test]
+fn tables_of_numbers() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("tables"), Content::new("tables"));
+    let (folder, archive) = (s.join("in"), s.join("a.furl"));
+    let tables = [track(&mut c.rng, 100_000), track(&mut c.rng, 60_000)];
+    let text = c.make(Kind::Text, 700_000);
+    save(folder.join("track.bin"), [&b"a head"[..], &tables[0], b"and an end"].concat());
+    save(folder.join("backup.tar"), [&text[..], &tables[1], &text[..300_000]].concat());
+    save(folder.join("text.txt"), &text);
+    for way in WAYS {
+        let what = format!("{way:?}");
+        round_trip(&s, &folder, &way.options(), &what);
+        let packed = good(pack(&archive, &folder, &way.options()), &what).bytes_packed as usize;
+        // 32 bits each time by theory, and a third of the text at most
+        let most = 160_000 * 5 + text.len() / 2;
+        assert!(way == Store || packed < most, "{what}: {packed} bytes instead of {most}");
+    }
+    let _small = SmallGroups::of(1);
+    for way in WAYS {
+        round_trip(&s, &folder, &way.options(), &format!("{way:?}, small groups"));
+    }
+}
+/// How many bytes of the contents went each way.
+fn ways_in(archive: &Path) -> BTreeMap<String, u64> {
+    let mut all = BTreeMap::new();
+    let archive = Container::open(archive, "", &StopToken::default()).ok().unwrap();
+    for b in archive.index.groups.iter().flat_map(|g| &g.blocks) {
+        *all.entry(format!("{:?}", b.codec)).or_insert(0) += b.content();
+    }
+    all
+}
+/// In programs for ARM64 calls say whom they call, at all levels. Everything has to come back, with tables in between, and with instructions that
+/// stand where none can: those are left alone, so they show what it brings.
+#[test]
+fn calls_in_programs_for_arm64() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("arm64"), Content::new("arm64"));
+    let archive = s.join("a.furl");
+    let program = c.make(Kind::Arm, 3 << 20);
+    // the same, one byte farther on in the file
+    let beside = [&[7][..], &program].concat();
+    for way in WAYS.into_iter().filter(|way| *way != Store) {
+        let mut sizes = Vec::new();
+        for (name, data) in [("as it is", &program), ("beside", &beside)] {
+            let folder = s.join(name);
+            save(folder.join("lib.so"), data);
+            round_trip(&s, &folder, &way.options(), &format!("{way:?}, {name}"));
+            sizes.push(good(pack(&archive, &folder, &way.options()), "size").bytes_packed);
+        }
+        assert!(sizes[0] * 100 < sizes[1] * 97, "{way:?}: {sizes:?}");
+    }
+}
+/// A megabyte or two of text goes all ways at the same time, and the shortest counts. A sample decided that before, with a bonus for LZ, and was wrong for every third small folder.
+#[test]
+fn little_text_goes_all_ways() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("little-text"), Content::new("little-text"));
+    let (folder, archive) = (s.join("in"), s.join("a.furl"));
+    // Words of random letters that come again far away: LZ sees all of them, and a block that foretells what comes next only its own. Such text takes long, so there are several blocks, with
+    // copies between them that are for nothing in the end.
+    let words: Vec<String> = (0..20_000)
+        .map(|_| (0..24).map(|_| (b'a' + c.rng.below(26) as u8) as char).collect::<String>() + " ")
+        .collect();
+    let mut far = String::new();
+    for _ in 0..1_900_000 / 25 / 116 {
+        (0..100).for_each(|_| far.push_str(c.rng.pick(&words)));
+        let from = c.rng.below(far.len() / 25 - 16) * 25;
+        far.extend_from_within(from..from + 16 * 25);
+    }
+    // prose with a rich vocabulary, in which every word has some that often follow it
+    let letter = |c: &mut Content| (b'a' + c.rng.below(26).min(c.rng.below(26)) as u8) as char;
+    let words: Vec<String> =
+        (0..2000).map(|_| (0..2 + c.rng.below(8)).map(|_| letter(&mut c)).collect::<String>() + " ").collect();
+    let next: Vec<[usize; 3]> = words.iter().map(|_| [(); 3].map(|()| c.rng.below(words.len()))).collect();
+    let (mut rich, mut word) = (String::new(), 0);
+    while rich.len() < 30_000 {
+        let often = 1 + c.rng.below(words.len());
+        word = if c.rng.below(3) < 2 { c.rng.below(often) } else { *c.rng.pick(&next[word]) };
+        rich += &words[word];
+    }
+    let poor = c.make(Kind::Text, 40_000);
+    for (name, text, best, at_ultra) in [
+        ("far", far.as_bytes(), "Lz", "Lz"),
+        ("rich", rich.as_bytes(), "Lz", "Mixed"),
+        ("poor", &poor, "Sorted", "Mixed"),
+    ] {
+        fs::remove_dir_all(&folder).ok();
+        save(folder.join("text.txt"), text);
+        for way in [Balanced, Little, Folder, Maximum, Ultra] {
+            let what = format!("{name}, {way:?}");
+            round_trip(&s, &folder, &way.options(), &what);
+            good(pack(&archive, &folder, &way.options()), &what);
+            let (all, best) = (ways_in(&archive), if way == Ultra { at_ultra } else { best });
+            assert!(all.contains_key(best), "{what}: {all:?}, but {best} is shorter");
+        }
+    }
+}
+/// Text with fields in a fixed order, as in JSON: many contexts foretell that best.
+fn fields(rng: &mut Rng, lines: usize) -> String {
+    let mut text = String::new();
+    for i in 0..lines {
+        let (a, b, on) = (rng.below(100_000), rng.below(500), rng.one_in(3));
+        text += &format!("{{\"id\": {i}, \"user\": \"name{b}\", \"score\": {a}, \"active\": {on}}},\n");
+    }
+    text
+}
+/// To foretell text by many contexts takes whoever unpacks it many times as long, so only Ultra does it, and makes text a good deal smaller.
+#[test]
+fn only_ultra_foretells() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("ultra"), Content::new("ultra"));
+    let (folder, archive) = (s.join("in"), s.join("a.furl"));
+    save(folder.join("all.json"), fields(&mut c.rng, 30_000));
+    save(folder.join("program.dll"), c.code(1_500_000));
+    let mut sizes = BTreeMap::new();
+    for way in WAYS {
+        round_trip(&s, &folder, &way.options(), &format!("{way:?}"));
+        let packed = good(pack(&archive, &folder, &way.options()), "size").bytes_packed;
+        sizes.insert(format!("{way:?}"), packed);
+        for codec in ["Mixed", "Foretold"] {
+            assert_eq!(ways_in(&archive).contains_key(codec), way == Ultra, "{way:?}: {:?}", ways_in(&archive));
+        }
+        assert_eq!(good(open_with(&archive, ""), "open").info().level, way.level());
+    }
+    assert!(sizes["Ultra"] < sizes["Maximum"], "{sizes:?}");
+}
+/// Programs go one of two ways at the highest level, block by block, and blocks of LZ may copy from those that are foretold. All of an archive has to come out,
+/// and also one file whose block needs another one.
+#[test]
+fn copies_of_what_is_foretold() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("foretold"), Content::new("foretold"));
+    let (folder, archive) = (s.join("in"), s.join("a.furl"));
+    // the second one has short stretches of the first one, in an order of its own
+    let first = c.code(5 << 20);
+    let mut second = Vec::new();
+    while second.len() < 5 << 20 {
+        let n = 60 + c.rng.below(300);
+        let from = c.rng.below(first.len() - n);
+        second.extend_from_slice(&first[from..from + n]);
+    }
+    save(folder.join("a.bin"), &first);
+    save(folder.join("b.bin"), &second);
+    round_trip(&s, &folder, &Ultra.options(), "programs");
+    good(pack(&archive, &folder, &Ultra.options()), "create");
+    let went = ways_in(&archive);
+    let much = |codec: &str| went.get(codec).is_some_and(|n| *n > 1 << 20);
+    assert!(much("Foretold") && much("Lz"), "{went:?}");
+    let a = good(open_with(&archive, ""), "open");
+    for (name, content) in [("a.bin", &first), ("b.bin", &second)] {
+        let which = a.entries().iter().position(|e| e.path == name).unwrap() as u32;
+        let to = s.fresh();
+        good(a.extract(&[which], &to, &ExtractOptions::default(), NO_PROGRESS, &never()), name);
+        assert!(load(to.join(name)) == *content, "{name} by itself");
+    }
+}
+/// Rows of a table that come again, or other versions of it: no sample shows that, but LZ finds it where it sees everything. A block that sees only itself is
+/// packed both ways if that is open.
+#[test]
+fn tables_that_come_again() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("tables-again"), Content::new("tables-again"));
+    let (folder, archive) = (s.join("in"), s.join("a.furl"));
+    let mut again = |count: usize, longest: usize| {
+        let (rows, mut b) = (track(&mut c.rng, count), Vec::new());
+        while b.len() < 2_800_000 {
+            let n = 1 + c.rng.below(longest);
+            b.extend_from_slice(&rows[c.rng.below(count - n) * 28..][..n * 28]);
+        }
+        b
+    };
+    // At -1 the first one has nothing but tables, and some blocks of the second one are better off with LZ. Everybody else gets by with half of that.
+    for (name, content, fast, others) in [("many", again(12_000, 12), 180, 90), ("few", again(9000, 60), 145, 85)] {
+        save(folder.join("table.bin"), &content);
+        for way in WAYS {
+            let what = format!("{name} rows, {way:?}");
+            round_trip(&s, &folder, &way.options(), &what);
+            let packed = good(pack(&archive, &folder, &way.options()), &what).bytes_packed as usize;
+            let (left, went) = (packed * 1000 / content.len(), ways_in(&archive));
+            let most = match way {
+                Store => 1001,
+                Fast => fast,
+                _ => others,
+            };
+            assert!(left <= most, "{what}: {left} thousandths instead of {most}, {went:?}");
+            assert_eq!(went.contains_key("Columns"), way == Fast, "{what}: {went:?}");
+        }
+    }
+}
+/// Two versions of a table share a block at the quickest level even if other files lie between them. Each by itself is best off column by column, but matches have the second one for
+/// nearly nothing.
+#[test]
+fn twins_of_a_table() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("twins"), Content::new("twins"));
+    let (folder, archive) = (s.join("in"), s.join("a.furl"));
+    // a number that seldom changes, two bytes of noise, and what is always the same
+    let (mut first, mut n) = (Vec::new(), 5000u32);
+    for _ in 0..9000 {
+        n += u32::from(c.rng.one_in(8));
+        first.extend(n.to_le_bytes());
+        first.extend((c.rng.number() as u16).to_le_bytes());
+        first.extend([1, 0, 0, 0, 2, 0, 0, 0, 7, 0]);
+    }
+    let mut second = first.clone();
+    for _ in 0..20 {
+        let at = c.rng.below(9000) * 16;
+        second[at] ^= 1 + c.rng.below(255) as u8;
+    }
+    let size = |what: &str, went: &str| {
+        round_trip(&s, &folder, &Fast.options(), what);
+        let packed = good(pack(&archive, &folder, &Fast.options()), what).bytes_packed;
+        assert!(ways_in(&archive).contains_key(went), "{what}: {:?}", ways_in(&archive));
+        packed
+    };
+    save(folder.join("a.dat"), &first);
+    let one = size("one", "Columns");
+    save(folder.join("b.dat"), c.make(Kind::Text, 60_000));
+    let with_text = size("one and a text", "Columns");
+    save(folder.join("c.dat"), &second);
+    let both = size("both and a text", "Quick");
+    assert!((both - with_text) * 2 < one, "{one} bytes for one, {} more for the other", both - with_text);
+}
+/// Small folders have nothing far away that would speak for matches: at the highest level, text with a structure is foretold there as well.
+#[test]
+fn ultra_for_a_small_folder() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("small-ultra"), Content::new("small-ultra"));
+    let (folder, archive) = (s.join("in"), s.join("a.furl"));
+    let letters =
+        |rng: &mut Rng| (0..3 + rng.below(8)).map(|_| char::from(b'a' + rng.below(26) as u8)).collect::<String>();
+    let words: Vec<String> = (0..900).map(|_| letters(&mut c.rng)).collect();
+    // the first ones come most often
+    let mut some = |n: usize| {
+        let one = |_| &words[c.rng.below(900) * c.rng.below(900) / 900][..];
+        (0..n).map(one).collect::<Vec<_>>().join(" ")
+    };
+    for i in 0..6 {
+        let mut page = String::from("<!DOCTYPE html>\n<html lang=\"en\">\n<body>\n<table>\n");
+        for k in 0..700 {
+            let (class, name, more) = (some(1), some(1), some(3));
+            page += &format!(
+                "  <tr class=\"{class}\" id=\"n{k}\">\n    <td><a href=\"{name}.html#{class}\">{name}</a></td>\n"
+            );
+            page += &format!("    <td class=\"size\">{}</td>\n    <td>{more}</td>\n  </tr>\n", k * 37 % 1000);
+        }
+        save(folder.join(format!("{i}.html")), page + "</table>\n</body>\n</html>\n");
+    }
+    let mut sizes = Vec::new();
+    for way in [Maximum, Ultra] {
+        round_trip(&s, &folder, &way.options(), &format!("{way:?}"));
+        sizes.push(good(pack(&archive, &folder, &way.options()), "size").bytes_packed);
+    }
+    let ways = ways_in(&archive);
+    let is_foretold = ways.contains_key("Mixed") || ways.contains_key("Foretold");
+    assert!(is_foretold && sizes[1] * 100 < sizes[0] * 80, "{sizes:?}, {ways:?}");
 }
 /// The models of photos see nothing of what lies outside, and no other lane sees a photo. What a picture has in common with another one
 /// must not be stored twice for that.
@@ -506,7 +861,7 @@ fn files_in_several_places() {
         let folder = s.fresh();
         a_folder(&mut c).iter().for_each(|(name, data)| save(folder.join(name), data));
         // photos are for the highest level alone; and sometimes there are several groups
-        let way = if round % 4 == 3 { *c.rng.pick(&WAYS) } else { Maximum };
+        let way = if round % 4 == 3 { *c.rng.pick(&WAYS) } else { [Maximum, Ultra][round / 2 % 2] };
         let _small = (round % 8 == 0).then(|| SmallGroups::of(1));
         round_trip(&s, &folder, &way.options(), &format!("folder {round}, {way:?}"));
         remove_all(&folder).unwrap();
@@ -557,10 +912,10 @@ fn released_archives() {
         count += 1;
         let password = if what.contains("secret") { "secret" } else { "" };
         let a = good(open_with(&path, password), &what);
-        assert!((1..=4).contains(&a.info().format_version), "{what}: version {}", a.info().format_version);
+        assert_eq!(a.info().format_version == 5, what.starts_with("1.6"), "{what}: {}", a.info().format_version);
         good(a.check(), &what);
         let versions: Vec<u32> = a.info().versions.iter().map(|v| v.number).collect();
-        let how_many = [("versions", 4), ("notes", 2), ("image", 1)].iter().find(|x| what.contains(x.0));
+        let how_many = [("versions", 4), ("notes", 2), ("mixed", 2), ("image", 1)].iter().find(|x| what.contains(x.0));
         assert_eq!(versions.len(), how_many.map_or(0, |x| x.1), "{what}");
         for n in &versions {
             good(good(open_version(&path, password, *n, &never()), &what).check(), &what);
@@ -571,6 +926,7 @@ fn released_archives() {
         for (i, n) in versions.iter().enumerate().take(versions.len().saturating_sub(1)) {
             let o = CreateOptions { password: password.into(), ..Balanced.options() };
             good(forget(&fewer, &[*n], &o, NO_PROGRESS, &never()), &format!("{what} without {n}"));
+            assert_eq!(good(open_with(&fewer, password), &what).info().format_version, 5, "{what} without {n}");
             for n in &versions[i + 1..] {
                 good(good(open_version(&fewer, password, *n, &never()), &what).check(), &what);
             }
@@ -586,12 +942,94 @@ fn released_archives() {
         let u = UpdateRequest { add, remove: vec![a.entries()[0].path.clone()], ..Default::default() };
         good(change(&changed, &u, &CreateOptions { password: password.into(), ..Balanced.options() }), &what);
         let a = good(open_with(&changed, password), &what);
-        assert!(a.info().format_version > 3, "{what}");
+        // An older Furl has to see that it cannot read that. One that keeps versions grows in place, and it would take the new one for damage and write over it.
+        assert_eq!(a.info().format_version, 5, "{what}");
         good(a.check(), &what);
+        if !versions.is_empty() {
+            assert_eq!(a.info().versions.len(), versions.len() + 1, "{what}");
+            // the power fails when it says so, but before the new version counts
+            let (before, after) = (load(&path), load(&changed));
+            let early = s.join("early.furl");
+            save(&early, [&after[..64], &before[64..]].concat());
+            let a = good(open_with(&early, password), &what);
+            assert_eq!((a.info().versions.len(), a.info().damaged), (versions.len(), false), "{what}");
+            good(a.check(), &what);
+        }
     }
-    assert_eq!(count, 24);
+    assert_eq!(count, 33);
+}
+/// The examples of version 5 of the format have everything in them that it has brought.
+#[test]
+fn released_archives_have_all_of_version_5() {
+    let mut seen = BTreeSet::new();
+    for name in ["1-newest", "2-newest", "3-newest", "4-newest"] {
+        let path = PathBuf::from(format!("tests/released/1.6.0-{name}.furl"));
+        let c = Container::open(&path, "", &never()).unwrap_or_else(|_| panic!("{name} cannot be opened"));
+        for g in &c.index.groups {
+            assert_eq!(g.vintage, Vintage::Latest, "{name}");
+            for b in &g.blocks {
+                seen.insert(format!("{:?}", b.codec));
+                seen.extend(b.pieces.iter().filter(|p| p.transform & TARGETS != 0).map(|_| "targets".into()));
+            }
+            seen.extend(g.remakes.iter().filter(|x| x.picture.is_some()).map(|_| "lines".into()));
+            let (files, notes) = (g.raw_size, g.remakes.iter().map(|x| x.notes_size).sum::<u64>());
+            assert!(g.remakes.is_empty() || files + notes < g.whole(), "{name}: nothing has been opened");
+        }
+    }
+    let all = "Quick Lz Sorted Dictionary Samples Photos Columns Mixed Foretold Weighed targets lines";
+    let missing: Vec<&str> = all.split(' ').filter(|x| !seen.contains(*x)).collect();
+    assert!(missing.is_empty(), "{missing:?} are missing: there are {seen:?}");
 }
 
+/// The header says which Furl has written an archive, and if that keeps versions, every page does. That is for people, and for a later Furl that knows of a mistake of an earlier one. A number that is higher than the own one is no
+/// reason to refuse anything, nor to leave the archive as it is.
+#[test]
+fn who_has_written_an_archive() {
+    const PAGE: usize = 4096;
+    let _alone = alone();
+    let (s, own) = (Scratch::new("written-by"), env!("CARGO_PKG_VERSION"));
+    let (archive, folder) = (s.join("a.furl"), s.join("in"));
+    save(folder.join("one"), "one");
+    for (password, versions) in [("", false), ("", true), ("secret", false), ("secret", true)] {
+        let what = format!("password {password:?}, versions: {versions}");
+        let options = CreateOptions { password: password.into(), ..Fast.options() };
+        fs::remove_file(&archive).ok();
+        let make = if versions { snapshot } else { create };
+        good(make(&archive, &inputs_in(&folder), &options, NO_PROGRESS, &never()), &what);
+        assert_eq!(good(open_with(&archive, password), &what).info().program, own, "{what}");
+        for (program, name) in [([9, 90, 200], "200.90.9"), ([0; 3], "")] {
+            let mut bytes = load(&archive);
+            // in the header, and in its copy on the page that counts
+            let copy = 3 * PAGE - 64;
+            for header in [Some(0), versions.then_some(copy)].into_iter().flatten() {
+                bytes[header + 9..header + 12].copy_from_slice(&program);
+                let check = hash_leaf(&bytes[header..header + 56], 0);
+                bytes[header + 56..header + 64].copy_from_slice(&check.to_le_bytes());
+            }
+            if versions {
+                let check = hash_leaf(&bytes[2 * PAGE + 8..3 * PAGE], 0);
+                bytes[2 * PAGE..2 * PAGE + 8].copy_from_slice(&check.to_le_bytes());
+            }
+            let other = s.join("other.furl");
+            save(&other, &bytes);
+            if !password.is_empty() {
+                assert!(open_with(&other, password).is_err(), "{what}: nobody notices that somebody has changed that");
+                continue;
+            }
+            let a = good(open_with(&other, password), &what);
+            assert_eq!(a.info().program, name, "{what}");
+            good(a.check(), &what);
+            drop(a);
+            let more = UpdateRequest { add: vec![input("Cargo.toml", "one more")], ..Default::default() };
+            good(change(&other, &more, &options), &what);
+            let a = good(open_with(&other, password), &what);
+            assert_eq!((&a.info().program[..], a.info().files), (own, 2), "{what}, changed");
+            good(a.check(), &what);
+        }
+    }
+    // those of version 4 and before do not say it
+    assert_eq!(good(open_with(Path::new("tests/released/1.5.0-1.furl"), ""), "1.5.0").info().program, "");
+}
 /// What nobody needs any more goes, and what others copy from stays.
 #[test]
 fn groups_that_others_need() {
@@ -634,7 +1072,10 @@ fn groups_that_others_need() {
 fn packed_and_plain(s: &Scratch, c: &mut Content) -> (u64, usize) {
     let (plain, folder) = (s.join("plain"), s.join("in"));
     let kinds = [Kind::Code, Kind::Text, Kind::Table, Kind::Program, Kind::Foreign, Kind::Picture];
-    let contents: Vec<Vec<u8>> = kinds.iter().map(|k| c.make(*k, 300_000)).collect();
+    // Parts of this program are others with every build, and in some of them so much repeats that nobody has the patience to open what a packer makes of it. That is right, but no use here.
+    let opens = |b: &Vec<u8>| (0..Wrap::ALL.len()).all(|i| Packer::usual(i).try_to_pack(b, &mut Rng::from(1)).1);
+    let mut one = |k: &Kind| (0..50).map(|_| c.make(*k, 300_000)).find(opens).expect("contents that can be opened");
+    let contents: Vec<Vec<u8>> = kinds.iter().map(&mut one).collect();
     for (i, b) in contents.iter().enumerate() {
         save(plain.join(format!("{i}.dat")), b);
         save(folder.join(format!("plain/{i}.dat")), b);
@@ -660,6 +1101,10 @@ fn files_that_are_packed_already() {
 fn files_that_are_packed_already_in_large_folders() {
     packed_files("more packed", &[Folder, Maximum]);
 }
+#[test]
+fn files_that_are_packed_already_at_the_highest_level() {
+    packed_files("most packed", &[Ultra]);
+}
 fn packed_files(name: &str, ways: &[Way]) {
     let _alone = alone();
     let (s, mut c) = (Scratch::new(name), Content::new(name));
@@ -676,7 +1121,7 @@ fn packed_files(name: &str, ways: &[Way]) {
             let packed = good(pack(&archive, &folder, &options), &what).bytes_packed;
             // Balanced does not try everything to recognise a packer. One stream in some hundreds stays closed because of that, which are up to 50 KB here: there are 24 of them, and some
             // contents come from this program itself, so they are others with every build.
-            let one = if way == Maximum { 0 } else { 60_000 };
+            let one = if way.options().level == Level::Balanced { 60_000 } else { 0 };
             let most = least / 100 * if megabytes == 0 { 105 } else { 110 } + 9000 + one;
             assert!(megabytes == 1 || packed < most, "{what}: {packed} bytes, and {least} without what is packed");
             let a = good(open_with(&archive, password), &what);
@@ -707,6 +1152,7 @@ fn only_what_is_worth_its_time() {
     let (s, mut c) = (Scratch::new("worth"), Content::new("worth"));
     let (folder, archive) = (s.join("in"), s.join("a.furl"));
     let (_, content) = packed_and_plain(&s, &mut c);
+    save(folder.join("mail.eml"), Typist::of_mail().set(&c.make(Kind::Random, 20_000)));
     let options = Much.options();
     let mut before = 0;
     for part in [0, content / 5, content / 2, content] {
@@ -721,10 +1167,310 @@ fn only_what_is_worth_its_time() {
         );
         before = opened;
     }
+    // Letters have less content than they take themselves. A program can have some as well: names that follow each other with nothing in between, and here it is another part of this program with every build.
+    fs::remove_file(folder.join("mail.eml")).unwrap();
+    fs::remove_file(folder.join("plain/3.dat")).unwrap();
     for (ratio, opens) in [(1, false), (100, true)] {
         PATIENCE.ratio.store(ratio, Relaxed);
         good(pack(&archive, &folder, &options), "ratio");
         assert_eq!(good(open_with(&archive, ""), "ratio").info().bytes_opened != 0, opens);
+    }
+}
+/// Pictures of GIF files are opened as well: their dots are only there once, in however many files they are, and all that is odd comes back as it was.
+#[test]
+fn pictures_that_move() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("gif"), Content::new("gif"));
+    let (plain, folder, archive) = (s.join("plain"), s.join("in"), s.join("a.furl"));
+    let kinds = [Kind::Code, Kind::Text, Kind::Table, Kind::Zeros];
+    let pictures: Vec<Vec<u8>> = kinds.iter().map(|k| c.make(*k, 200_000)).collect();
+    let mut packed = 0;
+    for (i, p) in pictures.iter().enumerate() {
+        save(plain.join(format!("{i}.dat")), p);
+        save(folder.join(format!("{i}.dat")), p);
+        let odd = GifPacker { every: 700, block: 100, ends: false, ..GifPacker::usual(8) };
+        for (packer, width) in [(GifPacker::usual(8), 500), (odd, 400)] {
+            let file = packer.file(width, std::slice::from_ref(p), &mut c.rng);
+            packed += file.len();
+            save(folder.join(format!("{i} {width}.gif")), file);
+        }
+    }
+    // several in one file, that one in another one, cut off, with a packer that does not take the longest string, with sizes that are not true, and what only looks like it
+    let all = GifPacker::usual(8).file(500, &pictures, &mut c.rng);
+    let short = GifPacker { short: Some(50), ..GifPacker::usual(8) }.file(500, &pictures[..2], &mut c.rng);
+    let mut huge = GifPacker::usual(8).file(500, &pictures[..1], &mut c.rng);
+    let size = huge.windows(5).position(|w| w == [b',', 0, 0, 0, 0]).unwrap() + 5;
+    huge[size..size + 4].fill(0xff);
+    save(folder.join("cut off.gif"), &all[..all.len() / 2]);
+    save(folder.join("document.doc"), [&[7; 1000][..], &all, &[7; 1000]].concat());
+    save(folder.join("short.gif"), short);
+    save(folder.join("huge.gif"), huge);
+    save(folder.join("nothing.gif"), "GIF89a");
+    let chain = b"GIF89a\0\0\0\0\0\0\0!\xfe\xffGIF89a\0\0\0\0\0\0\0!\xfe\xff";
+    save(folder.join("many.gif"), chain.repeat(60_000));
+    for way in [Fast, Balanced, Little, Much, Folder, Maximum, Ultra] {
+        let what = format!("{way:?}");
+        round_trip(&s, &folder, &way.options(), &what);
+        let least = good(pack(&archive, &plain, &way.options()), &what).bytes_packed;
+        let size = good(pack(&archive, &folder, &way.options()), &what).bytes_packed;
+        let opened = good(open_with(&archive, ""), &what).info().bytes_opened;
+        if way == Fast {
+            assert_eq!(opened, 0, "the quickest level leaves them closed");
+            continue;
+        }
+        assert!(opened > packed as u64, "{what}: {opened} bytes opened of {packed}");
+        // What stays closed is the end of one that is cut off, and the odd one, and who is in a hurry believes the one that says how large it is.
+        let odd = ["cut off.gif", "short.gif", "huge.gif"].map(|x| std::fs::metadata(folder.join(x)).unwrap().len());
+        let most = least * 11 / 10 + odd.iter().sum::<u64>() + 20_000;
+        assert!(size < most, "{what}: {size} bytes, and {least} with the dots alone; {odd:?} may stay closed");
+    }
+}
+/// Bytes that stand in files as letters become bytes again, and what is packed in there is opened, as in e-mails with something attached and in web pages with pictures.
+#[test]
+fn letters_for_bytes() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("letters"), Content::new("letters"));
+    let (plain, folder, archive) = (s.join("plain"), s.join("in"), s.join("a.furl"));
+    let mut letters = 0;
+    for i in 0..9 {
+        let kind = [Kind::Code, Kind::Table, Kind::Text][i % 3];
+        let (data, before, behind) = (c.make(kind, 150_000), c.make(Kind::Text, 500), c.make(Kind::Text, 300));
+        let stream = Packer::usual(5).pack(&data, &mut c.rng);
+        let attached = match i {
+            0..3 => data.clone(),
+            3..6 => Wrap::Zip.around(&stream, &data, &mut c.rng),
+            _ => GifPacker::usual(8).file(400, std::slice::from_ref(&data), &mut c.rng),
+        };
+        let typist = if i % 3 == 0 { Typist::of_mail() } else { Typist::any(&mut c.rng) };
+        let text = typist.set(&attached);
+        letters += text.len();
+        save(plain.join(format!("{i}.dat")), data);
+        save(folder.join(format!("{i}.eml")), [&before[..], b"\r\n\r\n", &text, b"\r\n--\r\n", &behind].concat());
+    }
+    let mail = fs::read(folder.join("3.eml")).unwrap();
+    let whole = Typist::of_mail().set(&mail);
+    let odd = letters + whole.len() + mail.len() / 2;
+    // cut off, letters that stand for letters, and what only begins like some
+    save(folder.join("cut off.eml"), &mail[..mail.len() / 2]);
+    save(folder.join("twice.eml"), &whole);
+    save(folder.join("short.eml"), "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
+    save(folder.join("nothing.eml"), "=".repeat(5000));
+    for way in [Fast, Balanced, Little, Much, Folder, Maximum, Ultra] {
+        let what = format!("{way:?}");
+        round_trip(&s, &folder, &way.options(), &what);
+        let least = good(pack(&archive, &plain, &way.options()), &what).bytes_packed;
+        let size = good(pack(&archive, &folder, &way.options()), &what).bytes_packed;
+        let opened = good(open_with(&archive, ""), &what).info().bytes_opened;
+        if way == Fast {
+            assert_eq!(opened, 0, "the quickest level leaves them closed");
+            continue;
+        }
+        assert!(opened > letters as u64 && opened < odd as u64, "{what}: {opened} bytes opened, of {letters} to {odd}");
+        // the mail that has been cut off has some more, and what stands for letters is opened only once
+        let most = least * 11 / 10 + (mail.len() / 2 + mail.len()) as u64 + 20_000;
+        assert!(size < most, "{what}: {size} bytes, and {least} without any letters");
+    }
+}
+/// Whatever is attached to an e-mail and lies beside it as well is stored once.
+#[test]
+fn attached_and_beside_it() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("attached"), Content::new("attached"));
+    let (one, both, archive) = (s.join("one"), s.join("both"), s.join("a.furl"));
+    let mut mail = b"Content-Transfer-Encoding: base64\r\n\r\n".to_vec();
+    let data = c.make(Kind::Program, 400_000);
+    let stream = Packer::usual(5).pack(&c.make(Kind::Code, 400_000), &mut c.rng);
+    let files = [("program.dll", data.clone()), ("more.zip", Wrap::Zip.around(&stream, &data, &mut c.rng))];
+    for (name, bytes) in files {
+        mail.extend(Typist::of_mail().set(&bytes));
+        mail.extend_from_slice(b"\r\n--next--\r\n");
+        save(one.join(name), &bytes);
+        save(both.join(name), &bytes);
+    }
+    save(both.join("mail.eml"), mail);
+    for way in [Balanced, Little, Folder, Maximum, Ultra] {
+        let [one, both] = [&one, &both].map(|x| good(pack(&archive, x, &way.options()), "size").bytes_packed);
+        // the notes take the same, however little is left of the files
+        assert!(both < one + 4500, "{way:?}: {one} bytes without the mail, {both} with it");
+        round_trip(&s, &s.join("both"), &way.options(), &format!("{way:?}"));
+    }
+}
+/// A page with pictures in it, and an archive that has the same page. In there nobody opens letters, so they stay as they are in the page as well, and it is stored once.
+#[test]
+fn letters_beside_themselves() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("beside"), Content::new("beside"));
+    let (one, both, archive) = (s.join("one"), s.join("both"), s.join("a.furl"));
+    let picture = Typist { width: 0, ..Typist::of_mail() }.set(&c.make(Kind::Random, 200_000));
+    let page = [&b"<html><img src=\"data:image/png;base64,"[..], &picture, b"\"></html>"].concat();
+    let zip = Wrap::Zip.around(&Packer::usual(5).pack(&page, &mut c.rng), &page, &mut c.rng);
+    save(one.join("site.zip"), &zip);
+    save(both.join("site.zip"), &zip);
+    save(both.join("page.html"), &page);
+    for way in [Balanced, Little, Folder, Maximum, Ultra] {
+        let [one, both] = [&one, &both].map(|x| good(pack(&archive, x, &way.options()), "size").bytes_packed);
+        assert!(both < one + 2000, "{way:?}: {one} bytes without the page, {both} with it");
+        round_trip(&s, &s.join("both"), &way.options(), &format!("{way:?}"));
+    }
+}
+/// Balanced does not waste its time on what hardly shrinks, like photographs. But of floating-point numbers LZ saves a tenth, because it looks at the place in a number, and the quick codec next to
+/// nothing. Two neural networks in one folder were 8 % larger than with 1.5.5, because LZ was never asked.
+#[test]
+fn numbers_that_hardly_shrink() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("numbers"), Content::new("numbers"));
+    // signs and exponents say something, the rest is noise: of 32 bits 29 are left
+    let mut numbers = |n: usize| -> Vec<u8> {
+        let one = |r: u64| (r as u32 & 0x807f_ffff) | (112 + (r >> 32) as u32 % 32) << 23;
+        (0..n).map(|_| one(c.rng.number())).flat_map(u32::to_le_bytes).collect()
+    };
+    let folder = s.join("in");
+    (0..3).for_each(|i| save(folder.join(format!("{i}")), numbers(500_000)));
+    let archive = s.join("a.furl");
+    for way in [Balanced, Maximum] {
+        let r = good(pack(&archive, &folder, &way.options()), &format!("{way:?}"));
+        assert!(r.bytes_packed * 100 < r.bytes_in * 93, "{way:?}: {} of {} bytes", r.bytes_packed, r.bytes_in);
+        round_trip(&s, &folder, &way.options(), &format!("{way:?}"));
+    }
+}
+/// The lines of PNG pictures lose their filters in the archive, which makes it smaller, and get them back.
+#[test]
+fn drawings() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("drawings"), Content::new("drawings"));
+    let (folder, archive) = (s.join("in"), s.join("a.furl"));
+    // Tiles, which look different every time that their lines have other filters. In the second one nobody knows the filter of the last line,
+    // so it has to stay as it is.
+    let tile = c.make(Kind::Random, 32 * 128);
+    let mut dots = |y: usize, x: usize| tile[y % 32 * 128 + x % 128];
+    let mut filters = Rng::from(4);
+    let known = Drawing::new((500, 700, 8, 6), &mut dots, &mut |_| 1 + filters.below(4) as u8);
+    let mut strange = known.clone();
+    let last = strange.content.len() - 2001;
+    strange.content[last] = 5;
+    let mut sizes = [0; 2];
+    for (drawing, size) in [&known, &strange].into_iter().zip(&mut sizes) {
+        let stream = Packer::usual(2).pack(&drawing.content, &mut c.rng);
+        save(folder.join("a.png"), drawing.file(&stream, &mut c.rng));
+        *size = good(pack(&archive, &folder, &Maximum.options()), "one").bytes_packed;
+        let info = good(open_with(&archive, ""), "one").info().bytes_opened;
+        assert!(info * 100 > stream.len() as u64 * 95, "{info} bytes opened of {}", stream.len());
+        round_trip(&s, &folder, &Maximum.options(), "one");
+    }
+    assert!(sizes[0] * 2 < sizes[1], "{sizes:?}");
+    // all kinds of them, large ones in several units, and the same one twice
+    for i in 0..12 {
+        let size = c.rng.below(if i == 0 { 4 << 20 } else { 300_000 }) + 1000;
+        let drawing = Drawing::any(&mut c, size);
+        let stream = Packer::any(&mut c.rng).pack(&drawing.content, &mut c.rng);
+        let file = drawing.file(&stream, &mut c.rng);
+        save(folder.join(format!("{i}.png")), &file);
+        if i % 5 == 0 {
+            save(folder.join(format!("again/{i}.png")), &file);
+        }
+    }
+    let all = files_in(&folder);
+    for way in [Balanced, Little, Maximum] {
+        for megabytes in [0, 1] {
+            let _small = (megabytes != 0).then(|| SmallGroups::of(megabytes));
+            let what = format!("{way:?}, groups of {megabytes} MB");
+            round_trip(&s, &folder, &way.options(), &what);
+            good(pack(&archive, &folder, &way.options()), &what);
+            let a = good(open_with(&archive, ""), &what);
+            for (i, e) in a.entries().iter().enumerate().filter(|(_, e)| !e.is_folder()) {
+                let (want, n) = (&all[&e.path], c.rng.below(e.size as usize + 1));
+                assert!(good(a.whole(i), &what) == *want, "{what}: {} differs", e.path);
+                assert!(good(a.read(i as u32, n as u64), &what) == want[..n], "{what}: {n} bytes of {}", e.path);
+            }
+        }
+    }
+}
+/// Lines as long as they may be to lose their filters, and a byte longer, in pictures that are cut in the middle of them: for every unit whole lines are needed, and there is a limit to how much
+/// that may come to.
+#[test]
+fn drawings_with_long_lines() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("long lines"), Content::new("long lines"));
+    const M: u32 = 1 << 20;
+    for (k, way) in [Maximum, Ultra].into_iter().enumerate() {
+        let folder = s.fresh();
+        for (i, (width, height)) in [(M, 1), (M, 2), (M, 4), (M - 1, 3), (M + 1, 2), (M / 2 + 1, 5)]
+            .into_iter()
+            .enumerate()
+            .skip(k)
+            .step_by(2 - k)
+        {
+            let mut noise = Rng::from(c.rng.number());
+            let mut dots = |y: usize, x: usize| (x / 900 + y * 5 + noise.below(3)) as u8;
+            let drawing = Drawing::new((width, height, 8, 0), &mut dots, &mut |y| 4 - (y % 4) as u8);
+            let stream = Packer::any(&mut c.rng).pack(&drawing.content, &mut c.rng);
+            save(folder.join(format!("{i}.png")), drawing.file(&stream, &mut c.rng));
+        }
+        round_trip(&s, &folder, &way.options(), &format!("{way:?}"));
+    }
+}
+/// What the head of a picture says can be nonsense, also such that all sizes fit.
+#[test]
+fn drawings_with_odd_heads() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("odd heads"), Content::new("odd heads"));
+    let (folder, archive, mut packed) = (s.join("in"), s.join("a.furl"), 0);
+    // `size`: of a line with its filter. Every picture is another one, or only the first would be opened.
+    let mut add = |name: String, size: usize, (width, height, depth, colours): (u32, u32, u8, u8)| {
+        let content: Vec<u8> = (0..20_000 / size * size)
+            .map(|i| if i % size == 0 { c.rng.below(5) as u8 } else { (i / 7 + c.rng.below(9)) as u8 })
+            .collect();
+        let height = if height == 1 { (content.len() / size) as u32 } else { height };
+        let stream = Packer::usual(5).pack(&content, &mut c.rng);
+        packed += stream.len() as u64;
+        let drawing = Drawing { width, height, depth, colours, content };
+        save(folder.join(name + ".png"), drawing.file(&stream, &mut c.rng));
+    };
+    // lines without any dots: nothing but filters
+    for colours in [0, 2, 3, 4, 6] {
+        add(format!("no depth {colours}"), 1, (7, 1, 0, colours));
+    }
+    for (width, depth, colours) in [
+        (160, 3, 0),
+        (15, 32, 0),
+        (2, 240, 0),
+        (30, 16, 3),
+        (160, 1, 2),
+        (60, 8, 1),
+        (60, 8, 5),
+        (60, 8, 7),
+        (60, 8, 255),
+    ] {
+        add(format!("{depth} bits, {colours}"), 61, (width, 1, depth, colours));
+    }
+    add("no width".into(), 1, (0, 1, 8, 0));
+    add("no height".into(), 61, (60, 0, 8, 0));
+    add("as large as can be".into(), 61, (u32::MAX, u32::MAX, 16, 6));
+    add("as it should be".into(), 61, (60, 1, 8, 0));
+    for way in [Balanced, Little, Maximum, Ultra] {
+        let what = format!("{way:?}");
+        round_trip(&s, &folder, &way.options(), &what);
+        good(pack(&archive, &folder, &way.options()), &what);
+        let opened = good(open_with(&archive, ""), &what).info().bytes_opened;
+        assert!(opened * 100 > packed * 95 || !matches!(way, Maximum | Ultra), "{what}: {opened} of {packed} bytes");
+    }
+}
+/// Sounds can be anywhere in what was packed in files: before a picture and behind it, and the dots of a picture can look like one.
+#[test]
+fn drawings_and_sounds() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("both"), Content::new("both"));
+    let folder = s.join("in");
+    for i in 0..8 {
+        // about every other one has a head
+        let sound = c.make(Kind::Sound, 100_000);
+        let drawing = Drawing::new((1000, 100, 8, 0), &mut |y, x| sound[y * 1000 + x], &mut |_| 2);
+        let [packed, lines] = [&sound, &drawing.content].map(|b| Packer::usual(2).pack(b, &mut c.rng));
+        save(folder.join(format!("{i} sound.zip")), Wrap::Zip.around(&packed, &sound, &mut c.rng));
+        save(folder.join(format!("{i} drawing.png")), drawing.file(&lines, &mut c.rng));
+    }
+    for way in WAYS {
+        round_trip(&s, &folder, &way.options(), &format!("{way:?}"));
     }
 }
 /// Streams that are longer than a group, some with a thousand times as much content.
@@ -747,7 +1493,9 @@ fn long_streams() {
         let folder = s.join(name);
         save(folder.join(name), &file);
         save(folder.join("small.txt"), c.make(Kind::Text, 1000));
-        for (way, megabytes) in [(Balanced, 0), (Balanced, 4), (Much, 5), (Maximum, 1), (Maximum, 4), (Maximum, 0)] {
+        for (way, megabytes) in
+            [(Balanced, 0), (Balanced, 4), (Much, 5), (Maximum, 1), (Maximum, 4), (Maximum, 0), (Ultra, 0)]
+        {
             let _small = (megabytes != 0).then(|| SmallGroups::of(megabytes));
             let what = format!("{name}, {way:?}, groups of {megabytes} MB");
             good(pack(&archive, &folder, &way.options()), &what);
@@ -774,15 +1522,31 @@ fn long_streams() {
 
 #[test]
 fn parts_of_an_archive() {
+    parts_with("partial", 80, 700_000, &[Fast, Balanced, Little, Much]);
+}
+#[test]
+fn parts_of_an_archive_at_the_highest_levels() {
+    parts_with("partial too", 25, 400_000, &[Folder, Maximum, Ultra]);
+}
+fn parts_with(name: &str, files: usize, most: usize, ways: &[Way]) {
     let _alone = alone();
-    let (s, mut c) = (Scratch::new("partial"), Content::new("partial"));
+    let (s, mut c) = (Scratch::new(name), Content::new(name));
     let (folder, archive) = (s.join("in"), s.join("a.furl"));
-    some_files(&folder, &mut c, 80, 700_000);
+    some_files(&folder, &mut c, files, most);
     let twin = c.make(Kind::Mixed, 400_000);
     save(folder.join("docs/twin a"), &twin);
     save(folder.join("src/twin b"), &twin);
+    // of these a part can be made again, or restored without the rest of its block
+    for i in 0..3 {
+        let drawing = Drawing::any(&mut c, 200_000);
+        let stream = Packer::any(&mut c.rng).pack(&drawing.content, &mut c.rng);
+        save(folder.join(format!("docs/{i}.png")), drawing.file(&stream, &mut c.rng));
+        save(folder.join(format!("docs/{i}.eml")), any_mail(&mut c, 200_000));
+        save(folder.join(format!("docs/{i}.csv")), c.make(Kind::Code, 300_000));
+        save(folder.join(format!("src/{i}.dat")), c.make(Kind::Readings, 100_000));
+    }
     let all = files_in(&folder);
-    for way in [Fast, Balanced, Little, Much] {
+    for &way in ways {
         good(pack(&archive, &folder, &way.options()), "create");
         let a = good(open_with(&archive, ""), "open");
         let entries = a.entries();
@@ -801,6 +1565,16 @@ fn parts_of_an_archive() {
             let want: Files =
                 all.iter().filter(|(path, _)| wanted(path)).map(|(p, d)| (p.clone(), d.clone())).collect();
             same_files(&files_in(&to), &want, &what);
+            remove_all(&to).unwrap();
+        }
+        for _ in 0..or_long(25, 200) {
+            let i = c.rng.below(entries.len());
+            let e = &entries[i];
+            if e.is_folder() {
+                continue;
+            }
+            let (whole, n) = (&all[&e.path], c.rng.below(e.size as usize + 1));
+            assert!(good(a.read(i as u32, n as u64), &e.path) == whole[..n], "{way:?}: {n} bytes of {}", e.path);
         }
     }
 }
@@ -867,6 +1641,364 @@ fn damage() {
     fails(open_with(s.join("none.furl"), ""), Errc::NotFound, "missing file");
 }
 
+/// The same tree on Windows and on Linux. `trees/windows.furl` and `trees/linux.furl` were made there by 1.5.6, each from files that only this system can have, and every single one is accounted for on
+/// the other one: with its name, its date and what has become of it.
+#[test]
+fn trees_of_another_system() {
+    let _alone = alone();
+    let s = Scratch::new("trees");
+    // 100 ns since 1601: what lies beyond 2038 and 2106 does not fit into 32 bits
+    let at = |seconds: i64| ((seconds + 11_644_473_600) * 10_000_000 + 1_234_567) as u64;
+    let usual = 1_700_000_000;
+    let later = |name: &str| match name {
+        "after2038" => 2_200_000_000,
+        "after2106" => 4_300_000_000,
+        "before1970" => -1_000_000,
+        _ => usual,
+    };
+    let common =
+        [("caf\u{e9}", "nfc"), ("cafe\u{301}", "nfd"), ("after2038", "x"), ("after2106", "x"), ("before1970", "x")];
+    let linux = [
+        ("Case.txt", "Case.txt", "upper"),
+        ("case.txt", "case (2).txt", "lower"),
+        ("Folder/a", "Folder/a", "1"),
+        ("folder/b", "Folder/b", "2"),
+        ("run.sh", "run.sh", "#!/bin/sh\necho hi\n"),
+        ("secret", "secret", "s"),
+        ("a:b*c?.txt", "a\u{f03a}b\u{f02a}c\u{f03f}.txt", "odd"),
+        ("con.txt", "con_.txt", "con"),
+        ("trail. ", "trail._", "t"),
+        ("back\\slash", "back\u{f05c}slash", "bs"),
+        ("suid", "suid", "x"),
+        ("sticky", "sticky", "x"),
+    ];
+    let windows =
+        [("hidden", "h"), ("system", "s"), ("both", "b"), ("readonly", "r"), ("Mixed.TXT", "m"), ("sysdir/x", "x")];
+    for tree in ["windows", "linux"] {
+        let a = good(open_with(format!("tests/trees/{tree}.furl"), ""), tree);
+        good(a.check(), tree);
+        let to = s.fresh();
+        let r = good(a.extract_all(&to), tree);
+        let mut want: Vec<(&str, &str)> = common.to_vec();
+        match tree {
+            "windows" => want.extend(windows),
+            _ => want.extend(linux.map(|(there, here, data)| (if CASE_MATTERS { there } else { here }, data))),
+        }
+        let folder = to.join("in");
+        // links are looked at by themselves
+        let mut have = files_in(&folder);
+        let links = ["link", "dangling", "dirlink"];
+        have.retain(|name, _| !links.iter().any(|x| name == x || name.starts_with(&format!("{x}/"))));
+        same_files(&have, &files(want.iter().copied()), tree);
+        for (name, _) in &want {
+            let m = fs::metadata(folder.join(name)).unwrap();
+            assert_eq!(modified(&m), at(later(name)), "{tree}: the date of {name}");
+        }
+        assert!(fs::read_dir(folder.join("empty folder")).unwrap().next().is_none(), "{tree}");
+        if tree == "linux" && HAS_LINKS {
+            for (name, target) in [("link", "run.sh"), ("dangling", "nowhere"), ("dirlink", "Folder")] {
+                assert_eq!(fs::read_link(folder.join(name)).unwrap(), Path::new(target), "{name}");
+            }
+        }
+        // what a system cannot make is said, and nothing else is
+        let mut told: Vec<_> = r.skipped.iter().map(|x| x.path.file_name().unwrap().to_owned()).collect();
+        told.sort();
+        let left_out = tree == "linux" && !HAS_LINKS;
+        assert_eq!(told, if left_out { &["dangling", "dirlink", "link"][..] } else { &[] }, "{tree}: {:?}", r.skipped);
+        #[cfg(windows)]
+        if tree == "windows" {
+            use std::os::windows::fs::MetadataExt;
+            const KNOWN: u32 = 1 | 2 | 4; // read-only, hidden, system
+            for (name, want) in
+                [("hidden", 2), ("system", 4), ("both", 6), ("readonly", 1), ("sysdir", 6), ("Mixed.TXT", 0)]
+            {
+                let m = fs::metadata(folder.join(name)).unwrap();
+                assert_eq!(m.file_attributes() & KNOWN, want, "the attributes of {name}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = |name: &str| fs::metadata(folder.join(name)).unwrap().mode() & 0o7777;
+            if tree == "linux" {
+                // more than people may do by default is never given to anybody, nor are the bits that let a program be somebody else
+                assert_eq!((mode("run.sh") & 0o700, mode("suid") & 0o7700), (0o700, 0o700), "programs");
+                assert_eq!((mode("secret"), mode("sticky") & 0o7000), (0o600, 0));
+            } else {
+                assert_eq!((mode("readonly") & 0o222, mode("system") & 0o600), (0, 0o600));
+            }
+        }
+    }
+}
+
+/// One bad byte costs the files that need it, and no others. What cannot be made whole does not take the place of an older copy, and nobody finds half a file in the open that was locked away.
+#[test]
+fn what_damage_does_not_reach() {
+    let _alone = alone();
+    let _small = SmallGroups::of(1);
+    let (s, mut c) = (Scratch::new("reach"), Content::new("reach"));
+    let (folder, archive, bad_file) = (s.join("in"), s.join("a.furl"), s.join("bad.furl"));
+    // the copy needs what the long one needs, and the others only what is their own
+    let long = c.make(Kind::Random, 2_500_000);
+    save(folder.join("a long one"), &long);
+    save(folder.join("deep/its copy"), &long);
+    save(folder.join("on its own"), c.make(Kind::Random, 700_000));
+    save(folder.join("text"), c.make(Kind::Text, 300_000));
+    let all = files_in(&folder);
+    let password = "a password";
+    good(pack(&archive, &folder, &CreateOptions { password: password.into(), ..Fast.options() }), "create");
+    let sound = load(&archive);
+    assert!(sound.len() < 2 * long.len(), "the copy was packed once more, so this says nothing");
+    let (mut both, mut others) = (0, 0);
+    for i in 1..or_long(24, 200) {
+        let mut bad = sound.clone();
+        let at = bad.len() * i / or_long(24, 200);
+        bad[at] ^= 1;
+        save(&bad_file, &bad);
+        let what = format!("byte {at} of {}", bad.len());
+        // the index stands twice in there, or it cannot be opened at all
+        let Ok(a) = open_with(&bad_file, password) else { continue };
+        let to = s.fresh();
+        let lost = all_that_is_left(&*a, &all, &to, false).unwrap_or_else(|e| panic!("{what}: {e}"));
+        remove_all(&to).unwrap();
+        match &lost.iter().map(|x| &x[..]).collect::<Vec<_>>()[..] {
+            [] => {} // in a gap, or in the index that is not needed
+            ["a long one", "deep/its copy"] => both += 1,
+            [one] if ["on its own", "text"].contains(one) => others += 1,
+            _ => panic!("{what}: too much is lost: {lost:?}"),
+        }
+    }
+    assert!(both > 5 && others > 1, "{both} and {others} bad bytes were where they should be");
+}
+/// The same with everything that files can have in common: groups that copy from others, packed files that are made again from their contents, words, long chains of blocks, passwords, versions, and a program in front. Several
+/// places are bad now and then, and nothing depends on whether files are mapped or how many threads there are.
+#[test]
+fn what_is_left_of_a_damaged_archive() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("leftover"), Content::new("leftover"));
+    let folder = s.join("in");
+    // three versions of the same files, the second one with a change in the middle and the third one without its beginning
+    let kinds = [Kind::Program, Kind::Text, Kind::Table, Kind::Random, Kind::Dense, Kind::Code];
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let first = c.make(kind, 260_000 + 20_000 * i);
+        let changed = [&first[..90_001], b"something new", &first[110_000..]].concat();
+        // what is packed in here is somewhere else as well
+        let stream = Packer::usual(5).pack(&first, &mut c.rng);
+        let packed = Wrap::Zip.around(&stream, &first, &mut c.rng);
+        let end = first[130_000..].to_vec();
+        for (n, data) in [("1", first), ("2", changed), ("3", end), ("packed", packed)] {
+            save(folder.join(n).join(format!("{i}.dat")), data);
+        }
+        save(folder.join(format!("on its own {i}")), c.make(kind, 150_000));
+    }
+    (0..8).for_each(|i| save(folder.join(format!("small/{i}.txt")), c.make(Kind::Text, 700 * i)));
+    let (mut some, mut many, mut all_of_it) = (0, 0, 0);
+    let ways = [
+        (Fast, 1, "a.furl"),
+        (Balanced, 1, "a.furl"),
+        (Maximum, 2, "a.furl"),
+        (Fast, 1, "v.furl"),
+        (Balanced, 0, "a program"),
+    ];
+    for (round, (way, megabytes, name)) in ways.into_iter().enumerate() {
+        let _small = (megabytes != 0).then(|| SmallGroups::of(megabytes));
+        let password = if round % 2 == 1 { "secret" } else { "" };
+        let options = CreateOptions { password: password.into(), ..way.options() };
+        let (archive, bad_file, versions) = (s.join(name), s.join(format!("bad {name}")), name == "v.furl");
+        let _ = fs::remove_file(&archive);
+        if versions {
+            let inputs = inputs_in(&folder);
+            good(snapshot(&archive, &inputs, &options, NO_PROGRESS, &never()), "a version");
+            save(folder.join("small/new.txt"), c.make(Kind::Text, 40_000));
+            good(snapshot(&archive, &inputs, &options, NO_PROGRESS, &never()), "another version");
+        } else {
+            good(pack(&archive, &folder, &options), "create");
+        }
+        let all = files_in(&folder);
+        let mut sound = load(&archive);
+        if name == "a program" {
+            sound = [handmade::program(70_321, MARK), sound].concat();
+        }
+        for i in 0..or_long(8, 150) {
+            let mut bad = sound.clone();
+            let mut places = Vec::new();
+            for _ in 0..*c.rng.pick(&[1, 1, 1, 2, 5]) {
+                let at = c.rng.below(bad.len());
+                let n = (*c.rng.pick(&[1, 1, 600, 70_000])).min(bad.len() - at);
+                bad[at..at + n].iter_mut().for_each(|x| *x ^= 0x55);
+                places.push((at, n));
+            }
+            save(&bad_file, &bad);
+            let what = format!("{name}, {way:?}, round {i}, bad: {places:?} of {}", bad.len());
+            let Ok(a) = open_with(&bad_file, password) else { continue };
+            if !a.info().flaw.is_empty() {
+                continue; // what this is about is another matter, see `torn_writes`
+            }
+            never_map(i % 3 == 0);
+            let to = s.fresh();
+            let lost = all_that_is_left(&*a, &all, &to, versions).unwrap_or_else(|e| panic!("{what}: {e}"));
+            never_map(false);
+            remove_all(&to).unwrap();
+            let files = a.entries().iter().filter(|e| !e.is_folder()).count();
+            match lost.len() {
+                0 => {}
+                n if n == files => all_of_it += 1,
+                1 => some += 1,
+                _ => many += 1,
+            }
+        }
+    }
+    assert!(some > 2 && many > 5, "one file was lost {some} times, several {many} times, all {all_of_it} times");
+}
+
+/// Every block of some archives is damaged once: words that others are written with, blocks that copy from others over and over, and contents that groups have from earlier ones, whether these are kept or restored again.
+#[test]
+fn whatever_block_is_damaged() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("each-block"), Content::new("each-block"));
+    let (archive, bad_file) = (s.join("a.furl"), s.join("bad.furl"));
+    let (mut codecs, mut chains) = (BTreeSet::new(), 0);
+    let ways = [
+        (Fast, Kind::Program, 0),
+        (Maximum, Kind::Text, 0),
+        (Balanced, Kind::Text, 1),
+        (Maximum, Kind::Program, 1),
+        (Maximum, Kind::Table, 0),
+        (Balanced, Kind::Mixed, 0),
+        // what version 5 of the format has brought
+        (Ultra, Kind::Program, 1),
+        (Ultra, Kind::Text, 0),
+        (Ultra, Kind::Code, 0),
+        (Ultra, Kind::Arm, 0),
+        (Maximum, Kind::Packed, 0),
+        (Fast, Kind::Packed, 1),
+    ];
+    let mut pictures = 0;
+    for (round, (way, kind, megabytes)) in ways.into_iter().enumerate() {
+        let folder = s.join(format!("in {round}"));
+        // enough for several blocks that need each other
+        let (size, count) = if (4..6).contains(&round) { (1_400_000, 4) } else { (230_000, 7) };
+        if kind == Kind::Packed {
+            // Pictures without their line filters, letters for bytes, with something packed in them as well, and numbers in columns. Each has a twin, and its content stands somewhere else, too.
+            for i in 0..3u8 {
+                let drawing = Drawing::new(
+                    (400 + 50 * u32::from(i), 300, 8, 2),
+                    &mut |y, x| (x / 3 + y * 2) as u8 ^ (c.rng.number() as u8 & 1),
+                    &mut |y| 1 + (y % 4) as u8,
+                );
+                let stream = Packer::usual(5).pack(&drawing.content, &mut c.rng);
+                let png = drawing.file(&stream, &mut c.rng);
+                let dots = c.make(Kind::Code, 180_000);
+                let gif = GifPacker::usual(8).file(400, std::slice::from_ref(&dots), &mut c.rng);
+                let mail =
+                    [b"\r\n\r\n", &Typist::of_mail().set(if i == 0 { &png } else { &gif })[..], b"\r\n--\r\n"].concat();
+                let rows = track(&mut c.rng, 9000);
+                for (name, data) in [("png", png), ("gif", gif), ("eml", mail), ("bin", rows), ("txt", dots)] {
+                    save(folder.join(format!("1/{i}.{name}")), &data);
+                    save(folder.join(format!("2/{i}.{name}")), [&data[..], b"more"].concat());
+                }
+            }
+        }
+        for i in 0..if kind == Kind::Packed { 0 } else { count } {
+            let first = match (way, kind) {
+                (Ultra, Kind::Text) => fields(&mut c.rng, 3000 + 500 * i).into_bytes(),
+                _ => c.make(kind, size + 25_000 * i),
+            };
+            save(folder.join(format!("1/{i}")), &first);
+            if kind == Kind::Mixed {
+                // made again from contents of which some lie in stored blocks
+                let stream = Packer::usual(5).pack(&first, &mut c.rng);
+                save(folder.join(format!("packed {i}")), Wrap::Zip.around(&stream, &first, &mut c.rng));
+            }
+            save(folder.join(format!("2/{i}")), [&first[60_000 * (i % 3)..], b"more"].concat());
+        }
+        let all = files_in(&folder);
+        let _small = (megabytes != 0).then(|| SmallGroups::of(megabytes));
+        good(pack(&archive, &folder, &way.options()), "create");
+        let sound = load(&archive);
+        let index = Container::open(&archive, "", &never()).unwrap_or_else(|_| panic!("it cannot be opened")).index;
+        pictures += index.groups.iter().flat_map(|g| &g.remakes).filter(|x| x.picture.is_some()).count();
+        let blocks = index.groups.iter().flat_map(|g| g.blocks.iter().map(move |b| (g.at + b.at, b)));
+        let blocks: Vec<_> = blocks.filter(|(_, b)| b.size != 0).collect();
+        let step = or_long(1 + blocks.len() / 14, 1);
+        for (n, (at, b)) in blocks.iter().enumerate() {
+            if n % step != 0 && b.codec != Codec::Dictionary {
+                continue;
+            }
+            codecs.insert(format!("{:?}", b.codec));
+            let mut bad = sound.clone();
+            // several files can lie in one that is stored
+            let places = if b.codec == Codec::Stored { 5 } else { 2 };
+            (1..places).for_each(|i| bad[*at as usize + b.size as usize * i / places] ^= 8);
+            save(&bad_file, &bad);
+            let (a, to) = (good(open_with(&bad_file, ""), "open"), s.fresh());
+            KEEP_AT_MOST.store(if n % 2 == 0 { 0 } else { u64::MAX }, Relaxed);
+            let lost = all_that_is_left(&*a, &all, &to, false);
+            KEEP_AT_MOST.store(u64::MAX, Relaxed);
+            let lost = lost.unwrap_or_else(|e| panic!("{way:?}, {kind:?}, block {n}, {:?}: {e}", b.codec));
+            assert!(!lost.is_empty(), "{way:?}, block {n}: nobody needs it");
+            chains += usize::from(b.codec.is_in_stream() && lost.len() > 4);
+            remove_all(&to).unwrap();
+        }
+    }
+    let all_there = ["Dictionary", "Foretold", "Mixed", "Weighed", "Columns"].iter().all(|x| codecs.contains(*x));
+    assert!(all_there && chains > 0 && pictures > 0, "only {codecs:?}, {chains} chains, {pictures} pictures");
+}
+/// What is stored as it is lies side by side in large blocks. A bad place only costs those files that it lies in, and copies of them, however many share the block.
+#[test]
+fn stored_files_do_not_need_each_other() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("stored"), Content::new("stored"));
+    let folder = s.join("in");
+    for i in 0..40 {
+        let size = 1000 + c.rng.below(60_000);
+        save(folder.join(format!("{i:02}")), c.make(Kind::Random, size));
+    }
+    let (archive, bad_file) = (s.join("a.furl"), s.join("bad.furl"));
+    for way in [Store, Fast, Balanced, Maximum] {
+        let all = files_in(&folder);
+        good(pack(&archive, &folder, &way.options()), "create");
+        let sound = load(&archive);
+        let index = Container::open(&archive, "", &never()).unwrap_or_else(|_| panic!("it cannot be opened")).index;
+        let blocks = index.groups.iter().flat_map(|g| g.blocks.iter().map(move |b| (g.at + b.at, b)));
+        let stored: Vec<_> = blocks.filter(|(_, b)| b.codec == Codec::Stored).collect();
+        // The end of a file can lie in another block, and what is left over at last is not stored but packed, all of it together.
+        let stands_in = |archive: &[u8], data: &[u8]| {
+            archive.windows(16).enumerate().any(|(at, x)| x == &data[..16] && archive[at..].starts_with(data))
+        };
+        let in_one: Vec<&String> = all
+            .iter()
+            .filter(|(_, data)| stored.iter().any(|(at, b)| stands_in(&sound[*at as usize..][..b.size as usize], data)))
+            .map(|(name, _)| name)
+            .collect();
+        let mut seen = 0;
+        for i in 0..or_long(8, 60) {
+            let mut bad = sound.clone();
+            for _ in 0..1 + i % 3 {
+                let (at, b) = c.rng.pick(&stored);
+                let block = &mut bad[*at as usize..][..b.size as usize];
+                let (at, n) = (c.rng.below(block.len()), *c.rng.pick(&[1, 1, 30_000]));
+                block.iter_mut().skip(at).take(n).for_each(|x| *x ^= 4);
+            }
+            save(&bad_file, &bad);
+            let Ok(a) = open_with(&bad_file, "") else { continue };
+            let to = s.fresh();
+            let what = format!("{way:?}, round {i}");
+            let lost = all_that_is_left(&*a, &all, &to, false).unwrap_or_else(|e| panic!("{what}: {e}"));
+            // what still stands in there as it was has to come out
+            for name in &in_one {
+                let stands = stands_in(&bad, &all[*name]);
+                assert!(lost.contains(name) != stands, "{what}: {name} stands there: {stands}, but lost are {lost:?}");
+            }
+            seen += lost.len();
+            remove_all(&to).unwrap();
+        }
+        assert!(seen > 3 && in_one.len() > 25, "{way:?}: {seen} were lost, {} lie in one piece", in_one.len());
+        // `Store` does not look for repeats, so there it would lie in the archive twice
+        save(folder.join("a copy"), load(folder.join("20")));
+    }
+}
+
 /// Sets it off after some time, up to that many microseconds.
 fn stop_later(c: &mut Content, most: usize) -> StopToken {
     let (stop, delay) = (StopToken::new(), Duration::from_micros(c.rng.below(most) as u64));
@@ -918,6 +2050,49 @@ fn cancelling() {
     assert!(cancelled > 0);
 }
 
+/// So many files that threads of their own write and close them. Whether somebody stops that, or one of them cannot be written: what is there is complete,
+/// and nobody waits for ever.
+#[test]
+fn many_small_files() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("many"), Content::new("many"));
+    let (folder, archive) = (s.join("in"), s.join("a.furl"));
+    for i in 0..600 {
+        let size = c.rng.size(40_000);
+        save(folder.join(format!("{}/{i}", i % 7)), c.any(size));
+    }
+    let all = files_in(&folder);
+    for way in [Fast, Little, Maximum, Ultra] {
+        good(pack(&archive, &folder, &way.options()), "create");
+        let a = good(open_with(&archive, ""), "open");
+        for threads in [2, 8, 40] {
+            let (what, to) = (format!("{way:?}, {threads} threads"), s.fresh());
+            let options = ExtractOptions { threads, ..Default::default() };
+            good(a.extract(&[], &to, &options, NO_PROGRESS, &never()), &what);
+            assert!(files_in(&to) == all, "{what}");
+            let mut cancelled = 0;
+            for _ in 0..or_long(6, 60) {
+                let (stop, to) = (stop_later(&mut c, 30_000), s.fresh());
+                if let Err(e) = a.extract(&[], &to, &options, NO_PROGRESS, &stop) {
+                    assert_eq!(e.code, Errc::Cancelled, "{what}");
+                    cancelled += 1;
+                }
+                files_in(&to).iter().for_each(|(name, data)| assert!(all[name] == *data, "{what}: {name}"));
+            }
+            assert!(cancelled != 0 || threads != 2, "{what}: nobody has stopped it");
+            // where one of them belongs lies a folder with something in it
+            let to = s.fresh();
+            save(to.join("3/241/mine"), "mine");
+            let done = good(a.extract(&[], &to, &options, NO_PROGRESS, &never()), &what);
+            assert!(done.skipped.len() == 1 && done.skipped[0].path.ends_with("241"), "{what}: {:?}", done.skipped);
+            let (mut there, mut others) = (files_in(&to), all.clone());
+            assert_eq!(there.remove("3/241/mine").as_deref(), Some(&b"mine"[..]), "{what}");
+            others.remove("3/241");
+            assert!(there == others, "{what}: what lies beside a folder that is in the way");
+        }
+    }
+}
+
 /// On Windows links are followed. Up to 1.5.4 those to files came out as empty files, and nobody was told.
 #[test]
 fn links_are_followed() {
@@ -960,7 +2135,7 @@ fn links_are_followed() {
         same_files(&files_in(&to), want, what);
     };
     for name in ["a.furl", "a.zip", "a.7z", "a.tar"] {
-        for way in [Fast, Balanced, Maximum] {
+        for way in [Fast, Balanced, Maximum, Ultra] {
             let archive = s.join(name);
             let r = pack(&archive, &folder, &way.options());
             look_at(&archive, r, &want, &format!("{name}, {way:?}"));
@@ -1117,7 +2292,7 @@ fn links_that_lead_outside() {
     let r = good(make(s.join("c.furl"), &[s.join("chosen").into()], &options(LinksOutside::LeaveOut)), "a chosen link");
     assert_eq!((r.files, r.links_outside.len(), r.skipped.len()), (1, 0, 0));
 }
-/// While somebody thinks about the answer, somebody else lets a link lead to another place. Whatever the answer is, nothing goes in from there: nobody has heard of it.
+/// While somebody thinks about the answer, somebody else lets a link lead to another place, or puts one where a file or folder was. Whatever the answer is, nothing goes in from there: nobody has heard of it.
 #[test]
 fn links_that_change_while_somebody_is_asked() {
     let _alone = alone();
@@ -1147,11 +2322,27 @@ fn links_that_change_while_somebody_is_asked() {
             &[AboutLinks::Follow, AboutLinks::Follow, AboutLinks::LeaveOut],
             &["in/inner", "in/own", "in/plans/file"],
         ),
+        // a file and a folder, which were no links when the question came
+        ("in/alone", "in/alone", 0, &[AboutLinks::LeaveOut], &["in/inner", "in/own"]),
+        ("in/lonely", "in/lonely", 0, &[AboutLinks::LeaveOut], &["in/inner", "in/own"]),
+        (
+            "in/alone",
+            "in/alone",
+            1,
+            &[AboutLinks::Follow, AboutLinks::Follow, AboutLinks::LeaveOut],
+            &["in/plans/file"],
+        ),
+        // the same, and links lead to them
+        ("in/own", "in/own", 0, &[AboutLinks::LeaveOut], &["in/sub/file"]),
+        ("in/sub", "in/sub", 0, &[AboutLinks::LeaveOut], &["in/inner", "in/own"]),
+        ("in/sub", "in/sub", 0, &[AboutLinks::Follow, AboutLinks::LeaveOut], &["in/inner", "in/own"]),
+        ("in/own", "in/own", 1, &[AboutLinks::Follow, AboutLinks::Follow, AboutLinks::LeaveOut], &["in/plans/file"]),
+        ("far/file", "far/file", 1, &[AboutLinks::Follow, AboutLinks::Follow, AboutLinks::LeaveOut], &["in/own"]),
     ] {
         for kind in ["a.furl", "a.zip", "v.furl"] {
             let what = format!("{kind}, {link} after question {at}");
             let s = Scratch::new("links-change");
-            for name in ["in/own", "in/sub/file", "far/file", "other/file"] {
+            for name in ["in/own", "in/sub/file", "in/alone", "in/lonely/file", "far/file", "other/file"] {
                 save(s.join(name), name);
             }
             // the same names, and the same size
@@ -1170,7 +2361,13 @@ fn links_that_change_while_somebody_is_asked() {
             let ask = LinksOutside::Ask(Arc::new(move |links: &[LinkOutside], _| {
                 let mut asked = count.lock().unwrap();
                 if asked.len() == at {
-                    fs::remove_dir(&path).or_else(|_| fs::remove_file(&path)).unwrap();
+                    let is_folder = !path.is_symlink() && path.is_dir();
+                    if is_folder {
+                        remove_all(&path)
+                    } else {
+                        fs::remove_dir(&path).or_else(|_| fs::remove_file(&path))
+                    }
+                    .unwrap();
                     assert!(link_to(&to, &path));
                 }
                 asked.push(links.iter().map(|x| x.path.clone()).collect::<Vec<_>>());
@@ -1590,6 +2787,21 @@ fn the_archive_in_itself(disk: Disk) {
         }
         fs::remove_file(&archive).unwrap();
     }
+    // An ordinary archive that begins to keep versions makes room for a new file as well: its other name leads to the old one from then on, and that is in every version. Afterwards it is changed where it lies.
+    let archive = folder.join("a.furl");
+    good(make(&archive, &[folder.join("own").into()], &Fast.options()), "an ordinary archive");
+    let ordinary = load(&archive);
+    fs::hard_link(&archive, folder.join("another name")).unwrap();
+    for round in 0..3 {
+        let what = format!("{disk:?}, it begins to keep versions, round {round}");
+        let r = snapshot(&archive, &[folder.clone().into()], &Fast.options(), NO_PROGRESS, &never());
+        assert!(good(r, &what).skipped.is_empty(), "{what}");
+        assert!(load(folder.join("another name")) == ordinary, "{what}");
+        let want = files([("in/own", &b"own"[..]), ("in/empty", b""), ("in/another name", &ordinary)]);
+        same_files(&names(&archive, &what), &want, &what);
+    }
+    fs::remove_file(folder.join("another name")).unwrap();
+    fs::remove_file(&archive).unwrap();
     // A link in the place of the archive gives way to it. What it leads to does not.
     if HAS_LINKS || !link_to(&s.join("far/old"), &folder.join("a.furl")) {
         return;
@@ -1706,7 +2918,8 @@ fn a_long_pause() {
     for i in 0..8 {
         save(folder.join(format!("f{i}")), c.make(if i % 2 == 0 { Kind::Text } else { Kind::Code }, 12_000_000));
     }
-    let options = Maximum.options();
+    // the one whose steps take longest
+    let options = Ultra.options();
     good(pack(&archive, &folder, &options), "create");
     let inputs = inputs_in(&folder);
     for cancel in [false, true] {
@@ -1871,6 +3084,101 @@ fn files_that_come_after_a_look() {
     }
 }
 
+/// Somebody says what is to become of a file that is there already. That goes for this file, and not for another one that has its name when it is about to be replaced. And who wants nothing does not get
+/// it because there is room for it by now. What is counted in the end is what has been written.
+#[test]
+fn an_answer_is_about_one_file() {
+    let _alone = alone();
+    let s = Scratch::new("one-answer");
+    let folder = s.join("in");
+    let new = files(["a", "c", "z"].map(|name| (format!("{name}.txt"), format!("the new {name}"))));
+    new.iter().for_each(|(name, data)| save(folder.join(name), data));
+    /// What happens to a.txt after somebody has answered.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Then {
+        AnotherFile,
+        OtherContents,
+        Gone,
+    }
+    for name in names_of_kinds() {
+        good(pack(s.join(name), &folder, &Fast.options()), name);
+        let a = good(open_with(s.join(name), ""), name);
+        for then in [Then::AnotherFile, Then::OtherContents, Then::Gone] {
+            // the question about the last file, before anything is written, or one about a file that comes while others are written already, or wait for the end of the archive
+            for late in [false, true] {
+                for again in [Conflict::Skip, Conflict::Rename, Conflict::Replace] {
+                    let (what, to) = (format!("{name}, {then:?}, late: {late}, then {again:?}"), s.fresh());
+                    save(to.join("a.txt"), "the old a");
+                    save(to.join("z.txt"), "mine");
+                    let happens = || match then {
+                        Then::AnotherFile => {
+                            save(to.join("made beside it"), "another a");
+                            fs::rename(to.join("made beside it"), to.join("a.txt")).unwrap();
+                        }
+                        Then::OtherContents => save(to.join("a.txt"), "changed since then"),
+                        Then::Gone => fs::remove_file(to.join("a.txt")).unwrap(),
+                    };
+                    let (asked, before) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+                    let ask = |i: &ConflictInfo| match &i.incoming.path[..] {
+                        "a.txt" if asked.fetch_add(1, Relaxed) == 0 => Conflict::Replace,
+                        "a.txt" => again,
+                        "z.txt" => {
+                            if late {
+                                save(to.join("c.txt"), "theirs")
+                            } else {
+                                happens()
+                            }
+                            Conflict::Skip
+                        }
+                        _ => {
+                            // it may have been replaced already: then what happens now is no business of Furl's
+                            before.lock().unwrap().push(load(to.join("a.txt")) == new["a.txt"]);
+                            happens();
+                            Conflict::Skip
+                        }
+                    };
+                    let options = ExtractOptions { on_conflict: Some(&ask), threads: 1, ..Default::default() };
+                    let r = good(a.extract(&[], &to, &options, NO_PROGRESS, &never()), &what);
+                    let was_done = before.into_inner().unwrap().contains(&true);
+                    let theirs = match then {
+                        Then::AnotherFile => Some("another a"),
+                        Then::OtherContents => Some("changed since then"),
+                        Then::Gone => None,
+                    };
+                    let is_asked_again = theirs.is_some() && !was_done;
+                    assert_eq!(asked.into_inner(), 1 + usize::from(is_asked_again), "{what}: questions");
+                    let mut want = files([("z.txt", "mine"), ("c.txt", if late { "theirs" } else { "the new c" })]);
+                    if let Some(theirs) = theirs {
+                        want.insert("a.txt".into(), theirs.into());
+                    }
+                    match again {
+                        _ if was_done => {}
+                        Conflict::Rename if is_asked_again => _ = want.insert("a (2).txt".into(), new["a.txt"].clone()),
+                        Conflict::Skip if is_asked_again => {}
+                        _ => _ = want.insert("a.txt".into(), new["a.txt"].clone()),
+                    }
+                    same_files(&files_in(&to), &want, &what);
+                    let written = u32::from(!late) + u32::from(!(is_asked_again && again == Conflict::Skip));
+                    assert_eq!((r.files, r.bytes_in, r.skipped.len()), (written, 9 * u64::from(written), 0), "{what}");
+                }
+            }
+        }
+        // nothing is wanted, and then there is room for it
+        let to = s.fresh();
+        save(to.join("z.txt"), "mine");
+        let ask = |i: &ConflictInfo| {
+            match &i.incoming.path[..] {
+                "z.txt" => save(to.join("a.txt"), "theirs"),
+                _ => fs::rename(to.join("a.txt"), to.join("aside")).unwrap(),
+            }
+            Conflict::Skip
+        };
+        let options = ExtractOptions { on_conflict: Some(&ask), ..Default::default() };
+        let r = good(a.extract(&[], &to, &options, NO_PROGRESS, &never()), name);
+        same_files(&files_in(&to), &files([("aside", "theirs"), ("c.txt", "the new c"), ("z.txt", "mine")]), name);
+        assert_eq!((r.files, r.bytes_in, r.skipped.len()), (1, 9, 0), "{name}");
+    }
+}
 /// Kinds of archives that can be made here, by their names.
 fn names_of_kinds() -> Vec<&'static str> {
     let all = ["a.furl", "a.zip", "a.7z", "a.tar", "a.tar.gz"];
@@ -1928,9 +3236,10 @@ fn older_files_stay_until_new_ones_are_complete() {
     // cancelled as soon as something of the new ones is there, under another name
     save(folder.join("large.bin"), c.make(Kind::Random, 60_000_000));
     let new = files_in(&folder);
-    for name in ["b.furl", "b.zip"] {
-        good(pack(s.join(name), &folder, &at_level(Level::Store)), name);
-        let a = good(open_with(s.join(name), ""), name);
+    for (name, password) in [("b.furl", ""), ("b.zip", ""), ("locked.furl", "secret"), ("locked.zip", "secret")] {
+        let options = CreateOptions { password: password.into(), ..at_level(Level::Store) };
+        good(pack(s.join(name), &folder, &options), name);
+        let a = good(open_with(s.join(name), password), name);
         let mut cancelled = 0;
         for _ in 0..or_long(6, 60) {
             let (to, stop, over) = (s.fresh(), StopToken::new(), AtomicBool::new(false));
@@ -1971,12 +3280,15 @@ fn several_that_change_the_same() {
         let archive = s.join(name);
         good(pack(&archive, &s.join("in"), &at_level(Level::Fast)), name);
         let (over, refused) = (AtomicBool::new(false), AtomicU32::new(0));
-        std::thread::scope(|scope| {
+        let counts = std::thread::scope(|scope| {
             let adding: Vec<_> = (0..3)
                 .map(|t| {
                     let (s, archive, refused) = (&s, &archive, &refused);
                     scope.spawn(move || {
-                        for i in 0..count {
+                        // on a busy PC one can be done with all of it before the next one begins
+                        let is_enough = |i| i >= count && (refused.load(Relaxed) != 0 || i >= 100 * count);
+                        let mut i = 0;
+                        while !is_enough(i) {
                             let new = format!("{t} {i}.txt");
                             save(s.join(&new), &new);
                             let add = UpdateRequest { add: vec![s.join(&new).into()], ..Default::default() };
@@ -1984,7 +3296,9 @@ fn several_that_change_the_same() {
                                 assert_eq!((e.code, e.os_code), (Errc::AccessDenied, IN_USE[0]), "{name}: {e}");
                                 refused.fetch_add(1, Relaxed);
                             }
+                            i += 1;
                         }
+                        i
                     })
                 })
                 .collect();
@@ -2001,8 +3315,9 @@ fn several_that_change_the_same() {
             let ends: Vec<_> = adding.into_iter().map(|t| t.join()).collect();
             over.store(true, Relaxed);
             assert!(ends.iter().all(|end| end.is_ok()), "{name}");
+            ends.into_iter().map(|end| end.unwrap()).collect::<Vec<_>>()
         });
-        let all = (0..3).flat_map(|t| (0..count).map(move |i| format!("{t} {i}.txt")));
+        let all = counts.into_iter().enumerate().flat_map(|(t, n)| (0..n).map(move |i| format!("{t} {i}.txt")));
         let mut want: Files = all.map(|name| (name.clone(), name.into_bytes())).collect();
         want.insert("first.txt".into(), b"first".to_vec());
         let to = s.fresh();
@@ -2062,6 +3377,69 @@ fn where_no_open_file_is_replaced() {
     pretend(Disk::AsItIs);
 }
 
+/// Only one at a time holds an archive that is to be replaced, also where there are no locks, or for somebody who may not write to the file but replace it. That lasts until the new one is in place.
+#[test]
+fn only_one_holds_an_archive() {
+    use furl_engine::archive::io::{NewFile, Original, There};
+    let _alone = alone();
+    let s = Scratch::new("one-holds");
+    for disk in [Disk::AsItIs, Disk::Pool, Disk::Poor] {
+        pretend(disk);
+        let path = s.join(format!("{disk:?}.furl"));
+        save(&path, "old");
+        #[cfg(target_os = "linux")]
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();
+        for round in 0..3 {
+            let what = format!("{disk:?}, round {round}");
+            let first = good(Original::hold(&path), &what);
+            let second = Original::hold(&path).err();
+            assert!(second.is_some_and(|e| e.os_code == IN_USE[0]), "{what}: two hold it");
+            // who gives up lets go of it
+            if round == 1 {
+                drop(first);
+                continue;
+            }
+            let new = good(NewFile::new(&path), &what);
+            new.file().write_at(0, format!("new {round}").as_bytes()).unwrap();
+            good(new.put_in_place(b"", There::IsStill(first)), &what);
+            assert_eq!(load(&path), format!("new {round}").into_bytes(), "{what}");
+        }
+    }
+    pretend(Disk::AsItIs);
+}
+/// Several make an archive of the same name at the same moment, each of something else. One of them has made it, and all others are told so.
+#[test]
+fn several_make_the_same_archive() {
+    let _alone = alone();
+    let s = Scratch::new("same-new");
+    (0..6).for_each(|i| save(s.join(format!("{i}.txt")), format!("this is {i}")));
+    let o = CreateOptions { only_new: true, threads: 1, ..at_level(Level::Fast) };
+    for (disk, round) in [Disk::AsItIs, Disk::Poor].into_iter().flat_map(|d| (0..or_long(20, 300)).map(move |r| (d, r)))
+    {
+        pretend(disk);
+        let archive = s.join(format!("{disk:?} {round}.furl"));
+        let made: Vec<usize> = std::thread::scope(|scope| {
+            let one = |i: usize| make(&archive, &[s.join(format!("{i}.txt")).into()], &o);
+            let all: Vec<_> = (0..6).map(|i| scope.spawn(move || (i, one(i)))).collect();
+            let done = all.into_iter().map(|x| x.join().unwrap());
+            done.filter_map(|(i, r)| match r {
+                Ok(_) => Some(i),
+                Err(e) => {
+                    assert!(e.to_string().contains("in the meantime") || e.code == Errc::AlreadyExists, "{e}");
+                    None
+                }
+            })
+            .collect()
+        });
+        let a = good(open_with(&archive, ""), "open");
+        let there: Vec<_> = a.entries().iter().map(|e| e.path.clone()).collect();
+        assert!(
+            made.len() == 1 && there == [format!("{}.txt", made[0])],
+            "{disk:?}, {round}: {made:?} say so, {there:?}"
+        );
+    }
+    pretend(Disk::AsItIs);
+}
 /// Where no open file can be replaced, Furl lets go of the old archive for each attempt. While it waits for the next one nobody else may begin to change it.
 #[cfg(windows)]
 #[test]
@@ -2231,6 +3609,14 @@ fn folders_whose_names_differ_in_case() {
         let to = s.fresh();
         good(a.extract(&[which], &to, &ExtractOptions::default(), NO_PROGRESS, &never()), chosen);
         let extracted: BTreeSet<Vec<u8>> = files_in(&to).into_values().collect();
+        if chosen == "Docs" {
+            // from within that folder: nothing in it is left out for the case of its letters
+            let (to, options) = (s.fresh(), ExtractOptions { strip_prefix: chosen.into(), ..Default::default() });
+            good(a.extract(&[which], &to, &options, NO_PROGRESS, &never()), chosen);
+            let (inside, all) = (files_in(&to), ["a.txt", "b.txt", "deep/c.txt"]);
+            assert_eq!(inside.keys().collect::<Vec<_>>(), all[..many].iter().collect::<Vec<_>>());
+            assert!(inside.into_values().collect::<BTreeSet<_>>() == extracted);
+        }
         drop(a);
         good(
             change(
@@ -2245,6 +3631,61 @@ fn folders_whose_names_differ_in_case() {
         assert_eq!(extracted.len(), many, "{chosen}: {extracted:?}");
         assert!(extracted == deleted, "{chosen}: extracted {extracted:?}, deleted {deleted:?}");
     }
+}
+
+/// An archive can have a file and a folder with the same name. Whoever chooses one of them does not mean the other one.
+#[test]
+fn a_file_and_a_folder_of_one_name() {
+    let _alone = alone();
+    let s = Scratch::new("one-name");
+    save(s.join("A/notes"), "the file");
+    save(s.join("B/notes/child"), "in the folder");
+    let (file, folder): (Input, Input) = (s.join("A/notes").into(), s.join("B/notes").into());
+    let options = at_level(Level::Fast);
+    let mut same_path = 0;
+    for name in ["a.furl", "versions.furl", "a.zip", "a.7z", "a.tar", "a.tar.gz", "a.tar.zst"] {
+        if !can_be_made(name) {
+            continue;
+        }
+        let archive = s.join(name);
+        if name == "versions.furl" {
+            let both = [file.clone(), folder.clone()];
+            good(snapshot(&archive, &both, &options, NO_PROGRESS, &never()), name);
+        } else {
+            good(make(&archive, std::slice::from_ref(&file), &options), name);
+            let add = UpdateRequest { add: vec![folder.clone()], ..Default::default() };
+            good(change(&archive, &add, &options), name);
+        }
+        let contents = |archive: &Path| -> Vec<String> {
+            let a = good(open_with(archive, ""), name);
+            let files = (0..a.entries().len()).filter(|&i| !a.entries()[i].is_folder());
+            let mut all: Vec<_> = files.map(|i| String::from_utf8(good(a.whole(i), name)).unwrap()).collect();
+            all.sort();
+            all
+        };
+        assert_eq!(contents(&archive), ["in the folder", "the file"], "{name}");
+
+        let a = good(open_with(&archive, ""), name);
+        let place = |is_folder: bool| {
+            let i = a.entries().iter().position(|e| e.is_folder() == is_folder && !e.path.contains('/'));
+            i.unwrap_or_else(|| panic!("{name}: {:?}", a.entries()))
+        };
+        for (is_folder, own, other) in [(true, "in the folder", "the file"), (false, "the file", "in the folder")] {
+            let (i, to) = (place(is_folder), s.fresh());
+            let path = &a.entries()[i].path;
+            same_path += usize::from(path == "notes");
+            good(a.extract(&[i as u32], &to, &ExtractOptions::default(), NO_PROGRESS, &never()), name);
+            let extracted: Vec<Vec<u8>> = files_in(&to).into_values().collect();
+            assert!(extracted == [own.as_bytes()], "{name}: {} came out for {path:?}", extracted.len());
+
+            let copy = s.join(format!("copy {name}"));
+            fs::copy(&archive, &copy).unwrap();
+            let remove = vec![format!("{path}{}", if is_folder { "/" } else { "" })];
+            good(change(&copy, &UpdateRequest { remove, ..Default::default() }, &options), name);
+            assert_eq!(contents(&copy), [other], "{name}: {path:?} is gone, a folder: {is_folder}");
+        }
+    }
+    assert!(same_path >= 4, "some kinds have both under the very same name");
 }
 
 /// Names that would leave the destination or mean something else to Windows.
@@ -2290,6 +3731,41 @@ fn hostile_names() {
     assert!(!Path::new("C:\\root.txt").exists() && !Path::new("C:\\root2.txt").exists());
 }
 
+/// What is said in the end about the files that went into an archive is what has been read of them, and not what their folder said before.
+#[test]
+fn what_was_read_is_counted() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("counted"), Content::new("counted"));
+    let folder = s.join("in");
+    let contents = [("small", "", c.make(Kind::Random, 26)), ("large", "old", c.make(Kind::Random, 5_000_000))];
+    for name in names_of_kinds() {
+        for password in ["", "secret"] {
+            if name.contains(".tar") && !password.is_empty() {
+                continue;
+            }
+            let (what, archive) = (format!("{name}, password {password:?}"), s.join(name));
+            // Each time anew: as soon as anybody opens a file under this name, its folder knows better.
+            remove_all(&folder).unwrap();
+            save(folder.join("before"), "0123456789");
+            for (file, old, now) in &contents {
+                let _ = fs::remove_file(s.join(file));
+                save(folder.join(file), old);
+                fs::hard_link(folder.join(file), s.join(file)).unwrap();
+                save(s.join(file), now);
+            }
+            let options = CreateOptions { password: password.into(), ..Fast.options() };
+            let r = good(make(&archive, &[folder.clone().into()], &options), &what);
+            assert_eq!((r.files, r.bytes_in), (3, 5_000_036), "{what}");
+            // and once more with what is in there already
+            save(s.join("new"), "new");
+            let add = UpdateRequest { add: vec![s.join("new").into()], ..Default::default() };
+            let r = good(update(&archive, &add, &options, NO_PROGRESS, &never()), &what);
+            assert_eq!((r.files, r.bytes_in), (4, 5_000_039), "{what}, and one more");
+            let a = good(open_with(&archive, password), &what);
+            assert_eq!(a.info().bytes_unpacked, 5_000_039, "{what}");
+        }
+    }
+}
 /// Folder listings lag behind for files written through another name, and files may grow while they are read.
 #[test]
 fn moving_targets() {
@@ -2336,7 +3812,7 @@ fn a_file_that_somebody_wants_to_change() {
     let (s, mut c) = (Scratch::new("waiting"), Content::new("waiting"));
     let (file, archive) = (s.join("big.txt"), s.join("a.furl"));
     let data = c.make(Kind::Text, 20_000_000);
-    for way in [Fast, Balanced, Maximum] {
+    for way in [Fast, Balanced, Maximum, Ultra] {
         save(&file, &data);
         let (begun, done) = (AtomicBool::new(false), AtomicBool::new(false));
         let was_refused = std::thread::scope(|scope| {
@@ -2367,7 +3843,7 @@ fn a_file_that_somebody_wants_to_change() {
             good(made, &format!("{way:?}: create"));
             waiting.join().unwrap()
         });
-        assert!(was_refused || way != Maximum || !LOCKS_FILES, "{way:?}: nobody was refused, so this says nothing");
+        assert!(was_refused || way != Ultra || !LOCKS_FILES, "{way:?}: nobody was refused, so this says nothing");
         good(good(open_with(&archive, ""), "open").check(), &format!("{way:?}: test"));
     }
 }
@@ -2405,7 +3881,7 @@ fn without_mappings() {
     let all = look(&folder);
     // groups of 12 MB lie inside of the big file, and some copy from others
     let ways = [Store, Fast, Balanced, Little, Much].map(|way| (way, 0));
-    for (way, megabytes) in ways.into_iter().chain([Fast, Balanced, Maximum].map(|way| (way, 12))) {
+    for (way, megabytes) in ways.into_iter().chain([Fast, Balanced, Maximum, Ultra].map(|way| (way, 12))) {
         let _small = (megabytes != 0).then(|| SmallGroups::of(megabytes));
         let what = format!("{way:?}{}", if megabytes != 0 { ", small groups" } else { "" });
         let options = way.options();
@@ -2431,6 +3907,16 @@ fn without_mappings() {
     round_trip(&s, &folder, &options, "with a password and without mappings");
 }
 
+/// Letters of no alphabet that depend on the two before: nothing but the block sort makes much of them.
+fn for_the_card(c: &mut Content, size: usize) -> Vec<u8> {
+    let mut chain = vec![0x81u8, 0x92];
+    while chain.len() < size {
+        let (a, b, r) = (chain[chain.len() - 1], chain[chain.len() - 2], c.rng.number());
+        let next = if r % 50 == 0 { r >> 8 } else { u64::from(a) * 5 + u64::from(b >> 4) * 3 + (r >> 8 & 1) };
+        chain.push(0x81 + 0x11 * (next % 7) as u8);
+    }
+    chain
+}
 /// Whatever the graphics card does, the files are right.
 #[test]
 fn with_a_graphics_card() {
@@ -2438,17 +3924,13 @@ fn with_a_graphics_card() {
     let (s, mut c) = (Scratch::new("card"), Content::new("card"));
     let (folder, archive) = (s.join("in"), s.join("a.furl"));
     save(folder.join("a book.txt"), c.make(Kind::Text, 20 << 20));
-    // Letters of no alphabet that depend on the two before: nothing but the block sort makes much of them.
-    let mut chain = vec![0x81u8, 0x92];
-    while chain.len() < 24 << 20 {
-        let (a, b, r) = (chain[chain.len() - 1], chain[chain.len() - 2], c.rng.number());
-        let next = if r % 50 == 0 { r >> 8 } else { u64::from(a) * 5 + u64::from(b >> 4) * 3 + (r >> 8 & 1) };
-        chain.push(0x81 + 0x11 * (next % 7) as u8);
-    }
-    save(folder.join("chain.abc"), chain);
+    save(folder.join("chain.abc"), for_the_card(&mut c, 24 << 20));
     some_files(&folder, &mut c, 25, 200_000);
-    good(pack(&archive, &folder, &Maximum.options()), "create");
-    let (all, a) = (look(&folder), good(open_with(&archive, ""), "open"));
+    // the largest blocks, and many smaller ones: mistakes only happen after the card has done some
+    let large = s.join("large.furl");
+    good(pack(&large, &folder, &Maximum.options()), "create large blocks");
+    good(pack(&archive, &folder, &Much.options()), "create");
+    let (all, a, large) = (look(&folder), good(open_with(&archive, ""), "open"), good(open_with(&large, ""), "open"));
     use Mistake::*;
     let note = s.join("notes/card.txt");
     let goes_on = || Program::GoesOn { note: Some(note.clone()) };
@@ -2456,13 +3938,16 @@ fn with_a_graphics_card() {
     for how in [None, NotThere, Late, Begin, Finish, End, Letter].map(Some).into_iter().chain([Option::None]) {
         let what = format!("{how:?}");
         let program = if c.rng.one_in(3) { Program::EndsSoon } else { goes_on() };
-        let _card = Pretended::card(how, 1 << 20, program);
+        let _card = Pretended::card(how, 1 << 18, program);
         for threads in [0, 2] {
             let to = s.fresh();
             let options = ExtractOptions { threads, ..Default::default() };
             good(a.extract(&[], &to, &options, NO_PROGRESS, &never()), &what);
             same(&all, &look(&to), &what);
             remove_all(&to).unwrap();
+        }
+        if matches!(how, Some(None) | Option::None) {
+            good(large.check(), &format!("{what}, large blocks"));
         }
         // on a busy PC it can come too late now and then, as any card can
         for _ in 0..100 {
@@ -2472,7 +3957,7 @@ fn with_a_graphics_card() {
             good(a.check(), &what);
         }
         assert!(how != Some(None) || Pretended::blocks() > 5, "the card has not been asked");
-        let fails = matches!(how, Some(NotThere | Begin | Finish | End | Letter));
+        let fails = matches!(how, Some(NotThere | Begin | Finish | End | Letter | Hangs));
         assert!(how.is_none() || has_failed() == fails, "{what}: whether it has failed");
         for most in [1, 5000, 60_000] {
             let stop = stop_later(&mut c, most);
@@ -2482,7 +3967,7 @@ fn with_a_graphics_card() {
         assert!(!note.exists(), "{what}: the note is still there");
     }
     // Somebody else has it, or it has brought down the program: then there is a note, for some time.
-    let _card = Pretended::card(Some(None), 1 << 20, goes_on());
+    let _card = Pretended::card(Some(None), 1 << 18, goes_on());
     let day = Duration::from_secs(24 * 3600);
     for (version, days, valid) in [(VERSION, 0, true), (VERSION, 29, true), (VERSION, 31, false), ("0.9", 0, false)] {
         save(&note, format!("Furl {version} was here"));
@@ -2502,39 +3987,116 @@ fn with_a_graphics_card() {
     fails(good(open_with(s.join("bad.furl"), ""), "open").check(), Errc::Corrupt, "a damaged one");
 }
 
-/// Archives behind a program that unpacks them. This one only looks like a program.
+/// A card with room for one block is slow or hangs while the processor does all the others. Then the job ends well and without waiting for ever, or at once if somebody cancels it; the card is given back, and the next job works.
 #[test]
-fn self_extracting() {
+fn a_card_with_work_left() {
+    use Mistake::*;
     let _alone = alone();
-    let (s, mut c) = (Scratch::new("program"), Content::new("program"));
-    let (folder, module) = (s.join("in"), s.join("Furl.sfx"));
-    save(folder.join("big.dat"), c.make(Kind::Repeats, (2 << 20) + 777));
-    save(folder.join("book.txt"), c.make(Kind::Text, 600_000));
-    save(folder.join("again/big.dat"), &load(folder.join("big.dat"))[1_000_000..]);
-    some_files(&folder, &mut c, 25, 100_000);
-    let all = look(&folder);
-    let program = handmade::program(70_321, MARK);
-    let archive = s.join("a.furl.exe");
-
-    // what Furl.sfx can have
-    *PLACE.lock().unwrap() = Some(module.clone());
-    fails(pack(&archive, &folder, &Fast.options()), Errc::Unsupported, "no Furl.sfx");
-    for (bytes, what) in [
-        (program[..70_000].to_vec(), "a part of it"),
-        ([&program[..], b"x"].concat(), "with something behind it"),
-        (b"MZ".to_vec(), "hardly anything"),
-        (handmade::program(70_321, "Furl unpacks itself, 0.9."), "another version"),
-    ] {
-        save(&module, bytes);
-        fails(pack(&archive, &folder, &Fast.options()), Errc::Unsupported, what);
-        assert!(!archive.exists(), "{what}");
+    let (s, mut c) = (Scratch::new("card-work"), Content::new("card-work"));
+    let (folder, archive) = (s.join("in"), s.join("a.furl"));
+    save(folder.join("chain.abc"), for_the_card(&mut c, 48 << 20));
+    good(pack(&archive, &folder, &Maximum.options()), "create");
+    let (all, a) = (files_in(&folder), good(open_with(&archive, ""), "open"));
+    let extract = |stop: &StopToken| {
+        let to = s.fresh();
+        // with more of them nothing would be left for the card
+        let two = ExtractOptions { threads: 2, ..Default::default() };
+        let r = a.extract(&[], &to, &two, NO_PROGRESS, stop);
+        let there = files_in(&to);
+        remove_all(&to).unwrap();
+        (r, there)
+    };
+    let closed = |what: &str| assert_eq!(Pretended::still_open(), 0, "{what}: the card is still open");
+    for how in [Slow, Hangs] {
+        // the card may come too late now and then, so until it has been seen at work
+        let (mut worked, mut cancelled) = (0, 0);
+        for round in 0..60 {
+            if worked > 1 && cancelled > 1 {
+                break;
+            }
+            let what = format!("{how:?}, round {round}");
+            let _card = Pretended::card(Some(how), 1 << 20, Program::GoesOn { note: Option::None });
+            let (stop, over, seen) = (StopToken::new(), AtomicBool::new(false), AtomicBool::new(false));
+            let cancels = round % 2 != 0;
+            let (r, there) = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !over.load(Relaxed) {
+                        if Pretended::is_at_work() {
+                            seen.store(true, Relaxed);
+                            if cancels {
+                                return stop.stop();
+                            }
+                        }
+                        std::thread::yield_now();
+                    }
+                });
+                let begin = Instant::now();
+                let r = extract(&stop);
+                over.store(true, Relaxed);
+                assert!(begin.elapsed() < Duration::from_secs(60), "{what}: it took {:?}", begin.elapsed());
+                r
+            });
+            closed(&what);
+            let seen = seen.into_inner();
+            match r {
+                Ok(_) => {
+                    same_files(&there, &all, &what);
+                    worked += u32::from(seen);
+                }
+                Err(e) => {
+                    assert!(e.code == Errc::Cancelled && seen && cancels, "{what}: {e}");
+                    // nothing, or the whole of it
+                    assert!(there.iter().all(|(name, data)| all[name] == *data), "{what}: half a file");
+                    cancelled += 1;
+                }
+            }
+            assert!(!seen || cancels || has_failed() == (how == Hangs), "{what}: whether it has failed");
+            // and the next one, in the same program
+            has_failed();
+            let (r, there) = extract(&never());
+            good(r, &what);
+            same_files(&there, &all, &format!("{what}, the next job"));
+            closed(&what);
+        }
+        assert!(worked > 1 && cancelled > 1, "{how:?}: {worked} and {cancelled} times the card had something to do");
     }
-    save(&module, &program);
+}
 
-    let ways = WAYS.map(|way| (way, 0)).into_iter().chain([Fast, Balanced, Maximum].map(|way| (way, 1)));
-    for (way, megabytes) in ways {
+/// Archives behind a program that unpacks them. This one only looks like a program.
+struct Programs {
+    s: Scratch,
+    folder: PathBuf,
+    all: Tree,
+    /// What `Furl.sfx` is taken for, which is not there yet.
+    module: PathBuf,
+    program: Vec<u8>,
+    archive: PathBuf,
+}
+impl Programs {
+    fn new(name: &str) -> Self {
+        let (s, mut c) = (Scratch::new(name), Content::new("program"));
+        let (folder, module) = (s.join("in"), s.join("Furl.sfx"));
+        save(folder.join("big.dat"), c.make(Kind::Repeats, (2 << 20) + 777));
+        save(folder.join("book.txt"), c.make(Kind::Text, 600_000));
+        save(folder.join("again/big.dat"), &load(folder.join("big.dat"))[1_000_000..]);
+        some_files(&folder, &mut c, 25, 100_000);
+        *PLACE.lock().unwrap() = Some(module.clone());
+        let (all, archive) = (look(&folder), s.join("a.furl.exe"));
+        Self { s, folder, all, module, program: handmade::program(70_321, MARK), archive }
+    }
+}
+one_for_each! { self_extracting_at:
+    self_extracting_at_the_quick_levels &[(Store, 0), (Fast, 0), (Balanced, 0), (Fast, 1)];
+    self_extracting_for_large_folders &[(Little, 0), (Much, 0), (Folder, 0), (Balanced, 1)];
+    self_extracting_at_the_highest_levels &[(Maximum, 0), (Ultra, 0), (Maximum, 1), (Ultra, 1)];
+}
+fn self_extracting_at(ways: &[(Way, u64)]) {
+    let _alone = alone();
+    let Programs { s, folder, all, module, program, archive } = Programs::new("programs");
+    save(&module, &program);
+    for &(way, megabytes) in ways {
         let _small = (megabytes != 0).then(|| SmallGroups::of(megabytes));
-        let locked = matches!(way, Balanced | Maximum).then_some((true, "secret"));
+        let locked = matches!(way, Balanced | Ultra).then_some((true, "secret"));
         for (mapped, password) in [(true, ""), (false, "")].into_iter().chain(locked) {
             let what = format!("{way:?}, {megabytes} MB, mapped {mapped}, password {password:?}");
             let options = CreateOptions { password: password.into(), ..way.options() };
@@ -2573,6 +4135,27 @@ fn self_extracting() {
             assert!(names.contains(&"new.txt") && !names.iter().any(|n| n.starts_with("docs")), "{what}: {names:?}");
         }
     }
+}
+#[test]
+fn self_extracting() {
+    let _alone = alone();
+    let Programs { s, folder, module, program, archive, .. } = Programs::new("program");
+    let mut c = Content::new("damage to programs");
+
+    // what Furl.sfx can have
+    fails(pack(&archive, &folder, &Fast.options()), Errc::Unsupported, "no Furl.sfx");
+    for (bytes, what) in [
+        (program[..70_000].to_vec(), "a part of it"),
+        ([&program[..], b"x"].concat(), "with something behind it"),
+        (b"MZ".to_vec(), "hardly anything"),
+        (handmade::program(70_321, "Furl unpacks itself, 0.9."), "another version"),
+        (handmade::program(70_321, &MARK.replace(", format 5", "")), "this version, before the format was a new one"),
+    ] {
+        save(&module, bytes);
+        fails(pack(&archive, &folder, &Fast.options()), Errc::Unsupported, what);
+        assert!(!archive.exists(), "{what}");
+    }
+    save(&module, &program);
 
     // what is opened afterwards has to be there; the settings stay when something is added
     let opens = |open: &str| CreateOptions { open_after: open.into(), ..Fast.options() };
@@ -2677,46 +4260,77 @@ fn big_files() {
     }
 }
 
-/// The archive is the same whatever the number of threads. In four parts that take the same time, because they take long and need nothing of each other.
-#[test]
-fn any_number_of_threads() {
-    with_any_number_of_threads(&[(Fast, false), (Balanced, false), (Little, false)]);
+// The archive is the same whatever the number of threads.
+one_for_each! { with_any_number_of_threads:
+    any_number_of_threads_fast (Fast, false);
+    any_number_of_threads_balanced (Balanced, false);
+    any_number_of_threads_little (Little, false);
+    any_number_of_threads_much (Much, false);
+    any_number_of_threads_maximum (Maximum, false);
+    any_number_of_threads_ultra (Ultra, false);
+    any_number_of_threads_fast_in_small_groups (Fast, true);
+    any_number_of_threads_little_in_small_groups (Little, true);
+    any_number_of_threads_folder_in_small_groups (Folder, true);
+    any_number_of_threads_maximum_in_small_groups (Maximum, true);
+    any_number_of_threads_ultra_in_small_groups (Ultra, true);
 }
-#[test]
-fn any_number_of_threads_for_much_text() {
-    with_any_number_of_threads(&[(Much, false), (Maximum, false)]);
-}
-#[test]
-fn any_number_of_threads_in_small_groups() {
-    with_any_number_of_threads(&[(Fast, true), (Maximum, true)]);
-}
-#[test]
-fn any_number_of_threads_in_small_groups_of_a_folder() {
-    with_any_number_of_threads(&[(Little, true), (Folder, true)]);
-}
-fn with_any_number_of_threads(ways: &[(Way, bool)]) {
+fn with_any_number_of_threads((way, small): (Way, bool)) {
     let _alone = alone();
     let (s, mut c) = (Scratch::new("threads"), Content::new("threads"));
-    let (folder, archive) = (s.join("in"), s.join("t.furl"));
+    let folder = s.join("in");
     save(folder.join("c.txt"), c.make(Kind::Text, 20 << 20));
     save(folder.join("d.txt"), c.make(Kind::Code, 3 << 20));
     some_files(&folder, &mut c, 40, 3_000_000);
     save_versions(&folder.join("again"), &mut c);
-    let (all, mut first) = (look(&folder), BTreeMap::new());
-    for threads in [1, 2, 5, 32, 100] {
-        for &(way, small) in ways {
-            let _small = small.then(|| SmallGroups::of(4));
-            let what = format!("{way:?}{}, {threads} threads", if small { ", small groups" } else { "" });
-            good(pack(&archive, &folder, &CreateOptions { threads, ..way.options() }), &what);
-            let (a, to) = (good(open_with(&archive, ""), &what), s.fresh());
-            let options = ExtractOptions { threads, ..Default::default() };
-            good(a.extract(&[], &to, &options, NO_PROGRESS, &never()), &what);
-            same(&all, &look(&to), &what);
-            remove_all(&to).unwrap();
-            let now = contents_of(&archive);
-            let same = first.entry(format!("{way:?} {small}")).or_insert_with(|| now.clone()) == &now;
-            assert!(same, "{what}: another archive than with one");
-        }
+    let all = look(&folder);
+    let _small = small.then(|| SmallGroups::of(4));
+    let made = |threads: u32| {
+        let what = format!("{way:?}{}, {threads} threads", if small { ", small groups" } else { "" });
+        let archive = s.join(format!("{threads}.furl"));
+        good(pack(&archive, &folder, &CreateOptions { threads, ..way.options() }), &what);
+        let (a, to) = (good(open_with(&archive, ""), &what), s.join(format!("out {threads}")));
+        let options = ExtractOptions { threads, ..Default::default() };
+        good(a.extract(&[], &to, &options, NO_PROGRESS, &never()), &what);
+        same(&all, &look(&to), &what);
+        remove_all(&to).unwrap();
+        (what, contents_of(&archive))
+    };
+    // side by side, as those with few threads leave most processors with nothing to do
+    let archives = thread::scope(|scope| {
+        let tasks = [1, 2, 5, 32, 100].map(|threads| scope.spawn(move || made(threads)));
+        tasks.map(|t| t.join().unwrap())
+    });
+    for (what, content) in &archives[1..] {
+        assert!(*content == archives[0].1, "{what}: another archive than with one");
+    }
+}
+
+/// The search for repeats that are far apart goes through all of the data several times if there is little memory for it. The archive is the same.
+#[test]
+fn the_same_archive_with_little_memory() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("little-memory"), Content::new("little-memory"));
+    let folder = s.join("in");
+    for (name, kind) in [("a.dll", Kind::Program), ("b.so", Kind::Arm), ("c.bin", Kind::Repeats), ("d.txt", Kind::Text)]
+    {
+        let data = c.make(kind, 2 << 20);
+        save(folder.join(name), &data);
+        // the same once more, but for a byte now and then
+        let changed = data.iter().enumerate().map(|(i, b)| if i % 9973 == 0 { !b } else { *b });
+        save(folder.join(format!("again {name}")), changed.collect::<Vec<u8>>());
+    }
+    let usual = MOST_SAMPLES.load(Relaxed);
+    for way in [Little, Folder, Maximum, Ultra] {
+        let made = |name: &str, most: usize| {
+            MOST_SAMPLES.store(most, Relaxed);
+            let done = pack(s.join(name), &folder, &way.options());
+            MOST_SAMPLES.store(usual, Relaxed);
+            contents_of(&good(done, &format!("{way:?}, {most} bytes at a time")).archive)
+        };
+        assert!(
+            made("much.furl", usual) == made("little.furl", 1 << 20),
+            "{way:?}: another archive with little memory"
+        );
     }
 }
 

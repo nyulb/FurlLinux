@@ -137,8 +137,8 @@ const LISTS: usize = 8;
 
 /// The tokens of a chunk and their operand fields.
 struct ChunkMap {
-    start: [u16; CHUNK_TOKENS + 1],
-    after: [u16; CHUNK_TOKENS + 1],
+    start: Starts,
+    after: After,
     refs: [[Ref; CHUNK_TOKENS + 1]; LISTS],
     refs_count: [u32; LISTS],
     count: usize,
@@ -149,7 +149,15 @@ impl ChunkMap {
         &self.refs[l][..self.refs_count[l] as usize]
     }
     fn chunk(&self, main: *const u8, text: *mut u8, address: u32) -> Chunk<'_> {
-        Chunk { main, text, address, start: &self.start[..self.count + 1], after: &self.after[..self.after_count] }
+        Chunk {
+            main,
+            text,
+            address,
+            start: &self.start,
+            count: self.count,
+            after: &self.after,
+            after_count: self.after_count,
+        }
     }
 }
 
@@ -267,8 +275,8 @@ impl Flow {
     /// Token number `index`.
     #[inline(always)]
     fn step(
-        &mut self, after: &mut [u16; CHUNK_TOKENS + 1], after_count: &mut usize, functions: &mut Functions, shape: u32,
-        index: usize, address: u32,
+        &mut self, after: &mut After, after_count: &mut usize, functions: &mut Functions, shape: u32, index: usize,
+        address: u32,
     ) {
         let end = shape >> 5;
         let filler = end >= shape::PADS;
@@ -419,6 +427,12 @@ struct PendingList {
     size: usize,
 }
 impl PendingList {
+    fn begin(&mut self, room: usize) {
+        self.size = 0;
+        if self.items.capacity() < room {
+            self.items.resize(room);
+        }
+    }
     #[inline(always)]
     fn push(&mut self, p: Pending) {
         if self.size == self.items.capacity() {
@@ -434,7 +448,7 @@ struct Collect<'a> {
     data: &'a mut PendingList,
     text: *const u8,
     address: u32,
-    start: &'a [u16; CHUNK_TOKENS + 1],
+    start: &'a Starts,
 }
 impl Addresses<SymbolSink> for Collect<'_> {
     #[inline(always)]
@@ -487,14 +501,20 @@ impl CodeWriter {
         &self.sinks
     }
 
-    /// A new block.
-    pub fn begin(&mut self) {
+    /// A new block with so many bytes of code.
+    pub fn begin(&mut self, bytes: usize) {
+        /// Symbols for 1024 bytes of code: only one block in fifty has more. Whatever is asked for and not used lies between things that are.
+        const USUAL: [usize; STREAMS] = [15, 131, 50, 72, 67, 95, 77, 68, 0];
+        /// They ask for as much as some instructions could take at most.
+        const AT_ONCE: usize = 1 << 13;
         self.models.reset();
-        self.sinks.iter_mut().for_each(SymbolSink::clear);
+        for (sink, usual) in self.sinks.iter_mut().zip(USUAL) {
+            sink.begin(if bytes == 0 || usual == 0 { 0 } else { bytes * usual / 1024 + AT_ONCE });
+        }
         self.chunks.clear();
         self.functions.clear();
-        self.calls.size = 0;
-        self.data.size = 0;
+        self.calls.begin(bytes / 32);
+        self.data.begin(bytes / 64);
         self.fresh = true;
     }
 
@@ -521,7 +541,7 @@ impl CodeWriter {
                 head = t.head() as usize;
                 shape = shape::of(t);
             }
-            *map.start.get_unchecked_mut(count) = at as u16;
+            map.start.note(count, at);
             let mut length = head + shape::TOKENS.get_unchecked(shape as usize).size() as usize;
             if length > limit - at {
                 crate::base::cold();
@@ -559,7 +579,7 @@ impl CodeWriter {
             at += length;
             count += 1;
         }
-        map.start[count] = at as u16;
+        map.start.end(count, at);
         notes.close(map, count);
         self.sinks[PADS].close(pads);
         out
@@ -643,8 +663,8 @@ fn resolve<const GROUPS: usize>(
 ) {
     let all: &[Pending] =
         if sites.size == 0 { &[] } else { unsafe { core::slice::from_raw_parts(sites.items.ptr(), sites.size) } };
-    for some in all.chunks(1024) {
-        let mut io = sink.open(1024 * (AddressField::<GROUPS>::SYMBOLS + 4));
+    for some in all.chunks(256) {
+        let mut io = sink.open(some.len() * (AddressField::<GROUPS>::SYMBOLS + 4));
         for p in some {
             if field.code(&mut io, tables, &p.site, name(p.target)) == RAW_TARGET {
                 for shift in [24, 16, 8, 0] {
@@ -674,7 +694,7 @@ struct Restore<'a> {
     text: *mut u8,
     address: u32,
     origin: u32,
-    start: &'a [u16; CHUNK_TOKENS + 1],
+    start: &'a Starts,
 }
 impl Addresses<SymbolSource> for Restore<'_> {
     #[inline(always)]
@@ -768,7 +788,7 @@ impl CodeReader {
                 head = t.head() as usize;
                 shape = shape::of(t);
             }
-            *map.start.get_unchecked_mut(count) = at as u16;
+            map.start.note(count, at);
             let mut length = head + shape::TOKENS.get_unchecked(shape as usize).size() as usize;
             if length > limit - at {
                 crate::base::cold();
@@ -803,7 +823,7 @@ impl CodeReader {
             at += length;
             count += 1;
         }
-        map.start[count] = at as u16;
+        map.start.end(count, at);
         notes.close(map, count);
         self.sources[PADS].close(pads);
         r#in == main_size

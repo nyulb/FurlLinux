@@ -10,6 +10,19 @@ use crate::base::pool::{lock, wait};
 use crate::base::system::message_of;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The same as a number that grows with every release: 1.6.0 is 0x010600. Archives say with it which Furl has made something, so its three parts have to stay below 256.
+pub const VERSION_NUMBER: u32 = {
+    let (text, mut parts, mut i, mut k) = (VERSION.as_bytes(), [0; 3], 0, 0);
+    while i < text.len() && (text[i] == b'.' || text[i].is_ascii_digit()) {
+        match text[i] {
+            b'.' => k += 1,
+            digit => parts[k] = parts[k] * 10 + (digit - b'0') as u32,
+        }
+        i += 1;
+    }
+    assert!(k == 2 && parts[0] != 0 && parts[0] < 256 && parts[1] < 256 && parts[2] < 256);
+    parts[0] << 16 | parts[1] << 8 | parts[2]
+};
 pub const EXTENSION: &str = ".furl";
 /// Of an archive that unpacks itself. Windows usually hides the last part, so that it looks like any other of Furl's, but for the icon.
 pub const SELF_EXTRACTING: &str = ".furl.exe";
@@ -63,7 +76,21 @@ impl Error {
     pub fn new(code: Errc, detail: impl Into<String>, path: impl Into<PathBuf>) -> Self {
         Self { code, detail: detail.into(), path: path.into(), os_code: 0 }
     }
+    /// That a file is packed with a method that Furl does not know. `method`: its name, if there is one.
+    pub(crate) fn unknown_method(method: Option<&str>, path: impl Into<PathBuf>) -> Self {
+        let detail = match method {
+            Some(method) => format!("{PACKED_WITH} {method}, which Furl does not support."),
+            None => UNKNOWN_METHOD.into(),
+        };
+        Self::new(Errc::Unsupported, detail, path)
+    }
+    /// Whether it is that. Then nothing is damaged, and nobody can say whether anything is in order.
+    pub fn is_unknown_method(&self) -> bool {
+        self.code == Errc::Unsupported && (self.detail == UNKNOWN_METHOD || self.detail.starts_with(PACKED_WITH))
+    }
 }
+const UNKNOWN_METHOD: &str = "This archive uses a method that Furl does not support.";
+const PACKED_WITH: &str = "This archive is packed with";
 impl std::error::Error for Error {}
 /// One readable sentence for a message box or the console.
 impl fmt::Display for Error {
@@ -389,6 +416,10 @@ pub fn is_archive(path: &Path) -> bool {
 
 // ---- options and progress
 
+/// Whether people can choose `Level::Ultra`. That level is an experiment, and this is the only place to leave it out of a release: then nobody meets it in the app or on the command line. What was made with it can be read and
+/// changed all the same.
+pub const OFFERS_ULTRA: bool = true;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub enum Level {
     /// No compression, only packaging and checksums.
@@ -398,11 +429,13 @@ pub enum Level {
     /// Denser than 7-Zip ultra, quicker than zstd.
     #[default]
     Balanced,
-    /// Smallest.
+    /// Much denser, and still quick to unpack.
     Maximum,
+    /// Smallest. Foretells text by many contexts, and whoever unpacks it has to do all of that again. Other formats have nothing beyond `Maximum`.
+    Ultra,
 }
 impl Level {
-    pub const ALL: [Level; 4] = [Level::Store, Level::Fast, Level::Balanced, Level::Maximum];
+    pub const ALL: [Level; 5] = [Level::Store, Level::Fast, Level::Balanced, Level::Maximum, Level::Ultra];
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -557,7 +590,7 @@ pub struct Stats {
     /// If the archive keeps versions: the one that was added.
     pub version: Option<Version>,
     /// After a snapshot: the first of what could not be read although it was named, or although the version before has it. The new one has it as it
-    /// was there, but this is no time to forget earlier versions.
+    /// was there, but this is no time to forget earlier versions. After an image it can also be a drive that others could write to while it was read, see `ImageInfo::in_use`.
     pub stale: Option<PathBuf>,
 }
 
@@ -566,7 +599,8 @@ pub struct Stats {
 #[derive(Clone, Default, Debug)]
 pub struct UpdateRequest {
     pub add: Vec<Input>,
-    /// Archive paths; a folder path removes everything below it.
+    /// Archive paths; a folder path removes everything below it. An archive can have a file and a folder of the same name:
+    /// "notes" is the file then, "notes/" always the folder.
     pub remove: Vec<String>,
     pub comment: Option<String>,
 }
@@ -635,6 +669,9 @@ pub struct ImageInfo {
     pub left_out: Vec<(String, u64)>,
     /// How many of its partitions have a file system that Furl does not know. Of these everything is in the image.
     pub unknown: u32,
+    /// Drives of which Windows cannot make a copy as they are at one moment, such as those with FAT32 or those that are spread over several places, and those of which it does not say where they lie. What of them is
+    /// on the disk was read while others could write to it.
+    pub in_use: Vec<String>,
     /// Of the virtual disk that comes out of the archive.
     pub file_size: u64,
 }
@@ -659,6 +696,9 @@ pub struct ArchiveInfo {
     pub has_checksums: bool,
     /// Something is missing or broken apart from the contents of single files. What is listed can still be extracted.
     pub damaged: bool,
+    /// What there is to say about that, in a sentence or two for people, if it is about more than single files: that the newest state of an archive with
+    /// versions cannot be read, and this is the one before. Otherwise empty.
+    pub flaw: String,
     pub bytes_unpacked: u64,
     /// Size of the archive file.
     pub bytes_packed: u64,
@@ -671,6 +711,8 @@ pub struct ArchiveInfo {
     pub blocks: u32,
     /// Of Furl's own archives, like the level.
     pub format_version: u32,
+    /// Which Furl has written it, or its latest version: "1.6.0". Empty for all up to 1.5, which did not say so.
+    pub program: String,
     pub level: Level,
     pub encrypted: bool,
     /// FILETIME, UTC
@@ -690,6 +732,7 @@ impl Default for ArchiveInfo {
             can_change: true,
             has_checksums: true,
             damaged: false,
+            flaw: String::new(),
             bytes_unpacked: 0,
             bytes_packed: 0,
             bytes_deduplicated: 0,
@@ -698,6 +741,7 @@ impl Default for ArchiveInfo {
             folders: 0,
             blocks: 0,
             format_version: 0,
+            program: String::new(),
             level: Level::Balanced,
             encrypted: false,
             created: 0,
@@ -730,7 +774,7 @@ pub struct ExtractOptions<'a> {
     pub threads: u32,
     /// Asked once per existing file, never concurrently: before anything is written, and in the middle of the work about files that others have made meanwhile. None = replace.
     pub on_conflict: Option<&'a (dyn Fn(&ConflictInfo<'_>) -> Conflict + Sync)>,
-    /// Removed from entry paths, for example the folder being browsed.
+    /// A folder that is cut off the paths, for example the one being browsed. What does not lie in it is left out.
     pub strip_prefix: String,
     pub restore_times: bool,
     pub restore_attributes: bool,
@@ -762,11 +806,11 @@ pub trait Archive: Send + Sync {
         stop: &StopToken,
     ) -> Result<Stats>;
     /// Decodes everything and verifies every checksum without writing files.
-    fn test(&self, progress: Option<ProgressFn<'_>>, stop: &StopToken) -> Result<Stats>;
-    /// Like `test` with a requested worker count. Zero uses all logical processors.
-    fn test_with_threads(&self, _threads: u32, progress: Option<ProgressFn<'_>>, stop: &StopToken) -> Result<Stats> {
-        self.test(progress, stop)
+    fn test(&self, progress: Option<ProgressFn<'_>>, stop: &StopToken) -> Result<Stats> {
+        self.test_with_threads(0, progress, stop)
     }
+    /// The same with a requested worker count. Zero uses all logical processors.
+    fn test_with_threads(&self, threads: u32, progress: Option<ProgressFn<'_>>, stop: &StopToken) -> Result<Stats>;
     /// Decodes one file into memory, stopping after `limit` bytes. For previews.
     fn read(&self, entry: u32, limit: u64) -> Result<Vec<u8>>;
 }

@@ -6,7 +6,7 @@
 //! adaptive tables, chosen by how trustworthy the guesses are and by what kind of instruction the operand belongs to.
 //!
 //! Written once over the port (see `coder`): the encoder reads the values from the text, the decoder writes them to it.
-use core::arch::x86_64::*;
+use crate::base::simd::*;
 
 use super::bits::*;
 use super::coder::*;
@@ -39,20 +39,129 @@ pub struct Chunk<'a> {
     pub text: *mut u8,
     /// Virtual address of `text[0]`.
     pub address: u32,
-    /// Position of every token in the text, and in the end that of the end of the text.
-    pub start: &'a [u16],
+    pub start: &'a Starts,
+    pub count: usize,
     /// Tokens that follow a jump, return, ... and so are probably jump targets.
-    pub after: &'a [u16],
+    pub after: &'a After,
+    pub after_count: usize,
 }
 pub const MAIN_BEFORE: usize = 8;
 impl Chunk<'_> {
     #[inline(always)]
     fn count(&self) -> u32 {
-        self.start.len() as u32 - 1
+        self.count as u32
     }
     #[inline(always)]
     unsafe fn at(&self, r: &Ref) -> *mut u8 {
         self.text.add(r.text as usize)
+    }
+}
+
+/// So many numbers are looked at in one go, also behind the end of a list.
+const LOOK: usize = 16;
+pub type After = [u16; CHUNK_TOKENS + 1 + LOOK];
+/// Which of sixteen numbers that go up is the first one that is not below `least`. 16: none.
+#[inline(always)]
+unsafe fn first_from(some: *const u16, least: u32) -> usize {
+    let (some, least) = (_mm256_loadu_si256(some.cast()), _mm256_set1_epi16(least as i16));
+    let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi16(_mm256_max_epu16(some, least), some)) as u32;
+    mask.trailing_zeros() as usize / 2
+}
+
+/// Position of every token of a chunk in its text, and in the end that of the end of the text.
+pub struct Starts {
+    at: [u16; CHUNK_TOKENS + 1 + LOOK],
+    /// The last one in every 64 bytes, or before them.
+    last: [u16; CHUNK_BYTES / 64 + 1],
+}
+impl core::ops::Index<usize> for Starts {
+    type Output = u16;
+    #[inline(always)]
+    fn index(&self, i: usize) -> &u16 {
+        &self.at[i]
+    }
+}
+impl Starts {
+    /// Token number i < `CHUNK_TOKENS` begins at `at` < `CHUNK_BYTES`. They come in order.
+    #[inline(always)]
+    pub unsafe fn note(&mut self, i: usize, at: usize) {
+        *self.at.get_unchecked_mut(i) = at as u16;
+        *self.last.get_unchecked_mut(at / 64) = i as u16;
+    }
+    /// That was all of them, and the last one ends at `size`.
+    pub fn end(&mut self, count: usize, size: usize) {
+        self.at[count] = size as u16;
+        // where a long token goes on nobody has noted anything
+        let mut before = 0;
+        for (k, x) in self.last[..size / 64 + 1].iter_mut().enumerate() {
+            let i = usize::from(*x);
+            if i >= count || usize::from(self.at[i]) / 64 != k {
+                *x = before;
+            }
+            before = *x;
+        }
+    }
+    /// How many tokens begin in front of `place`, which must not lie behind the end of the text.
+    #[inline(always)]
+    unsafe fn before(&self, place: u32) -> u32 {
+        debug_assert!(place as usize <= CHUNK_BYTES);
+        let block = place as usize / 64;
+        let mut i = if block == 0 { 0 } else { *self.last.get_unchecked(block - 1) as usize };
+        loop {
+            let k = first_from(self.at.as_ptr().add(i), place);
+            i += k;
+            if k < LOOK {
+                return i as u32;
+            }
+        }
+    }
+}
+
+/// A short list, searched and changed all at once: how long it is hardly anybody can foretell.
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+struct Sixteen([u16; 16]);
+impl Sixteen {
+    #[inline(always)]
+    fn get(&self) -> __m256i {
+        unsafe { _mm256_load_si256(self.0.as_ptr().cast()) }
+    }
+    #[inline(always)]
+    fn set(&mut self, v: __m256i) {
+        unsafe { _mm256_store_si256(self.0.as_mut_ptr().cast(), v) }
+    }
+    /// All ones for the first `n` of them.
+    #[inline(always)]
+    fn first(n: usize) -> __m256i {
+        static NUMBERS: Sixteen = Sixteen([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        unsafe { _mm256_cmpgt_epi16(_mm256_set1_epi16(n as i16), NUMBERS.get()) }
+    }
+    /// Where x is among the first `n`.
+    #[inline(always)]
+    fn find(&self, x: u32, n: usize) -> Option<usize> {
+        let mask = unsafe {
+            let equal = _mm256_cmpeq_epi16(self.get(), _mm256_set1_epi16(x as i16));
+            _mm256_movemask_epi8(_mm256_and_si256(equal, Self::first(n))) as u32
+        };
+        (mask != 0).then_some(mask.trailing_zeros() as usize / 2)
+    }
+    /// x becomes the first one, those before number i move back by one, and number i is gone.
+    #[inline(always)]
+    fn to_front(&mut self, i: usize, x: u16) {
+        unsafe {
+            let (now, x) = (self.get(), _mm256_set1_epi16(x as i16));
+            let moved = _mm256_alignr_epi8::<14>(now, _mm256_permute2x128_si256::<0x20>(x, now));
+            self.set(_mm256_blendv_epi8(now, moved, Self::first(i + 1)));
+        }
+    }
+    /// Those behind number i move forward by one. What is behind them all does not matter.
+    #[inline(always)]
+    fn remove(&mut self, i: usize) {
+        unsafe {
+            let now = self.get();
+            let moved = _mm256_alignr_epi8::<2>(_mm256_permute2x128_si256::<0x81>(now, now), now);
+            self.set(_mm256_blendv_epi8(moved, now, Self::first(i)));
+        }
     }
 }
 
@@ -819,10 +928,10 @@ const BACK_MAX: usize = 16;
 /// only be reached by a jump, the place that the current piece of code was entered from.
 pub struct JumpField {
     // Forward targets not reached yet, latest use first.
-    waiting: [u16; WAITING_MAX],
-    source: [u16; WAITING_MAX],
+    waiting: Sixteen,
+    source: Sixteen,
     /// Recent backward targets, latest use first.
-    back: [u16; BACK_MAX],
+    back: Sixteen,
     waiting_count: u32,
     back_count: u32,
     origin: u32,
@@ -830,9 +939,9 @@ pub struct JumpField {
 }
 impl JumpField {
     pub fn reset(&mut self) {
-        self.waiting.fill(0);
-        self.source.fill(0);
-        self.back.fill(0);
+        for list in [&mut self.waiting, &mut self.source, &mut self.back] {
+            list.0.fill(0);
+        }
     }
 
     /// `far(ref)` handles a jump that leaves the chunk: its field is an address, coded like that of a call.
@@ -844,7 +953,7 @@ impl JumpField {
         (self.waiting_count, self.back_count) = (0, 0);
         (self.origin, self.origin_at) = (0, 0);
         let count = chunk.count();
-        let after_count = chunk.after.len();
+        let after_count = chunk.after_count;
         let mut after = 0; // first entry of chunk.after behind the current jump
         let (mut past, mut past2) = (0u32, 0u32);
         for r in refs {
@@ -867,11 +976,14 @@ impl JumpField {
             // out of reach of a short one.
             let (mut base, mut base_after) = (from + 1, after);
             if near {
-                while base < count && chunk.start[base as usize] as u32 <= next + 127 {
-                    base += 1;
-                }
-                while base_after < after_count && (chunk.after[base_after] as u32) < base {
-                    base_after += 1;
+                let end = chunk.start[count as usize] as u32;
+                base = base.max(chunk.start.before((next + 128).min(end)));
+                while base_after < after_count {
+                    let k = first_from(chunk.after.as_ptr().add(base_after), base);
+                    base_after = (base_after + k).min(after_count);
+                    if k < LOOK {
+                        break;
+                    }
                 }
             }
 
@@ -881,7 +993,7 @@ impl JumpField {
                 (step, to) = self.plan(chunk, from, next, distance, near, base, base_after);
             }
             let expected =
-                if self.waiting_count != 0 { (1 + bit_width(self.waiting[0] as u32 - from)).min(15) } else { 0 };
+                if self.waiting_count != 0 { (1 + bit_width(self.waiting.0[0] as u32 - from)).min(15) } else { 0 };
             let kinds = past * 6 + past2;
             step.kind = code_mixed(
                 io,
@@ -1015,56 +1127,43 @@ impl JumpField {
     /// Drops the waiting targets that have been reached and notes where the latest of them was entered from.
     #[inline(always)]
     fn arrive(&mut self, token: u32) {
-        let mut kept = 0;
-        for i in 0..(self.waiting_count as usize).min(WAITING_MAX) {
-            let (to, source) = (self.waiting[i], self.source[i]);
-            if to as u32 <= token {
-                if to as u32 >= self.origin_at {
-                    (self.origin_at, self.origin) = (to as u32, source as u32);
-                }
-            } else {
-                self.waiting[kept] = to;
-                self.source[kept] = source;
-                kept += 1;
+        let mut reached = unsafe {
+            let (now, token) = (self.waiting.get(), _mm256_set1_epi16(token as i16));
+            let reached = _mm256_cmpeq_epi16(_mm256_max_epu16(now, token), token);
+            _mm256_movemask_epi8(_mm256_and_si256(reached, Sixteen::first(self.waiting_count as usize))) as u32
+        };
+        // from the last one on, so that the others stay where they are until it is their turn
+        while reached != 0 {
+            let i = reached.ilog2() as usize / 2;
+            reached &= (1 << (2 * i)) - 1;
+            let (to, source) = (self.waiting.0[i] as u32, self.source.0[i] as u32);
+            if to >= self.origin_at {
+                (self.origin_at, self.origin) = (to, source);
             }
+            self.waiting.remove(i);
+            self.source.remove(i);
+            self.waiting_count -= 1;
         }
-        self.waiting_count = kept as u32;
     }
     fn wait_for(&mut self, to: u32, from: u32) {
         let n = self.waiting_count as usize;
-        let mut i = 0;
-        while i < n && self.waiting[i] as u32 != to {
-            i += 1;
-        }
-        let source = if i < n { self.source[i] } else { from as u16 };
-        if i == n && n < WAITING_MAX {
-            self.waiting_count += 1;
-        }
-        i = i.min(WAITING_MAX - 1);
-        while i > 0 {
-            self.waiting[i] = self.waiting[i - 1];
-            self.source[i] = self.source[i - 1];
-            i -= 1;
-        }
-        self.waiting[0] = to as u16;
-        self.source[0] = source;
+        let (i, source) = match self.waiting.find(to, n) {
+            Some(i) => (i, self.source.0[i]),
+            None => {
+                self.waiting_count += (n < WAITING_MAX) as u32;
+                (n.min(WAITING_MAX - 1), from as u16)
+            }
+        };
+        self.waiting.to_front(i, to as u16);
+        self.source.to_front(i, source);
     }
     fn remember(&mut self, to: u32) {
-        if self.back_count < BACK_MAX as u32 {
-            self.back_count += 1;
-        }
-        for i in (1..self.back_count as usize).rev() {
-            self.back[i] = self.back[i - 1];
-        }
-        self.back[0] = to as u16;
+        self.back_count += (self.back_count < BACK_MAX as u32) as u32;
+        self.back.to_front(self.back_count as usize - 1, to as u16);
     }
     fn again(&mut self, i: usize) {
         let i = i % BACK_MAX;
-        let to = self.back[i];
-        for i in (1..=i).rev() {
-            self.back[i] = self.back[i - 1];
-        }
-        self.back[0] = to;
+        self.back.to_front(i, self.back.0[i]);
     }
 
     /// Encoder: how to describe a jump, and the token that it leads to.
@@ -1081,31 +1180,31 @@ impl JumpField {
         if target < 0 || target > chunk.start[chunk.count() as usize] as i64 {
             return (out, 0);
         }
-        let Ok(to) = chunk.start.binary_search(&(target as u16)) else { return (out, 0) };
-        let to = to as u32;
+        let to = unsafe { chunk.start.before(target as u32) };
+        if chunk.start[to as usize] as i64 != target {
+            return (out, 0);
+        }
         if to > from {
-            for i in 0..self.waiting_count {
-                if self.waiting[i as usize] as u32 == to {
-                    return (if i < 2 { step(WAITING0 + i, 0) } else { step(WAITING2, i - 2) }, to);
-                }
+            if let Some(i) = self.waiting.find(to, self.waiting_count as usize) {
+                let i = i as u32;
+                return (if i < 2 { step(WAITING0 + i, 0) } else { step(WAITING2, i - 2) }, to);
             }
-            for n in 0..18 {
-                let Some(&after) = chunk.after.get(base_after + n as usize) else { break };
-                if (after as u32) < to {
-                    continue;
-                }
-                if after as u32 > to {
-                    break;
-                }
+            // one of the next eighteen?
+            const MOST: usize = 18;
+            let there = chunk.after_count - base_after;
+            let mut n = unsafe { first_from(chunk.after.as_ptr().add(base_after), to) };
+            while (LOOK..MOST.min(there)).contains(&n) && (chunk.after[base_after + n] as u32) < to {
+                n += 1;
+            }
+            if n < MOST.min(there) && chunk.after[base_after + n] as u32 == to {
+                let n = n as u32;
                 return (if n < 2 { step(AFTER0 + n, 0) } else { step(AFTER2, n - 2) }, to);
             }
             let n = to.wrapping_sub(base);
             return (if n < 16 { step(AHEAD, n) } else { step(AHEAD_FAR, n.wrapping_sub(16)) }, to);
         }
-        for i in 0..self.back_count {
-            if self.back[i as usize] as u32 == to {
-                return (step(BACK_AGAIN, i), to);
-            }
+        if let Some(i) = self.back.find(to, self.back_count as usize) {
+            return (step(BACK_AGAIN, i as u32), to);
         }
         if to > self.origin && to - self.origin <= 16 {
             return (step(RETURN, to - self.origin - 1), to);
@@ -1119,8 +1218,11 @@ impl JumpField {
     #[inline(always)]
     fn resolve(&self, chunk: &Chunk, from: u32, step: Step, base: u32, base_after: usize) -> u32 {
         let count = chunk.count();
-        let after = |n: u32| chunk.after.get(base_after + n as usize).map_or(count, |&x| x as u32);
-        let waiting = |i: u32| if i < self.waiting_count { self.waiting[i as usize] as u32 } else { count };
+        let after = |n: u32| {
+            let i = base_after + n as usize;
+            if i < chunk.after_count { chunk.after[i] as u32 } else { count }
+        };
+        let waiting = |i: u32| if i < self.waiting_count { self.waiting.0[i as usize] as u32 } else { count };
         match step.kind {
             WAITING0 => waiting(0),
             WAITING1 => waiting(1),
@@ -1130,7 +1232,7 @@ impl JumpField {
             AFTER2 => after(step.value + 2),
             AHEAD => base + step.value,
             AHEAD_FAR => base + 16 + step.value,
-            BACK_AGAIN => self.back[step.value as usize % BACK_MAX] as u32,
+            BACK_AGAIN => self.back.0[step.value as usize % BACK_MAX] as u32,
             RETURN => self.origin + 1 + step.value,
             BACK => from - step.value.min(from),
             BACK_FAR => from - (step.value + 16).min(from),

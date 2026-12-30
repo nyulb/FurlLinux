@@ -11,7 +11,7 @@ What is in there comes from this repository or is made up, so that nobody else h
 was: prose, source code, UTF-16, tables, machine code, sounds and pictures of all shapes, dense and random data, streams of DEFLATE,
 copies within a group and from earlier ones.
 """
-import gzip, io, math, os, random, shutil, struct, subprocess, sys, tempfile, zipfile, zlib
+import base64, gzip, io, math, os, random, shutil, struct, subprocess, sys, tempfile, zipfile, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
@@ -52,15 +52,21 @@ def png(w, h, dots):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + b"".join(chunk(b"IDAT", p) for p in parts) + chunk(b"IEND", b"")
 
 
+def chain(n):
+    """Letters of no alphabet that depend on the two before: sorting is best for them, if they are alone."""
+    letters, out = [0x81, 0x92, 0xa3, 0xb4, 0xc5, 0xd6, 0x07, 0x18], bytearray(b"\x81\x92")
+    while len(out) < n:
+        likely = (out[-1] * 5 + out[-2] * 3) % 8
+        out.append(letters[(likely + R.randrange(2)) % 8 if R.random() < 0.98 else R.randrange(8)])
+    return bytes(out)
+
+
 def contents(program):
     docs = [read("docs/" + n) for n in ("DESIGN.md", "FORMAT.md", "RESEARCH.md")]
     code = [read("crates/furl-engine/src/" + n) for n in ("codec/lz/optimal.rs", "codec/bwt/inverse.rs", "archive/index.rs", "codec/text/words.rs", "codec/exe/code.rs")]
-    # numbers in columns, and letters of no alphabet that depend on the two before: LZ is best for the first, sorting for the second, if it is alone
+    # numbers in columns: LZ is best for them
     columns = b"".join(struct.pack("<IIHHf", i, 1000 + i * 7 + R.randrange(5), R.randrange(300), 7, i * 0.25) for i in range(4000))
-    letters, chain = [0x81, 0x92, 0xa3, 0xb4, 0xc5, 0xd6, 0x07, 0x18], bytearray(b"\x81\x92")
-    while len(chain) < 300_000:
-        likely = (chain[-1] * 5 + chain[-2] * 3) % 8
-        chain.append(letters[(likely + R.randrange(2)) % 8 if R.random() < 0.98 else R.randrange(8)])
+    letters = chain(300_000)
     z = io.BytesIO()
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as f:
         for i, b in enumerate(docs[:2] + code[:2]):
@@ -70,7 +76,7 @@ def contents(program):
         "docs/design.md": docs[0], "docs/format.md": docs[1], "docs/research.md": docs[2],
         "docs/wide.txt": docs[1].decode().encode("utf-16"),
         **{f"source/{i}.rs": b for i, b in enumerate(code)}, "source/again.rs": code[0][:30000] + code[1] + code[0][30000:],
-        "columns.dat": columns, "table/chain.dat": bytes(chain), "program.exe": program, "program 2.exe": program[:30000] + program[31000:],
+        "columns.dat": columns, "table/chain.dat": letters, "program.exe": program, "program 2.exe": program[:30000] + program[31000:],
         "sound/stereo.wav": sound(9000, 2, 2), "sound/mono.wav": sound(9000, 2, 1), "sound/byte.wav": sound(18000, 1, 1),
         "sound/big.aiff": sound(9000, 2, 2, True), "picture.bmp": dots, "grey.raw": picture(300, 120, 1), "deep.tif": picture(120, 80, 4),
         "dense.bin": bytes(b if R.randrange(10) else b & 0xf0 for b in R.randbytes(18000)), "random.bin": R.randbytes(9000),
@@ -107,6 +113,51 @@ def newer():
         "photos/parts.jpg": photo(320, 240, 3, quality=85, restart_marker_blocks=20),
         "sound/24.wav": wave(10000, 24, 2), "sound/float.wav": wave(10000, 32, 2), "sound/was 16.wav": wave(10000, 16, 1),
         "ids.bin": b"".join(ids + [R.choice(ids) for _ in range(6000)]),
+    }
+
+
+def track(n):
+    """Somebody's way as a GPS receiver writes it down: time, position, height. Rows of 28 bytes."""
+    out, now = bytearray(), [1_700_000_000_000, 481_000_000, 115_000_000, 5200]
+    for _ in range(n):
+        now = [x + least + R.randrange(most) for x, (least, most) in zip(now, ((995, 11), (-300, 601), (-300, 601), (-3, 7)))]
+        out += struct.pack("<qddf", now[0], now[1] / 1e7, now[2] / 1e7, now[3] / 10)
+    return bytes(out)
+
+
+def arm(n):
+    """Something like a program for ARM64: hardly any instruction but those that every compiler uses, and one in fifteen calls a function."""
+    functions = [R.randrange(n) for _ in range(60)]
+    usual = [0xF94003E0, 0xB9400FE8, 0x910003FD, 0xA9BF7BFD, 0xD65F03C0, 0xAA0003F3, 0x52800020, 0x34000040, 0xF9000BF3, 0xEB08013F, 0x54000060, 0x8B080129]
+    out = bytearray()
+    for i in range(n):
+        if R.randrange(15) == 0:
+            word = 0x94000000 | (R.choice(functions) - i) & 0x3FFFFFF
+        elif R.randrange(20) == 0:
+            word = 0x90000000 | R.randrange(4) << 29 | R.randrange(64) << 5 | R.randrange(9)
+        else:
+            word = R.choice(usual) ^ R.randrange(8) << 5 ^ R.randrange(4) << 10
+        out += struct.pack("<I", word)
+    return bytes(out)
+
+
+def newest(program):
+    """What Furl packs in ways of its own since 1.6.0: pictures of GIF files, bytes that stand as letters, tables, programs for ARM64, and text and programs for Ultra."""
+    from PIL import Image
+
+    dots = bytes(int(100 + 60 * math.sin(x * 0.03) + 50 * math.cos(y * 0.05) + R.randrange(2)) & 0xF8 for y in range(200) for x in range(260))
+    gif = io.BytesIO()
+    Image.frombytes("L", (260, 200), dots).save(gif, "GIF")
+    fields = "".join(f'{{"id": {i}, "user": "name{R.randrange(300)}", "score": {R.randrange(100000)}, "active": {str(R.randrange(3) == 0).lower()}}},\n' for i in range(4000))
+    z = io.BytesIO()
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as f:
+        f.writestr(zipfile.ZipInfo("notes.txt", (2026, 1, 1, 0, 0, 0)), read("docs/SAFETY.md"), zipfile.ZIP_DEFLATED, 6)
+    parts = [png(160, 120, picture(160, 120, 3)), gif.getvalue(), z.getvalue()]
+    mail = b"".join(b"--next\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.encodebytes(p).replace(b"\n", b"\r\n") for p in parts)
+    return {
+        "a picture.gif": gif.getvalue(), "a picture.png": png(300, 200, picture(300, 200, 3)), "mail.eml": mail, "hex.txt": R.randbytes(9000).hex().encode(),
+        "track.bin": track(10_000), "chain.dat": chain(70_000), "program.so": arm(40_000), "program.dll": program, "fields.json": fields.encode(), "guide.md": read("docs/HOW-IT-WORKS.md"),
+        "photo.jpg": newer()["photos/usual.jpg"], "sound.wav": sound(9000, 2, 2), "random.bin": R.randbytes(9000),
     }
 
 
@@ -150,6 +201,21 @@ def notes(furl, archive, desk, level):
     sys.exit("none of these is what the notes begin with")
 
 
+def mixed_up(furl, archive, desk, level):
+    """Two versions of two folders that are both called "jobs". Each had an "item", with the same size and date. When the first of them had gone, Furl up to 1.5.6 gave its contents to the other one: "jobs/item"
+    of the second version is "alpha", and that file was "bravo"."""
+    def keep():
+        for folder, _, files in os.walk(desk, topdown=False):
+            for path in [*(os.path.join(folder, x) for x in files), folder]:
+                os.utime(path, (1_577_836_800, 1_577_836_800))  # 2020
+        subprocess.run([furl, "s", "-" + level, "-q", archive, "A/jobs", "B/jobs", "other"], check=True, cwd=desk)
+
+    write(desk, {"A/jobs/item": b"alpha", "B/jobs/item": b"bravo", "other": b"other"})
+    keep()
+    os.remove(os.path.join(desk, "A", "jobs", "item"))
+    keep()
+
+
 def main():
     programs, wanted = sys.argv[1], sys.argv[2:]
     with tempfile.TemporaryDirectory(prefix="furl-released-") as work:
@@ -171,11 +237,15 @@ def main():
         new = os.path.join(work, "new")
         if not wanted or "1.5.0" in wanted:
             write(new, newer())
+        latest = os.path.join(work, "newest")
+        if not wanted or "1.6.0" in wanted:
+            write(latest, newest(program))
         for version, levels, folder, more in (
             ("1.0.0", "13", small, []), ("1.3.1", "23", large, []), ("1.4.1", "123", small, []), ("1.4.1", "2", large, []),
             ("1.0.0", "3", os.path.join(small, "table"), []), ("1.4.1", "0", os.path.join(small, "packed"), []), ("1.4.1", "3", os.path.join(small, "source"), ["-p", "secret"]),
             ("1.5.0", "123", small, []), ("1.5.0", "123", new, []), ("1.5.0", "2", large, []), ("1.5.0", "2", "versions", []), ("1.5.0", "3", "versions", ["-p", "secret"]),
-            ("1.5.2", "2", "notes", []),
+            ("1.5.2", "2", "notes", []), ("1.5.6", "2", "mixed-up", []),
+            ("1.6.0", "1234", latest, []), ("1.6.0", "24", latest, ["-p", "secret"]), ("1.6.0", "2", "versions", []), ("1.6.0", "4", "versions", ["-p", "secret"]),
         ):
             if wanted and version not in wanted:
                 continue
@@ -187,6 +257,8 @@ def main():
                     versions(furl, to, os.path.join(work, "desk"), level, more)
                 elif folder == "notes":
                     notes(furl, to, os.path.join(work, "desk"), level)
+                elif folder == "mixed-up":
+                    mixed_up(furl, to, os.path.join(work, "jobs"), level)
                 else:
                     subprocess.run([furl, "a", "-" + level, "-q", *more, to, "."], check=True, cwd=folder)
                 shutil.copyfile(to, os.path.join(HERE, name))

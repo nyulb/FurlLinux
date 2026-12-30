@@ -30,12 +30,8 @@ impl Cipher {
     fn bytes_of(context: &[u64]) -> Vec<u8> {
         context.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
-    /// `out` takes `OVERHEAD` bytes more than `data`. `context` is authenticated along with the data.
-    pub fn seal(&self, data: &[u8], context: u64, out: &mut [u8]) -> Res {
-        self.seal_in(data, &[context], out)
-    }
-    /// The same with a longer context. No two of different length are ever the same.
-    pub fn seal_in(&self, data: &[u8], context: &[u64], out: &mut [u8]) -> Res {
+    /// `out` takes `OVERHEAD` bytes more than `data`. `context` is authenticated along with the data. No two of different length are ever the same.
+    pub fn seal(&self, data: &[u8], context: &[u64], out: &mut [u8]) -> Res {
         assert_eq!(out.len(), data.len() + Self::OVERHEAD);
         let (nonce, rest) = out.split_first_chunk_mut::<{ Self::NONCE }>().unwrap();
         let (coded, tag) = rest.split_last_chunk_mut::<{ Self::TAG }>().unwrap();
@@ -44,11 +40,7 @@ impl Cipher {
     }
     /// `out` takes `OVERHEAD` bytes less than `data`. False when the data was changed or the password is wrong.
     #[must_use]
-    pub fn open(&self, data: &[u8], context: u64, out: &mut [u8]) -> bool {
-        self.open_in(data, &[context], out)
-    }
-    #[must_use]
-    pub fn open_in(&self, data: &[u8], context: &[u64], out: &mut [u8]) -> bool {
+    pub fn open(&self, data: &[u8], context: &[u64], out: &mut [u8]) -> bool {
         if data.len() < Self::OVERHEAD {
             return false;
         }
@@ -124,13 +116,13 @@ mod tests {
         let c = Cipher::new("Geheim ü", &salt, 1000).unwrap();
         let data: Vec<u8> = (0..1000u32).map(|i| (i * 7) as u8).collect();
         let mut sealed = vec![0; data.len() + Cipher::OVERHEAD];
-        c.seal(&data, 5, &mut sealed).unwrap();
+        c.seal(&data, &[5], &mut sealed).unwrap();
         let mut out = vec![0; data.len()];
-        assert!(c.open(&sealed, 5, &mut out) && out == data);
-        assert!(!c.open(&sealed, 6, &mut out) && !c.open_in(&sealed, &[5, 0], &mut out));
-        assert!(!Cipher::new("Geheim", &salt, 1000).unwrap().open(&sealed, 5, &mut out));
+        assert!(c.open(&sealed, &[5], &mut out) && out == data);
+        assert!(!c.open(&sealed, &[6], &mut out) && !c.open(&sealed, &[5, 0], &mut out));
+        assert!(!Cipher::new("Geheim", &salt, 1000).unwrap().open(&sealed, &[5], &mut out));
         sealed[500] ^= 1;
-        assert!(!c.open(&sealed, 5, &mut out));
-        assert!(!c.open(&sealed[..20], 5, &mut []));
+        assert!(!c.open(&sealed, &[5], &mut out));
+        assert!(!c.open(&sealed[..20], &[5], &mut []));
     }
 }

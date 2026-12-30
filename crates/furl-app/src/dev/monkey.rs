@@ -16,6 +16,7 @@ use super::say;
 use super::stage::{Setup, Stage};
 use crate::base::geom::*;
 use crate::base::paths::native;
+use crate::base::words::Language;
 use crate::ui::list::List;
 use crate::ui::widget::*;
 use crate::update::Stage as Step;
@@ -384,6 +385,7 @@ fn one(seed: u64) -> std::thread::Result<()> {
         dark: dice.percent(50),
         contrast: dice.percent(10),
         compact: dice.percent(33),
+        language: *dice.pick(&Language::ALL),
         scale: *dice.pick(&[1.0, 1.25, 1.5, 2.0]),
         size: *dice.pick(&[size(1080.0, 720.0), size(760.0, 520.0), size(2000.0, 1200.0)]),
         software: false,

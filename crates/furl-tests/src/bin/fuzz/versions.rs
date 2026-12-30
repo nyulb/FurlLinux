@@ -6,11 +6,12 @@ use std::panic;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use furl_engine::archive::container::Container;
+use furl_engine::archive::container::{Container, HEADER_SIZE, SIGNATURE};
 use furl_engine::archive::group::pack_small;
 use furl_engine::archive::index::{Index, LATEST_VERSION};
-use furl_engine::archive::ledger::{Book, PAGE, Sheet};
+use furl_engine::archive::ledger::{Book, Ledger, PAGE, Sheet};
 use furl_engine::archive::older::{Prints, write_prints};
+use furl_engine::base::bytes::ByteReader;
 use furl_engine::base::hash::hash_leaf;
 use furl_engine::base::memory;
 use furl_engine::*;
@@ -31,10 +32,45 @@ fn list_of(a: &dyn Archive) -> Vec<(String, u64, u64)> {
 }
 fn versions_in(archive: &Path) -> Result<Known> {
     let a = open_with(archive, "")?;
-    a.check()?;
+    let is_flawed = !a.info().flaw.is_empty();
+    // a test of all of it only says that then, and whoever says it needs a reason
+    if !is_flawed || broken_page(archive).is_none() {
+        a.check()?;
+    }
     let numbers: Vec<u32> = a.info().versions.iter().map(|v| v.number).collect();
     drop(a);
-    numbers.into_iter().map(|n| Ok((n, list_of(&*open_version(archive, "", n, &StopToken::new())?)))).collect()
+    let look = |n| {
+        let a = open_version(archive, "", n, &StopToken::new())?;
+        if is_flawed {
+            a.check()?;
+        }
+        Ok((n, list_of(&*a)))
+    };
+    numbers.into_iter().map(look).collect()
+}
+/// Of a page that was begun and is not right: whether it still says that it is the one after the other. None if there is no such page. An archive of version 4 has zeros until its second version is written, and if there is
+/// nothing behind the first one, that has not been begun.
+fn broken_page(archive: &Path) -> Option<bool> {
+    const COPY: usize = PAGE - HEADER_SIZE;
+    let file = fs::read(archive).unwrap_or_default();
+    let (one, two) = (file.get(PAGE..2 * PAGE)?, file.get(2 * PAGE..3 * PAGE)?);
+    let count = |page: &[u8]| u64::from_le_bytes(page[8..16].try_into().unwrap());
+    let is_empty = |bytes: &[u8]| bytes.iter().all(|&b| b == 0);
+    // the fifth number on a page says where the next data goes
+    let ends_there = |page: &[u8]| {
+        let mut numbers = ByteReader::new(&page[20..COPY]);
+        (0..4).for_each(|_| _ = numbers.number());
+        file.len() as u64 <= numbers.number()
+    };
+    [(one, two), (two, one)].into_iter().find_map(|(page, other)| {
+        let is_right = page[..8] == hash_leaf(&page[8..], 0).to_le_bytes();
+        let is_unused = is_empty(page) && is_empty(&other[COPY..]) && count(other) == 1 && ends_there(other);
+        (!is_right && !is_unused).then(|| count(page) == count(other).wrapping_add(1))
+    })
+}
+/// Whether it says that there was something newer.
+fn is_flawed(archive: &Path) -> bool {
+    open_with(archive, "").is_ok_and(|a| !a.info().flaw.is_empty())
 }
 
 /// A folder that changes, and its archive.
@@ -123,7 +159,26 @@ fn check_versions(archive: &Path) -> Option<Known> {
     there.ok()
 }
 
-/// A disk after a power failure: what was flushed is there, and of the rest some sectors are, others not.
+/// Turns an archive into one of those that Furl 1.5 has made: their header is written once more by whoever changes them, and there is no copy of it, nor a page that says that nobody has written there so far. What is in it
+/// stays as it is.
+fn as_an_older_one(file: &mut [u8]) {
+    file[7] = 4;
+    file[9..12].fill(0); // it did not say which Furl it was
+    let check = hash_leaf(&file[..HEADER_SIZE - 8], 0);
+    file[HEADER_SIZE - 8..HEADER_SIZE].copy_from_slice(&check.to_le_bytes());
+    for page in file[PAGE..3 * PAGE].chunks_mut(PAGE) {
+        if page[..8] == hash_leaf(&page[8..], 0).to_le_bytes() {
+            if page[8..16] == [0; 8] {
+                page.fill(0);
+                continue;
+            }
+            page[PAGE - HEADER_SIZE..].fill(0);
+            let check = hash_leaf(&page[8..], 0);
+            page[..8].copy_from_slice(&check.to_le_bytes());
+        }
+    }
+}
+/// A disk after a power failure: what was flushed is there, and of the rest some sectors are, others not. Of one that was being written, a part may be there, and something else instead of the rest.
 fn after_a_failure(file: &[u8], ops: &[Op], until: usize, rng: &mut Rng) -> Vec<u8> {
     let sure = ops[..until].iter().rposition(|op| matches!(op, Op::Flush)).unwrap_or(0);
     let mut out = file.to_vec();
@@ -134,6 +189,7 @@ fn after_a_failure(file: &[u8], ops: &[Op], until: usize, rng: &mut Rng) -> Vec<
         out[at..at + data.len()].copy_from_slice(data);
     };
     let whole = rng.one_in(4); // or it comes at the end of a write
+    let rubbish = rng.one_in(4); // or nothing of what was being written is as it should be
     for (i, op) in ops[..until].iter().enumerate() {
         let (sure, much) = (i < sure || whole, rng.below(4));
         match op {
@@ -145,8 +201,15 @@ fn after_a_failure(file: &[u8], ops: &[Op], until: usize, rng: &mut Rng) -> Vec<
                 let (mut at, mut data) = (*at as usize, &data[..]);
                 while !data.is_empty() {
                     let n = data.len().min(512 - at % 512);
-                    if rng.below(4) >= much {
+                    if !rubbish && rng.below(4) >= much {
                         put(&mut out, at, &data[..n]);
+                    } else if rubbish || rng.one_in(2) {
+                        let there = rng.below(n + 1);
+                        put(&mut out, at, &data[..there]);
+                        if rubbish || rng.one_in(2) {
+                            let rest: Vec<u8> = (there..n).map(|_| rng.number() as u8).collect();
+                            put(&mut out, at + there, &rest);
+                        }
                     }
                     (at, data) = (at + n, &data[n..]);
                 }
@@ -173,12 +236,18 @@ pub fn power(desk: &Desk, rng: &mut Rng) {
             if is_over(start) {
                 return print_tally();
             }
-            let file = fs::read(&diary.archive).unwrap();
+            let mut file = fs::read(&diary.archive).unwrap();
+            let older = rng.one_in(2);
+            if older {
+                as_an_older_one(&mut file);
+                fs::write(&diary.archive, &file).unwrap();
+            }
             let gone = diary.next(&known);
             faults::record();
             let r = diary.go_on(&gone);
             let ops = faults::recorded();
             let what = if gone.is_empty() { "another version".into() } else { format!("versions {gone:?} go") };
+            let what = if older { format!("{what} of an older archive") } else { what };
             begin_story(&format!("{before}; round {round}, step {step}, {what}"));
             if !check(r.is_ok(), format!("fails: {}", full(&r))) {
                 return;
@@ -189,19 +258,28 @@ pub fn power(desk: &Desk, rng: &mut Rng) {
             let Some(after) = check_versions(&diary.archive) else { return };
             check(gone.is_empty() == (after.len() > known.len()), "it has not happened");
             for _ in 0..if options().quick { 12 } else { 60 } {
-                let until = rng.below(ops.len() + 1);
+                // most of what has to be in order happens at the end
+                let last = if rng.one_in(2) { ops.len() } else { ops.len().min(10) };
+                let until = ops.len() - rng.below(last + 1);
                 fs::write(&diary.archive, after_a_failure(&file, &ops, until, rng)).unwrap();
                 begin_story(&format!(
                     "{before}; round {round}, step {step}, {what}; the power fails after {until} of {}",
                     ops.len()
                 ));
+                let flawed = is_flawed(&diary.archive);
+                // Whoever adds a version always hears that it is lost. If some are forgotten, the lists go to the front in the end. Then nothing lies behind what the page before knows of, and if the
+                // first sector of the new page has not come to the disk, it looks like the older one. Nothing is lost by that: the versions are the same.
+                let must_be_heard = broken_page(&diary.archive).is_some_and(|says_so| says_so || gone.is_empty());
+                check(flawed || !must_be_heard, "nobody hears that a page is broken");
                 if is_whole(&diary.archive, &known, Some(&after), &gone) && rng.one_in(4) {
-                    // whoever comes next must not be disturbed by what is left of it
+                    // whoever comes next must not be disturbed by what is left of it, but hears of it
                     let r = diary.snapshot();
-                    check(r.as_ref().is_ok_and(|r| r.skipped.is_empty()), format!("the next one fails: {}", full(&r)));
+                    let said = |r: &Stats| r.skipped.len() == usize::from(flawed) && r.stale.is_some() == flawed;
+                    check(r.as_ref().is_ok_and(said), format!("the next one fails: {}", full(&r)));
+                    check(!is_flawed(&diary.archive), "and does not put it right");
                     check_versions(&diary.archive);
                 }
-                count("the power has failed");
+                count(if flawed { "the power has failed at a page" } else { "the power has failed" });
             }
             fs::write(&diary.archive, &now).unwrap();
             known = after;
@@ -364,13 +442,32 @@ impl Parts {
             *x = odd_number(*x, rng);
             note(format!("number {which} of the page is {x}"));
         }
-        let page = ledger.page(None).unwrap_or_else(|_| panic!("no memory for a page"));
+        let mut header: [u8; HEADER_SIZE] = file[..HEADER_SIZE].try_into().unwrap();
+        if sometimes(rng) {
+            let at = SIGNATURE.len() + rng.below(HEADER_SIZE - 8 - SIGNATURE.len());
+            header[at] = rng.number() as u8;
+            let check = hash_leaf(&header[..HEADER_SIZE - 8], 0);
+            header[HEADER_SIZE - 8..].copy_from_slice(&check.to_le_bytes());
+            note("the copy of the header says something else");
+        }
+        let page = ledger.page(&header, None).unwrap_or_else(|_| panic!("no memory for a page"));
         let place = ledger.place() as usize;
-        if rng.one_in(2) {
+        let older = rng.below(6);
+        if older < 4 {
             note("no older page");
             file[PAGE..3 * PAGE].fill(0);
         }
+        if older == 3 {
+            note("but one that says so");
+            let nothing = Ledger::new().page(&header, None).unwrap_or_else(|_| panic!("no memory for a page"));
+            file[3 * PAGE - place..][..PAGE].copy_from_slice(&nothing);
+        }
         file[place..place + PAGE].copy_from_slice(&page);
+        if rng.one_in(4) {
+            note("no header, but a copy");
+            let from = if rng.one_in(2) { 0 } else { rng.below(HEADER_SIZE) };
+            file[from..HEADER_SIZE].iter_mut().for_each(|x| *x = rng.number() as u8);
+        }
     }
     fn spoil(&mut self, rng: &mut Rng) {
         let count = self.index.groups.len();
@@ -422,13 +519,15 @@ impl Parts {
             _ => {
                 let k = rng.below(self.book.versions.len());
                 let v = &mut self.book.versions[k];
-                match rng.below(4) {
+                match rng.below(6) {
                     0 => v.back = odd_number(v.back.into(), rng) as u32,
                     1 => v.about.number = odd_number(v.about.number.into(), rng) as u32,
                     2 => v.about.files = odd_number(v.about.files.into(), rng) as u32,
+                    3 => v.by = odd_number(v.by.into(), rng) as u32,
+                    4 => v.proven = !v.proven,
                     _ => v.about.bytes = odd_number(v.about.bytes, rng),
                 }
-                note(format!("version {k} is {:?}, {} back", v.about, v.back));
+                note(format!("version {k} is {:?}, {} back, by {}, {}", v.about, v.back, v.by, v.proven));
             }
         }
     }
@@ -475,9 +574,11 @@ pub fn run(seconds: f64) {
 fn use_versions(desk: &Desk, file: &[u8], diary: &Diary, rng: &mut Rng, good: bool) {
     fs::write(&desk.archive, file).unwrap();
     begin_case();
-    let numbers: Vec<u32> = match open_with(&desk.archive, "") {
-        Ok(a) => a.info().versions.iter().map(|v| v.number).collect(),
-        Err(_) => Vec::new(),
+    let (numbers, refused): (Vec<u32>, _) = match open_with(&desk.archive, "") {
+        Ok(a) => (a.info().versions.iter().map(|v| v.number).collect(), None),
+        // what is no archive at all cannot keep versions either
+        Err(e) if e.code == Errc::NotAnArchive => (Vec::new(), Some(Errc::InvalidArgument)),
+        Err(e) => (Vec::new(), Some(e.code)),
     };
     for &n in numbers.iter().take(4) {
         note(format!("version {n}"));
@@ -494,7 +595,10 @@ fn use_versions(desk: &Desk, file: &[u8], diary: &Diary, rng: &mut Rng, good: bo
     if rng.one_in(2) {
         note("another version");
         let r = diary.snapshot();
-        judge("snapshot", &r);
+        // what nobody can open, nobody can add to either, for the same reason
+        if r.is_ok() || r.as_ref().err().map(|e| e.code) != refused {
+            judge("snapshot", &r);
+        }
         if r.is_ok() {
             let a = open_with(&desk.archive, "");
             if check(a.is_ok(), "an archive cannot be opened after a successful snapshot") {

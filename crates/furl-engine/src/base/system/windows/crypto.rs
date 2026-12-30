@@ -90,7 +90,8 @@ impl Gcm {
     pub fn seal(&self, nonce: &[u8; 12], context: &[u8], data: &[u8], out: &mut [u8], tag: &mut [u8; 16]) -> Res {
         assert_eq!(data.len(), out.len());
         let info = Self::info(nonce.as_ptr(), tag.as_mut_ptr(), context);
-        let (n, mut done) = (data.len() as u32, 0);
+        // so much at once is more than CNG takes, and half of it must not pass for all
+        let (n, mut done) = (u32::try_from(data.len()).map_err(|_| Fault::NoMemory)?, 0);
         check(unsafe {
             BCryptEncrypt(
                 self.0.key,
@@ -111,7 +112,8 @@ impl Gcm {
     pub fn open(&self, nonce: &[u8; 12], context: &[u8], data: &[u8], out: &mut [u8], tag: &[u8; 16]) -> bool {
         assert_eq!(data.len(), out.len());
         let info = Self::info(nonce.as_ptr(), tag.as_ptr(), context);
-        let (n, mut done) = (data.len() as u32, 0);
+        let Ok(n) = u32::try_from(data.len()) else { return false };
+        let mut done = 0;
         let status = unsafe {
             BCryptDecrypt(
                 self.0.key,

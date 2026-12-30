@@ -4,6 +4,7 @@ use std::rc::{Rc, Weak};
 
 use super::update_sheet::available_text;
 use crate::base::geom::*;
+use crate::base::words;
 use crate::core::app::App;
 use crate::gfx::canvas::Canvas;
 use crate::gfx::icons::Icon;
@@ -79,7 +80,7 @@ impl Widget for CaptionButton {
         Role::Button
     }
     fn label(&self) -> String {
-        self.label.into()
+        words::of(self.label).into()
     }
 }
 
@@ -106,7 +107,7 @@ impl TitleBar {
             base: Base::new(me),
             app: app.clone(),
             back: Button::new("", Icon::Back, Look::Ghost),
-            update: Button::new("Update", Icon::None, Look::Accent),
+            update: Button::new(t!("Update"), Icon::None, Look::Accent),
             settings: Button::new("", Icon::Settings, Look::Ghost),
             minimize: CaptionButton::new(CaptionPart::Minimize, "Minimise"),
             maximize: CaptionButton::new(CaptionPart::Maximize, "Maximise"),
@@ -116,15 +117,10 @@ impl TitleBar {
             text: Cell::default(),
             small: Cell::default(),
         });
-        for (button, tag, label, tip) in [
-            (&bar.back, "back", "Back", "Back  (Esc)"),
-            (&bar.update, "update", "", ""),
-            (&bar.settings, "settings", "Settings", "Settings  (Ctrl+,)"),
-        ] {
+        for (button, tag) in [(&bar.back, "back"), (&bar.update, "update"), (&bar.settings, "settings")] {
             bar.add(button.clone()).set_tag(tag);
-            button.set_label(label);
-            button.set_tooltip(tip);
         }
+        bar.speak();
         bar.back.on_click(when(app, |app: &App| app.go_back()));
         bar.update.on_click(when(app, |app: &App| app.show_update()));
         bar.settings.on_click(when(app, |app: &App| app.show_settings()));
@@ -139,6 +135,14 @@ impl TitleBar {
             button.control.on_click.set(when(app, move |app: &App| app.host().window_command(command)));
         }
         bar
+    }
+    /// In the language that is chosen now.
+    pub fn speak(&self) {
+        for (button, label, keys) in [(&self.back, t!("Back"), "Esc"), (&self.settings, t!("Settings"), "Ctrl+,")] {
+            button.set_label(label);
+            button.set_tooltip(format!("{label}  ({keys})"));
+        }
+        self.update.set_text(t!("Update"));
     }
     /// For a window that only shows one job.
     pub fn set_small(&self) {

@@ -13,3 +13,6 @@ pub fn run_in_background(on: bool) {
         }
     }
 }
+
+/// Every desktop has its own way to say that here, and servers do not sleep.
+pub fn stay_awake(_: bool) {}

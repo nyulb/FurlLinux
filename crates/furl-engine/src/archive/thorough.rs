@@ -1,33 +1,38 @@
 //! The thorough way to pack a group: lanes for text, tables, programs, numbers and the rest run side by side, and each is a
 //! chain of steps in which all threads take part.
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::Arc;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::classify::{CELL, Look, Survey, TrialSpace, try_text};
 use super::direct::encode_dense;
-use super::group::{Owner, RawBytes};
-use super::index::{Block, CODE, Codec, Lane, NARROW, Piece, REPEATS, REVERSED, WORDS};
+use super::group::{Job, Owner, RawBytes};
+use super::index::{Block, Codec, Lane, NARROW, Piece, REPEATS, REVERSED, Repeat, WITH_SIDE, WORDS};
 use super::photos::{Photo, size_of_parts};
 use super::pieces::*;
+use super::repeats::SHORT;
 use crate::Level;
 use crate::base::aside::Aside;
 use crate::base::bytes::ByteWriter;
 use crate::base::capture;
 use crate::base::heap::{self, Roomy};
-use crate::base::memory::Stock;
-use crate::base::pool::Priority;
+use crate::base::memory::{Arena, Lease, Stock};
+use crate::base::pool::{Priority, SomeFree, lock};
 use crate::base::{Apart, Buffer, Res, SLACK, trace};
 use crate::codec::text::words::Dictionary;
 use crate::codec::text::{lzp, wide};
-use crate::codec::{bwt, exe, jpeg, lz, runs, samples};
+use crate::codec::{bwt, columns, foretell, jpeg, lz, mix, runs, samples, weighed};
 
 // How text is divided between sorting and LZ. A sample does not show what a block of several megabytes does for sorting,
 // nor what LZ finds farther away. In prose the first counts more, elsewhere the second.
 const LZ_HANDICAP: f32 = 0.93;
-const LZ_HANDICAP_IN_PROSE: f32 = 1.04;
-/// Pieces have words and phrases in common, which is only saved when they go the same way. So changing the way costs
-/// something, in bytes.
-const CHANGE_OF_WAY: f32 = 25_000.0;
+const LZ_HANDICAP_IN_PROSE: f32 = 1.07;
+/// Samples show less of what sorting makes of a large block than of what mixing does. The more text there is, the more that counts.
+const MIX_HANDICAP: f32 = 1.05;
+const MIX_HANDICAP_ALONE: f32 = 1.03;
+/// What foretelling a program has to save at least against LZ, in percent. It takes many times as long.
+const LEAST_GAIN: usize = 1;
+/// Two ways are close if neither of them takes so many times as much as the other.
+const CLOSE: f32 = 1.04;
 
 const M: usize = 1 << 20;
 struct Tuning {
@@ -41,6 +46,8 @@ struct Tuning {
     // ... and coded in blocks of about this size, the smaller the less there is.
     least_lz_block: usize,
     lz_block: usize,
+    /// How often every thread of a large processor gets one of them, if there is not much.
+    rounds: usize,
     /// Symbols coded in one go, at least; twice as many at most.
     sorted_part: usize,
     // Shortest repeats taken out before sorting.
@@ -51,25 +58,44 @@ struct Tuning {
     index: lz::Effort,
     /// So many neighbouring bytes of a kind that is neither text nor table are coded in the same way.
     together: u64,
-    /// How much of a piece of text is tried in different ways, and from how many places that comes. If it is one, that is the middle.
+    /// How much of a piece of text is tried in different ways, and from how many places that comes. If it is one, that is the middle. If two ways are close to each other
+    /// then, so much is tried once more.
     text_trial: usize,
     trial_parts: usize,
+    close_trial: usize,
+    /// Whether there is time to foretell text by many contexts, and programs bit by bit, and to weigh opinions behind the sort.
+    mixes: bool,
+    /// Pieces have words and phrases in common, which is only saved when they go the same way. So changing the way costs something, in bytes.
+    change_of_way: f32,
 }
 const MAXIMUM: Tuning = Tuning {
     text_block: 16 * M,
-    table_block: 4 * M,
+    table_block: 16 * M,
     text_piece: 2 * M,
     code_piece: M,
-    least_lz_block: 4 * M,
+    least_lz_block: 2 * M,
     lz_block: 4 * M,
+    rounds: 1,
     sorted_part: M,
     text_repeat: 192,
     table_repeat: 64,
     search: lz::Effort::Thorough,
     index: lz::Effort::Thorough,
     together: 4 * M as u64,
-    text_trial: M / 2,
+    text_trial: M / 8,
     trial_parts: 16,
+    close_trial: M / 2,
+    mixes: false,
+    change_of_way: 35_000.0,
+};
+/// It takes a multiple of the time to foretell what comes next with many contexts, for whoever unpacks it as well. Little is left for LZ then, so its search
+/// over the whole stream need not be the closest. And that way is so far ahead for most text that half a sample shows it.
+const ULTRA: Tuning = Tuning {
+    mixes: true,
+    index: lz::Effort::Normal,
+    text_trial: MAXIMUM.text_trial / 2,
+    close_trial: MAXIMUM.close_trial / 2,
+    ..MAXIMUM
 };
 /// For the standard level, when time is not what counts most.
 const STANDARD: Tuning = Tuning {
@@ -79,14 +105,18 @@ const STANDARD: Tuning = Tuning {
     code_piece: M,
     least_lz_block: M,
     lz_block: 2 * M,
+    rounds: 2,
     sorted_part: M / 2,
     text_repeat: 192,
     table_repeat: 64,
     search: lz::Effort::Normal,
     index: lz::Effort::Normal,
     together: 4 * M as u64,
-    text_trial: 128 * 1024,
+    text_trial: M / 16,
     trial_parts: 1,
+    close_trial: 0,
+    mixes: false,
+    change_of_way: 25_000.0,
 };
 
 /// For values that come again all over the group, if there is nothing else to be found: then a quick search will do.
@@ -97,6 +127,9 @@ const SCATTERED: Tuning =
 /// The settings are those that lose least for the time they save.
 const MUCH: Tuning =
     Tuning { least_lz_block: M, lz_block: M, index: lz::Effort::Quick, together: 16 * M as u64, ..STANDARD };
+
+/// So little text goes all ways. For up to 128 KB the shortest one is known no later than a sample would tell which one that may be, and up to this limit nearly as soon.
+const LITTLE: u64 = 2 << 20;
 
 /// What becomes of `now`, when a quarter of the data had `less`, if there is 2^(more / 16) times as much of it: the same factor again for
 /// every four times as much. Square roots are exact, unlike powers, so that all machines come to the same result.
@@ -114,10 +147,26 @@ fn follow_trend(now: f32, less: f32, more: u32) -> f32 {
     x
 }
 
-#[derive(Default)]
-struct FilterSpace {
-    filter: exe::Encoder,
-    main: Buffer<u8>,
+/// What LZ and mixing are multiplied with to compare them: `all` is the text that there is, `size` what of it is judged. LZ finds more than a sample shows because it sees all of the text.
+/// If that is sixteen times as much or more, it gets all of its bonus, and none if there is nothing else.
+fn against_mix(all: usize, size: usize) -> (f32, f32) {
+    let log = |n: usize| lz::log2_16(n.min(u32::MAX as usize) as u32);
+    let more = log(all).saturating_sub(log(size)).min(64) as f32 / 64.0;
+    (1.0 - (1.0 - LZ_HANDICAP) * more, MIX_HANDICAP_ALONE + (MIX_HANDICAP - MIX_HANDICAP_ALONE) * more)
+}
+
+/// Whether it is open which way a text goes, because another one is close to the best.
+fn is_open(&[sorted, matched, mixed]: &Prices, look: Look) -> bool {
+    let mixed = mixed * MIX_HANDICAP;
+    let best = sorted.min(mixed);
+    // what LZ is worth depends on where the others go
+    let (least, most) = match look {
+        Look::Prose => (LZ_HANDICAP_IN_PROSE, LZ_HANDICAP_IN_PROSE),
+        _ => (LZ_HANDICAP, 1.0),
+    };
+    let (least, most) = (matched * least, matched * most);
+    let others_are_close = sorted.max(mixed) < best * CLOSE && best < most * CLOSE;
+    others_are_close || least < best * CLOSE && best < most * CLOSE
 }
 
 /// Brings the bytes of a piece.
@@ -126,6 +175,10 @@ type Bring<'a> = &'a (dyn Fn(&mut Work) + Sync);
 struct Coder<'a> {
     p: &'a Pieces<'a>,
     t: &'static Tuning,
+    // Those of the pieces, unless it is still open what becomes of the blocks.
+    job: &'a Job<'a>,
+    sequence: &'a Sequence<'a>,
+    late: &'a Mutex<Vec<Repeat>>,
     /// Whether the group's memory may be overwritten.
     scratch: bool,
     /// For pieces that do not lie in the group's memory.
@@ -134,12 +187,12 @@ struct Coder<'a> {
     // Working memory, shared by all lanes.
     sort_space: Stock<bwt::Workspace>,
     run_space: Stock<runs::Workspace>,
+    weigh_space: Stock<weighed::Workspace>,
     repeat_space: Stock<lzp::Workspace>,
     lz_space: Stock<lz::Workspace>,
-    trial_space: Stock<TrialSpace>,
     samples_space: Stock<samples::Workspace>,
     buffers: Stock<Buffer<u8>>,
-    filter_space: Stock<FilterSpace>,
+    filters: Stock<Filter>,
 }
 
 /// Neighbouring pieces that are sorted together.
@@ -151,12 +204,19 @@ struct SortJob {
     part: usize,
 }
 
-/// What a piece of text takes, sorted or with LZ.
-#[derive(Clone, Copy, Default)]
-struct Price {
-    sorted: f32,
-    matched: f32,
+/// What becomes of a piece of text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+enum Way {
+    Sorted,
+    Matched,
+    Mixed,
 }
+impl Way {
+    const ALL: [Way; 3] = [Way::Sorted, Way::Matched, Way::Mixed];
+}
+/// What it takes each way.
+type Prices = [f32; 3];
 
 #[derive(Default)]
 struct Binaries {
@@ -172,16 +232,19 @@ impl<'a> Coder<'a> {
         Self {
             p,
             t,
+            job: &p.job,
+            sequence: p.sequence,
+            late: &p.late,
             scratch,
             bring,
             sort_space: Stock::new(),
             run_space: Stock::new(),
+            weigh_space: Stock::new(),
             repeat_space: Stock::new(),
             lz_space: Stock::new(),
-            trial_space: Stock::new(),
             samples_space: Stock::new(),
             buffers: Stock::new(),
-            filter_space: Stock::new(),
+            filters: Stock::new(),
         }
     }
 
@@ -255,8 +318,8 @@ impl<'a> Coder<'a> {
         self.repeat_space.expect(works.len());
         self.buffers.expect(works.len());
         let shortest = if lane == Lane::Table { self.t.table_repeat } else { self.t.text_repeat };
-        self.p.job.pool.each_of(works, Priority::Urgent, |_, w| {
-            self.p.job.check()?;
+        self.job.pool.each_of(works, Priority::Urgent, |_, w| {
+            self.job.check()?;
             let _span = trace::span("repeats");
             if lane == Lane::Table {
                 // what precedes a value says more about it than what follows
@@ -302,7 +365,7 @@ impl<'a> Coder<'a> {
     }
 
     fn sort_and_code(&self, s: &SortJob, works: &mut [Work], lane: Lane, helpers: usize) -> Res<(Block, Buffer<u8>)> {
-        let job = &self.p.job;
+        let job = self.job;
         job.check()?;
         let (mut text, mut sorted) = (self.buffers.take(), self.buffers.take());
         text.resize(s.symbols + SLACK);
@@ -343,32 +406,54 @@ impl<'a> Coder<'a> {
         }
         let symbols = &sorted[..n];
         let parts = ((n + s.part / 2) / s.part).max(1);
-        let mut coded: Vec<Buffer<u8>> = Vec::new();
-        coded.resize_with(parts, Buffer::new);
+        // with the quick coder, and at the highest level with the one that weighs as well
+        let mut coded: Vec<[Buffer<u8>; 2]> = Vec::new();
+        coded.resize_with(parts, Default::default);
         self.run_space.expect(parts);
-        job.pool.each_of(&mut coded, Priority::Urgent, |k, coded| {
+        self.weigh_space.expect(if self.t.mixes { parts } else { 0 });
+        job.pool.each_of(&mut coded, Priority::Urgent, |k, [quick, weighed]| {
             job.check()?;
             let part = &symbols[part_begin(n, k, parts)..part_begin(n, k + 1, parts)];
-            let _span = trace::span("runs");
-            let mut space = self.run_space.take();
-            coded.resize(runs::bound(part.len()));
-            // each part may read a little past its end, which is the next part or slack
-            let size = unsafe { runs::encode(part.as_ptr(), part.len(), coded.mut_ptr(), &mut space) };
-            coded.resize(if size < part.len() { size } else { 0 }); // empty: goes out as it is
+            {
+                let _span = trace::span("runs");
+                let mut space = self.run_space.take();
+                quick.resize(runs::bound(part.len()));
+                // each part may read a little past its end, which is the next part or slack
+                let size = unsafe { runs::encode(part.as_ptr(), part.len(), quick.mut_ptr(), &mut space) };
+                quick.resize(if size < part.len() { size } else { 0 }); // empty: goes out as it is
+            }
+            if self.t.mixes {
+                let _span = trace::span("weigh");
+                let mut space = self.weigh_space.take();
+                weighed.resize(part.len());
+                let size = unsafe { weighed::encode(part.as_ptr(), part.len(), weighed.mut_ptr(), &mut space) };
+                weighed.resize(size);
+            }
             Ok(())
         })?;
-        let spans: Vec<&[u8]> = coded.iter().map(|c| &c[..]).collect();
+        let spans = |way: usize| -> Vec<&[u8]> { heap::gather(coded.iter().map(|c| &c[way][..])) };
+        let size = |spans: &[&[u8]]| -> usize {
+            let of = |(k, s): (usize, &&[u8])| {
+                if s.is_empty() { part_begin(n, k + 1, parts) - part_begin(n, k, parts) } else { s.len() }
+            };
+            spans.iter().enumerate().map(of).sum()
+        };
         if capture::wanted() {
-            record_sorting(lane, &text[..n], symbols, &spans);
+            record_sorting(lane, &text[..n], symbols, &spans(0));
         }
-        let payload = sorted_payload(symbols, starts, &spans);
-        let block = Pieces::finish(Codec::Sorted, lane, pieces, &payload);
+        let (mut codec, mut best) = (Codec::Sorted, spans(0));
+        // tiny blocks end before weights have learned anything
+        if self.t.mixes && size(&spans(1)) < size(&best) {
+            (codec, best) = (Codec::Weighed, spans(1));
+        }
+        let payload = sorted_payload(symbols, starts, &best);
+        let block = Pieces::finish(codec, lane, pieces, &payload);
         job.done(bytes);
         Ok((block, payload))
     }
 
     fn sort_all(&self, mut works: Vec<Work>, lane: Lane) -> Res {
-        let (job, sequence) = (&self.p.job, self.p.sequence);
+        let (job, sequence) = (self.job, self.sequence);
         let slot = if lane == Lane::Table { Slot::Table } else { Slot::Text };
         if works.is_empty() {
             return sequence.expect(slot, 0);
@@ -401,22 +486,30 @@ impl<'a> Coder<'a> {
 
     // ---- text
 
-    /// Which pieces go to LZ: the cheapest way through all of them.
-    fn choose_ways(prices: &[Price]) -> Vec<bool> {
-        // the lowest total up to here for both ways, and which way the piece before went then
-        let (mut sorted, mut matched) = (0f32, 0f32);
+    /// Which way the pieces go: the cheapest one through all of them.
+    fn choose_ways(prices: &[Prices], change: f32) -> Vec<Way> {
+        // the lowest total up to here for all ways, and which way the piece before went then
+        let mut totals = [0f32; 3];
         let mut before = heap::list(prices.len());
         for p in prices {
-            before.add([matched + CHANGE_OF_WAY < sorted, matched <= sorted + CHANGE_OF_WAY]);
-            let (s, m) = (sorted.min(matched + CHANGE_OF_WAY), matched.min(sorted + CHANGE_OF_WAY));
-            sorted = s + p.sorted;
-            matched = m + p.matched;
+            // whoever is on a way stays there if nothing is gained by leaving it
+            let from = Way::ALL.map(|to| {
+                let with = |x: Way| totals[x as usize] + if x == to { 0.0 } else { change };
+                Way::ALL.into_iter().fold(to, |best, x| if with(x) < with(best) { x } else { best })
+            });
+            totals = Way::ALL.map(|to| {
+                let x = from[to as usize];
+                totals[x as usize] + if x == to { 0.0 } else { change } + p[to as usize]
+            });
+            before.add(from);
         }
-        let mut ways = heap::filled(false, prices.len());
-        let mut way = matched < sorted;
+        let mut ways = heap::filled(Way::Sorted, prices.len());
+        let mut way = Way::ALL
+            .into_iter()
+            .fold(Way::Sorted, |best, x| if totals[x as usize] < totals[best as usize] { x } else { best });
         for (to, before) in ways.iter_mut().zip(before).rev() {
             *to = way;
-            way = before[usize::from(way)];
+            way = before[way as usize];
         }
         ways
     }
@@ -424,36 +517,81 @@ impl<'a> Coder<'a> {
     /// Judges by samples of the piece. Both ways make more of more data, but not to the same degree. Where that leads to shows
     /// when a quarter as much is tried as well: for some data a small sample makes both look alike, and yet sorting is ahead
     /// by a third in the end.
-    fn guess(&self, w: &Work) -> Price {
-        let (data, trial, parts) = (w.data(), self.t.text_trial, self.t.trial_parts);
-        let mut space = self.trial_space.take();
-        let mut per_byte = |size| try_text(data, size, parts, self.t.search, &mut space);
-        let mut price = per_byte(trial);
-        // Samples from everywhere tell about the whole piece, and one from the middle about its surroundings.
-        let more = match parts {
-            1 if trial * 2 < data.len() => 32,
-            1 => 0,
-            _ => lz::log2_16(data.len() as u32).saturating_sub(lz::log2_16(trial as u32)),
+    fn guess(&self, w: &Work, arenas: &Stock<Arena>) -> Prices {
+        let (data, parts) = (w.data(), self.t.trial_parts);
+        let arena = arenas.take();
+        let _use = unsafe { arena.enter() };
+        let mut space = TrialSpace::default();
+        let mut per_byte = |size| try_text(data, size, parts, self.t.search, self.t.mixes, &mut space);
+        // `less`: what a quarter of that takes
+        let mut guess = |trial: usize, less: Option<Prices>| {
+            let price = per_byte(trial);
+            // Samples from everywhere tell about the whole piece, and one from the middle about its surroundings.
+            let more = match parts {
+                1 if trial * 2 < data.len() => 32,
+                1 => 0,
+                _ => lz::log2_16(data.len() as u32).saturating_sub(lz::log2_16(trial as u32)),
+            };
+            if more == 0 {
+                return (price, price);
+            }
+            let less = less.unwrap_or_else(|| per_byte(trial / 4));
+            (price, [0, 1, 2].map(|k| follow_trend(price[k], less[k], more)))
         };
-        if more != 0 {
-            for (x, less) in price.iter_mut().zip(per_byte(trial / 4)) {
-                *x = follow_trend(*x, less, more);
+        let (few, mut price) = guess(self.t.text_trial, None);
+        if self.t.close_trial > self.t.text_trial && is_open(&price, w.look) {
+            let less = Some(few).filter(|_| self.t.close_trial == 4 * self.t.text_trial);
+            price = guess(self.t.close_trial, less).1;
+        }
+        price.map(|x| x * data.len() as f32)
+    }
+    /// Which way all pieces go, after samples of them have been tried.
+    fn judge(&self, works: &[Work], prices: &[Prices]) -> Vec<Way> {
+        let all: usize = works.iter().map(|w| w.data().len()).sum();
+        let judge = |mixes: bool, far: bool| {
+            let prices: Vec<Prices> = heap::gather(works.iter().zip(prices).map(|(w, &[sorted, matched, mixed])| {
+                let (far_away, mix_handicap) = against_mix(all, w.data().len());
+                let handicap = match w.look {
+                    Look::Prose => LZ_HANDICAP_IN_PROSE,
+                    _ if far && mixes => far_away,
+                    _ if far => LZ_HANDICAP,
+                    _ => 1.0,
+                };
+                match mixes {
+                    true => [sorted, matched * handicap, mixed * mix_handicap],
+                    false => [sorted, matched * handicap, f32::INFINITY],
+                }
+            }));
+            Self::choose_ways(&prices, self.t.change_of_way)
+        };
+        let size = |ways: &[Way], way: Way| -> usize {
+            works.iter().zip(ways).filter(|(_, x)| **x == way).map(|(w, _)| w.data().len()).sum()
+        };
+        if self.t.mixes {
+            let mut ways = judge(true, true);
+            // LZ finds more than a sample shows because it sees all of the text. Not if most of that goes elsewhere.
+            if size(&ways, Way::Mixed) > size(&ways, Way::Matched) {
+                ways = judge(true, false);
+            }
+            if ways.contains(&Way::Mixed) {
+                return ways;
             }
         }
-        let size = data.len() as f32;
-        let handicap = if w.look == Look::Prose { LZ_HANDICAP_IN_PROSE } else { LZ_HANDICAP };
-        Price { sorted: price[0] * size, matched: price[1] * size * handicap }
+        judge(false, true)
     }
 
-    fn text_lane(&self, mut works: Vec<Work>, words: &Dictionary) -> Res {
+    fn text_lane(&self, mut works: Vec<Work>, words: &Dictionary, some_free: Option<SomeFree>) -> Res {
         // Replace the words, then see on a sample what sorting and LZ make of the piece. Sorting is best for prose and
-        // markup; LZ for data tables, generated files and code that keeps repeating its neighbours.
-        let mut prices = heap::filled(Price::default(), works.len());
+        // markup; LZ for data tables, generated files and code that keeps repeating its neighbours. Many contexts are ahead of
+        // both wherever there is a structure, if there is time for that.
+        let is_little = works.iter().map(|w| u64::from(w.piece.size)).sum::<u64>() <= LITTLE;
+        let mut prices = heap::filled(Prices::default(), works.len());
         self.buffers.expect(works.len());
-        self.trial_space.expect(works.len());
+        let arenas = Stock::new();
+        arenas.expect(works.len());
         let pieces = Apart::new(&mut works);
-        self.p.job.pool.each_of(&mut prices, Priority::Urgent, |i, price| {
-            self.p.job.check()?;
+        self.job.pool.each_of(&mut prices, Priority::Urgent, |i, price| {
+            self.job.check()?;
             let w = unsafe { pieces.at(i) };
             self.open(w);
             self.make_narrow(w);
@@ -468,46 +606,364 @@ impl<'a> Coder<'a> {
                     w.piece.transform |= WORDS;
                 }
             }
-            let _span = trace::span("trial");
-            *price = self.guess(w);
+            if !is_little {
+                let _span = trace::span("trial");
+                *price = self.guess(w, &arenas);
+            }
             Ok(())
         })?;
-        let (mut sorted, mut matched) = (Vec::new(), Vec::new());
-        for (w, by_matches) in works.into_iter().zip(Self::choose_ways(&prices)) {
-            if by_matches { &mut matched } else { &mut sorted }.add(w);
+        if is_little {
+            drop(some_free);
+            return self.all_ways(&works, words);
+        }
+        let (mut sorted, mut matched, mut mixed) = (Vec::new(), Vec::new(), Vec::new());
+        let ways = self.judge(&works, &prices);
+        for (w, way) in works.into_iter().zip(ways) {
+            let to = match way {
+                Way::Sorted => &mut sorted,
+                Way::Matched => &mut matched,
+                Way::Mixed => &mut mixed,
+            };
+            to.add(w);
         }
         std::thread::scope(|scope| {
-            let aside = Aside::new(scope, || self.lz_stream(matched, Lane::Text, Slot::MatchedText))?;
-            self.sort_all(sorted, Lane::Text).and(aside.get())
+            let matched = Aside::new(scope, || self.lz_stream(matched, Lane::Text, Slot::MatchedText, some_free))?;
+            let mixed = Aside::new(scope, || self.mix_all(mixed, words))?;
+            self.sort_all(sorted, Lane::Text).and(matched.get()).and(mixed.get())
         })
+    }
+
+    /// Packs text in all ways, one beside the other. The shortest one counts.
+    fn all_ways(&self, works: &[Work], words: &Dictionary) -> Res {
+        /// Of one way.
+        #[derive(Default)]
+        struct Outcome {
+            blocks: Vec<(Block, Payload)>,
+            late: Vec<Repeat>,
+            bytes_done: u64,
+        }
+        impl Outcome {
+            fn size(&self) -> u64 {
+                self.blocks.iter().map(|(b, _)| u64::from(b.size)).sum()
+            }
+        }
+        // Nothing changes the text itself, so nobody needs a copy. `works` keeps it until all are done.
+        let kept = Owner::new(|| ());
+        let same = || -> Vec<Work> {
+            heap::gather(works.iter().map(|w| Work {
+                piece: w.piece,
+                look: w.look,
+                separators: w.separators,
+                percent: w.percent,
+                data: Bytes::There(RawBytes::new(w.data().as_ptr(), w.data().len())),
+                owner: Some(kept.clone()),
+                ..Work::default()
+            }))
+        };
+        // Nothing gets to the archive or to the others from in here.
+        let pack = |slot: Slot, pack: &(dyn Fn(&Coder, Vec<Work>) -> Res + Sync)| -> Res<Outcome> {
+            let (bytes_done, late) = (AtomicU64::new(0), Mutex::default());
+            let job = Job { bytes_done: &bytes_done, ..*self.job };
+            // it holds up all blocks, because nobody tells how many the first slot has
+            let sequence = Sequence::new(&|_, _, _| Ok(()), job.pool, Slot::ALL);
+            let coder =
+                Coder { job: &job, sequence: &sequence, late: &late, ..Coder::new(self.p, self.t, false, None) };
+            pack(&coder, same())?;
+            let late = core::mem::take(&mut *lock(&late));
+            Ok(Outcome { blocks: sequence.held_up(slot), late, bytes_done: bytes_done.load(Ordering::Relaxed) })
+        };
+        let ways = std::thread::scope(|scope| -> Res<_> {
+            let sorted = Aside::new(scope, || pack(Slot::Text, &|c, all| c.sort_all(all, Lane::Text)))?;
+            let mixed = Aside::new(scope, || match self.t.mixes {
+                true => pack(Slot::MixedText, &|c, all| c.mix_all(all, words)),
+                false => Ok(Outcome::default()),
+            })?;
+            let matched = pack(Slot::MatchedText, &|c, all| c.lz_stream(all, Lane::Text, Slot::MatchedText, None));
+            let (sorted, mixed) = (sorted.get(), mixed.get());
+            // the first one is unpacked soonest, in case that two are equally short
+            Ok([(Slot::MatchedText, matched?), (Slot::Text, sorted?), (Slot::MixedText, mixed?)])
+        })?;
+        let done = ways.iter().filter(|(_, x)| !x.blocks.is_empty());
+        let best = done.min_by_key(|(_, x)| x.size()).map(|(slot, _)| *slot);
+        for (slot, way) in ways {
+            let way = if Some(slot) == best { way } else { Outcome::default() };
+            self.job.done(way.bytes_done);
+            lock(self.late).add_all(&way.late);
+            self.sequence.expect(slot, way.blocks.len())?;
+            for (k, (block, payload)) in way.blocks.into_iter().enumerate() {
+                self.sequence.put(slot, k, block, payload)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- text that is mixed
+
+    /// Blocks know nothing of each other, and one takes half a second. So all of them should take equally long, in both directions, and be as many as
+    /// a large processor has threads, unless there is too little text for that: the more a block has, the less it takes.
+    fn mix_all(&self, works: Vec<Work>, words: &Dictionary) -> Res {
+        let (job, sequence) = (self.job, self.sequence);
+        if works.is_empty() {
+            return sequence.expect(Slot::MixedText, 0);
+        }
+        let (works, first) = self.cut_evenly(works, words)?;
+        let (mut works, first) = self.copy_between(works, first, words)?;
+        let n = first.len() - 1;
+        sequence.expect(Slot::MixedText, n)?;
+        let space: Stock<mix::Workspace> = Stock::new();
+        space.expect(n);
+        self.buffers.expect(2 * n);
+        let works = Apart::new(&mut works);
+        job.pool.each(n, Priority::High, |b| {
+            job.check()?;
+            // every piece belongs to one block
+            let own = unsafe { works.part(first[b], first[b + 1] - first[b]) };
+            let (mut text, mut coded) = (self.buffers.take(), self.buffers.take());
+            let size: usize = own.iter().map(|w| w.data().len()).sum();
+            text.resize(size);
+            let (mut at, mut bytes) = (0, 0);
+            for w in &mut *own {
+                let n = w.data().len();
+                text[at..at + n].copy_from_slice(w.data());
+                w.piece.coded = n as u32;
+                w.release();
+                at += n;
+                bytes += u64::from(w.piece.size);
+            }
+            text.clear_slack();
+            coded.resize(size);
+            let _span = trace::span("mix");
+            let packed = unsafe { mix::encode(text.ptr(), size, coded.mut_ptr(), &mut space.take()) };
+            if capture::wanted() {
+                capture::put("mix.text", &[if packed == 0 { size } else { packed } as u32], &text);
+            }
+            let payload = matched_payload(&text, &coded[..packed], &ByteWriter::new());
+            let pieces = heap::gather(own.iter().map(|w| w.piece));
+            let block = Pieces::finish(Codec::Mixed, Lane::Text, pieces, &payload);
+            job.done(bytes);
+            sequence.put(Slot::MixedText, b, block, Payload::Own(payload))
+        })
+    }
+
+    /// Cuts pieces where blocks end that take equally long. Returns them, and the first one of each block, with an end.
+    fn cut_evenly(&self, mut works: Vec<Work>, words: &Dictionary) -> Res<(Vec<Work>, Vec<usize>)> {
+        const MOST_BLOCKS: u64 = 32;
+        /// What a block costs at least: that is 1.5 MB of usual text.
+        const LEAST: u64 = 10_000_000;
+        /// Where exactly a piece can be cut shows later.
+        const ROOM: usize = mix::MAX_BLOCK - (256 << 10);
+        let job = self.job;
+        // what every piece costs up to each step
+        let mut costs: Vec<Vec<u64>> = heap::filled(Vec::new(), works.len());
+        let pieces = Apart::new(&mut works);
+        job.pool.each_of(&mut costs, Priority::Urgent, |i, costs| {
+            job.check()?;
+            let _span = trace::span("count");
+            *costs = mix::costs(unsafe { pieces.at(i) }.data());
+            Ok(())
+        })?;
+        let total: u64 = costs.iter().filter_map(|c| c.last()).sum();
+        let size: usize = works.iter().map(|w| w.data().len()).sum();
+        let blocks = (total / LEAST).clamp(1, MOST_BLOCKS).max(size.div_ceil(ROOM) as u64);
+
+        // Goes through all steps and ends a block when it has cost enough, or when no other one has room in it.
+        let (mut cuts, mut block): (Vec<Vec<usize>>, _) = (heap::filled(Vec::new(), works.len()), 1);
+        let (mut before, mut filled) = (0, 0);
+        for (i, w) in works.iter().enumerate() {
+            let n = w.data().len();
+            // a text that was twice as wide before stays in one piece
+            let step = if w.piece.transform & NARROW != 0 { n } else { mix::STEP };
+            for from in (0..n).step_by(step) {
+                let to = n.min(from + step);
+                let cost = costs[i][(to - 1) / mix::STEP];
+                let enough = block < blocks && before + cost > total * block / blocks;
+                if filled != 0 && (enough || filled + (to - from) > ROOM) {
+                    cuts[i].add(from);
+                    (block, filled) = (block + 1, 0);
+                }
+                filled += to - from;
+            }
+            before += costs[i].last().copied().unwrap_or(0);
+        }
+        let mut parts: Vec<Vec<Work>> = Vec::new();
+        parts.resize_with(works.len(), Vec::new);
+        let pieces = Apart::new(&mut works);
+        job.pool.each_of(&mut parts, Priority::Urgent, |i, parts| {
+            let w = core::mem::take(unsafe { pieces.at(i) });
+            if cuts[i].iter().all(|c| *c == 0) {
+                parts.add(w);
+                return Ok(());
+            }
+            job.check()?;
+            let _span = trace::span("words");
+            *parts = self.cut_text(w, &cuts[i], words);
+            Ok(())
+        })?;
+        let (mut out, mut first, mut filled) = (Vec::new(), vec![0], 0);
+        for (cuts, parts) in cuts.iter().zip(parts) {
+            for (k, w) in parts.into_iter().enumerate() {
+                let n = w.data().len();
+                if filled != 0 && (k != 0 || cuts.first() == Some(&0) || filled + n > mix::MAX_BLOCK) {
+                    first.add(out.len());
+                    filled = 0;
+                }
+                out.add(w);
+                filled += n;
+            }
+        }
+        first.add(out.len());
+        Ok((out, first))
+    }
+    /// Takes out what other blocks have as well, as copies.
+    fn copy_between(
+        &self, mut works: Vec<Work>, first: Vec<usize>, words: &Dictionary,
+    ) -> Res<(Vec<Work>, Vec<usize>)> {
+        let (p, job) = (self.p, self.job);
+        if p.between.is_empty() || first.len() == 2 {
+            return Ok((works, first));
+        }
+        // where all pieces lie in the group, one behind the other, and in which block they are
+        let mut places: Vec<(u64, u64, usize)> = heap::list(works.len());
+        for (b, x) in first.windows(2).enumerate() {
+            places.extend(works[x[0]..x[1]].iter().map(|w| {
+                let end = w.piece.offset + u64::from(w.piece.size);
+                (p.live.raw_at(w.piece.offset), p.live.raw_at(end - 1) + 1, b)
+            }));
+        }
+        let block_at = |at: u64| {
+            let (begin, end, b) = places[places.partition_point(|x| x.0 <= at).checked_sub(1)?];
+            (at >= begin && at < end).then_some(b)
+        };
+        let copied = AtomicU64::new(0);
+        job.pool.each_of(&mut works, Priority::Urgent, |i, w| {
+            if w.piece.transform & NARROW != 0 {
+                return Ok(());
+            }
+            job.check()?;
+            let (begin, end, own) = places[i];
+            let (mut copies, mut at) = (Vec::new(), begin);
+            let near = &p.between[p.between.partition_point(|c| c.end() <= begin)..];
+            for c in near.iter().take_while(|c| c.to < end) {
+                let (from, to) = (c.to.max(at), c.end().min(end));
+                if from >= to {
+                    continue;
+                }
+                at = to;
+                let begin = p.live.live_at(from);
+                p.live.each(begin, p.live.live_at(to) - begin, |to, size| {
+                    let from = c.from + (to - c.to) as i64;
+                    let is_here = |at: i64| block_at(at as u64) == Some(own);
+                    if size >= SHORT && !(is_here(from) && is_here(from + size as i64 - 1)) {
+                        copies.add(Repeat { to, from, size });
+                    }
+                });
+            }
+            if copies.is_empty() {
+                return Ok(());
+            }
+            let _span = trace::span("words");
+            let mut plain = self.plain_text(w, words);
+            let (mut to, mut from) = (0, 0);
+            for c in &copies {
+                let gap = (p.live.live_at(c.to) - w.piece.offset) as usize;
+                plain.copy_within(from..gap, to);
+                to += gap - from;
+                from = gap + c.size as usize;
+            }
+            plain.copy_within(from.., to);
+            to += plain.len() - from;
+            plain.resize(to);
+            plain.clear_slack();
+            let offset = w.piece.offset;
+            *w = self.with_words(w, offset, &plain, words);
+            copied.fetch_add(copies.iter().map(|c| c.size).sum(), Ordering::Relaxed);
+            lock(self.late).add_all(&copies);
+            Ok(())
+        })?;
+        job.done(copied.into_inner());
+        // nothing may be left of a piece, or of a whole block
+        let (mut out, mut begins) = (Vec::new(), vec![0]);
+        let mut works = works.into_iter();
+        for x in first.windows(2) {
+            out.add_each(works.by_ref().take(x[1] - x[0]).filter(|w| w.piece.size != 0));
+            if out.len() != *begins.last().unwrap() {
+                begins.add(out.len());
+            }
+        }
+        Ok((out, begins))
+    }
+    /// What a piece was before its words were replaced.
+    fn plain_text(&self, w: &Work, words: &Dictionary) -> Lease<'_, Buffer<u8>> {
+        let mut plain = self.buffers.take();
+        plain.resize(w.piece.size as usize);
+        if w.piece.transform & WORDS != 0 {
+            let good = unsafe { words.decode(w.data(), plain.mut_ptr(), plain.len()) };
+            assert!(good, "words do not come back");
+        } else {
+            plain.copy_from_slice(w.data());
+        }
+        plain.clear_slack();
+        plain
+    }
+    /// A piece of the same kind that has this text. More can be read behind it.
+    fn with_words(&self, like: &Work, offset: u64, text: &[u8], words: &Dictionary) -> Work {
+        let piece = Piece { offset, size: text.len() as u32, ..Default::default() };
+        let mut w = Work { piece, look: like.look, separators: like.separators, ..Default::default() };
+        if !words.is_empty() && !text.is_empty() {
+            let mut tokens = Buffer::with_size(Dictionary::bound(text.len()) + SLACK);
+            let n = unsafe { words.encode(text, like.separators, tokens.mut_ptr()) };
+            if n < text.len() {
+                w.piece.transform = WORDS;
+                w.has(tokens, 0..n);
+                return w;
+            }
+        }
+        w.has(Buffer::copy_of(text), 0..text.len());
+        w
+    }
+
+    /// Cuts a piece of text in several, about where these places of what it has become are. Its words are replaced once more, because one of
+    /// them says something about the space before it.
+    fn cut_text(&self, w: Work, cuts: &[usize], words: &Dictionary) -> Vec<Work> {
+        let (size, coded) = (w.piece.size as usize, w.data().len());
+        let plain = self.plain_text(&w, words);
+        let mut borders = vec![0];
+        for c in cuts.iter().filter(|c| **c != 0) {
+            let at = (*c as u64 * size as u64 / coded as u64) as usize;
+            // behind the next line, if it is not too long
+            let line = plain[at..size.min(at + 4096)].iter().position(|b| *b == b'\n').map_or(at, |k| at + k + 1);
+            if line > *borders.last().unwrap() && line < size {
+                borders.add(line);
+            }
+        }
+        borders.add(size);
+        let part = |x: &[usize]| self.with_words(&w, w.piece.offset + x[0] as u64, &plain[x[0]..x[1]], words);
+        heap::gather(borders.windows(2).map(part))
     }
 
     // ---- LZ blocks
 
     fn code_lane(&self, mut works: Vec<Work>) -> Res {
-        self.filter_space.expect(works.iter().filter(|w| !w.regions.is_empty()).count());
-        self.p.job.pool.each_of(&mut works, Priority::Urgent, |_, w| {
-            if w.regions.is_empty() {
-                return Ok(());
-            }
-            self.p.job.check()?;
+        self.filters.expect(works.len());
+        self.job.pool.each_of(&mut works, Priority::Urgent, |_, w| {
+            self.job.check()?;
             let _span = trace::span("filter");
-            let space = &mut *self.filter_space.take();
-            let mut side = core::mem::take(&mut w.side);
-            // `main` never gets larger than the data was
-            unsafe { space.filter.encode(w.data(), &w.regions, &mut space.main, &mut side) };
-            w.side = side;
-            self.replace(w, &space.main);
-            w.piece.transform |= CODE;
+            let filter = &mut *self.filters.take();
+            let done = filter.run(w.data(), self.p.place_in_file(&w.piece), &w.regions);
+            if done != 0 {
+                self.replace(w, &filter.main);
+                w.side = core::mem::take(&mut filter.side);
+                w.piece.transform |= done;
+            }
             Ok(())
         })?;
-        self.lz_stream(works, Lane::Code, Slot::Code)
+        self.lz_stream(works, Lane::Code, Slot::Code, None)
     }
 
     /// Codes the transformed pieces with LZ. Together they form one stream whose blocks may refer to all of it. Pieces that nobody has
     /// opened yet come as they are.
-    fn lz_stream(&self, mut works: Vec<Work>, lane: Lane, slot: Slot) -> Res {
-        let (job, sequence) = (&self.p.job, self.p.sequence);
+    fn lz_stream(&self, mut works: Vec<Work>, lane: Lane, slot: Slot, some_free: Option<SomeFree>) -> Res {
+        let (job, sequence) = (self.job, self.sequence);
         if works.is_empty() {
             return sequence.expect(slot, 0);
         }
@@ -530,9 +986,9 @@ impl<'a> Coder<'a> {
             w.release();
             Ok(())
         })?;
-        // Two rounds of work for many threads, so that they come to an end together. What hardly shrinks takes several times as long, also to
-        // unpack. Smaller blocks cost it nothing.
-        let block = (total / 64).clamp(self.t.least_lz_block, self.t.lz_block);
+        // One or two rounds of work for many threads, so that they come to an end together: a few large blocks would keep all others waiting, in both directions. What
+        // hardly shrinks takes several times as long, also to unpack. Smaller blocks cost it nothing.
+        let block = (total / (32 * self.t.rounds)).clamp(self.t.least_lz_block, self.t.lz_block);
         let most = |i: usize| if works[i].percent > 80 { block.min(M) } else { block };
         let (mut borders, mut first) = (vec![0], vec![0]);
         for i in 0..works.len() {
@@ -548,12 +1004,19 @@ impl<'a> Coder<'a> {
             let _span = trace::span("(far, wall)");
             unsafe { lz::FarIndex::new(&stream, &borders, self.t.index, job.pool, Priority::Urgent) }?
         };
+        let of = if lane == Lane::Text { lz::Contents::Text } else { lz::Contents::Other };
+        // Two thirds of the blocks are foretold in the end. The most thorough search makes 0.2 % more of the others, for 11 % of the time of all of them.
+        let search = if self.t.mixes { self.t.search.min(lz::Effort::Normal) } else { self.t.search };
         let n = borders.len() - 1;
         sequence.expect(slot, n)?;
         self.lz_space.expect(n);
-        self.buffers.expect(n);
+        let foretell_space: Stock<foretell::Workspace> = Stock::new();
+        let tried = if self.t.mixes { n } else { 0 };
+        foretell_space.expect(tried);
+        self.buffers.expect(n + tried);
         let works = Apart::new(&mut works);
         let sizes: Vec<AtomicU32> = (0..if capture::wanted() { n } else { 0 }).map(|_| AtomicU32::new(0)).collect();
+        drop(some_free);
         // Nothing takes longer than such a block, so everything else can wait.
         job.pool.each(n, Priority::High, |b| {
             job.check()?;
@@ -563,29 +1026,49 @@ impl<'a> Coder<'a> {
             coded.resize(lz::bound(end - begin) + SLACK);
             let mut room = core::mem::take(&mut space.hints);
             let hints = far.matches(b, &mut room);
-            let packed =
-                unsafe { lz::encode(stream.ptr(), begin, end, hints, self.t.search, coded.mut_ptr(), &mut space) };
+            let mut packed =
+                unsafe { lz::encode(stream.ptr(), begin, end, of, hints, search, coded.mut_ptr(), &mut space) };
             space.hints = room;
             if capture::wanted() {
                 sizes[b].store(if packed == 0 { end - begin } else { packed } as u32, Ordering::Relaxed);
+            }
+            // The other way knows nothing of other blocks. Whoever refers to this one does not notice.
+            let mut codec = Codec::Lz;
+            if self.t.mixes && (1..=foretell::MAX_BLOCK).contains(&(end - begin)) {
+                let _span = trace::span("foretell");
+                let most = (if packed == 0 { end - begin } else { packed }) * (100 - LEAST_GAIN) / 100;
+                let mut other = self.buffers.take();
+                other.resize(end - begin + SLACK);
+                let from = unsafe { stream.ptr().add(begin) };
+                let space = &mut foretell_space.take();
+                let tables = foretell::size_for(end - begin, n);
+                let size = unsafe { foretell::encode(from, end - begin, tables, other.mut_ptr(), space) };
+                if capture::wanted() {
+                    let size = if size == 0 { end - begin } else { size };
+                    capture::put("foretell.code", &[tables as u32, size as u32], &stream[begin..end]);
+                }
+                if size != 0 && size <= most {
+                    (codec, packed) = (Codec::Foretold, size);
+                    core::mem::swap(&mut *coded, &mut *other);
+                }
             }
             let mut sides = ByteWriter::new();
             let own = unsafe { works.part(first[b], first[b + 1] - first[b]) };
             let mut bytes = 0;
             for w in &mut *own {
                 bytes += u64::from(w.piece.size);
-                if w.piece.transform & CODE != 0 {
+                if w.piece.transform & WITH_SIDE != 0 {
                     sides.sized(&w.side);
                 }
                 w.side = Vec::new();
             }
             let payload = matched_payload(&stream[begin..end], &coded[..packed], &sides);
-            let block = Pieces::finish(Codec::Lz, lane, heap::gather(own.iter().map(|w| w.piece)), &payload);
+            let block = Pieces::finish(codec, lane, heap::gather(own.iter().map(|w| w.piece)), &payload);
             job.done(bytes);
             sequence.put(slot, b, block, Payload::Own(payload))
         })?;
         if capture::wanted() {
-            let name = match (self.t.search, self.t.index) {
+            let name = match (search, self.t.index) {
                 (lz::Effort::Thorough, _) => "lz3",
                 (lz::Effort::Fast, _) => "lz-scattered",
                 (_, lz::Effort::Quick) => "lz-much",
@@ -602,7 +1085,7 @@ impl<'a> Coder<'a> {
     // ---- pictures and sound
 
     fn samples_lane(&self, mut works: Vec<Work>) -> Res {
-        let (job, sequence, n) = (&self.p.job, self.p.sequence, works.len());
+        let (job, sequence, n) = (self.job, self.sequence, works.len());
         sequence.expect(Slot::Samples, n)?;
         self.samples_space.expect(n);
         self.buffers.expect(n);
@@ -610,8 +1093,17 @@ impl<'a> Coder<'a> {
         job.pool.each_of(&mut works, Priority::Urgent, |i, w| {
             job.check()?;
             let _span = trace::span("samples");
+            let table = w.table.take();
+            let table = table.and_then(|t| table_payload(w.data(), &t.0, &mut columns::Workspace::default()));
+            if let Some(payload) = table {
+                w.piece.coded = w.piece.size;
+                let block = Pieces::finish(Codec::Columns, Lane::Samples, vec![w.piece], &payload);
+                job.done(w.piece.size.into());
+                w.release();
+                return sequence.put(Slot::Samples, i, block, Payload::Own(payload));
+            }
             let (mut space, mut coded) = (self.samples_space.take(), self.buffers.take());
-            let mut shape = w.shape.unwrap();
+            let mut shape = w.shape.unwrap_or_else(no_table);
             let first = shape;
             let mut payload = samples_payload(w.data(), &shape, &mut coded, &mut space)?;
             // Which of two channels comes first makes no difference for most sounds. But after something else, like the headers
@@ -694,9 +1186,10 @@ impl<'a> Coder<'a> {
         arenas.expect(works.len());
         p.job.pool.each_of(&mut works, Priority::Urgent, |_, w| {
             self.open(w);
-            w.shape = p.shape_of(&w.piece);
-            w.is_sound = w.shape.is_some();
-            if w.look == Look::Random || w.is_sound {
+            if let Some((shape, is_sound)) = p.shape_of(&w.piece) {
+                (w.shape, w.is_sound, w.is_picture) = (Some(shape), is_sound, !is_sound);
+            }
+            if w.look == Look::Random || w.shape.is_some() {
                 return Ok(());
             }
             p.job.check()?;
@@ -707,13 +1200,15 @@ impl<'a> Coder<'a> {
             if w.regions.is_empty() {
                 let data = w.data();
                 let copy = |from: usize, to: &mut [u8]| to.copy_from_slice(&data[from..][..to.len()]);
-                w.shape = Pieces::guess_shape(data.len(), 0, data, &copy, &arenas, true);
+                let shape = Pieces::guess_shape(data.len(), 0, data, &copy, &arenas, true);
+                let table = || Pieces::find_table(data.len(), data, &copy, &arenas);
+                (w.shape, w.table) = (shape, if shape.is_none() { table() } else { None });
             }
             Ok(())
         })?;
         let whole = usize::MAX;
         let effort = (self.t.search, self.t.together);
-        let parties = p.decide(survey, &mut works, |w, _| w.data(), whole, 2 * CELL, effort, &arenas, None)?;
+        let parties = p.decide(survey, &mut works, |w, _, _| (w.data(), 0), whole, 2 * CELL, effort, &arenas, None)?;
         let mut out = Binaries::default();
         for x in parties {
             let to = match x.fate {
@@ -738,7 +1233,7 @@ impl<'a> Coder<'a> {
 
     /// Small stretches share a block.
     fn stored_lane(&self, mut works: Vec<Work>) -> Res {
-        let (job, sequence) = (&self.p.job, self.p.sequence);
+        let (job, sequence) = (self.job, self.sequence);
         let mut borders = vec![0];
         let mut size = 0;
         for (i, w) in works.iter().enumerate() {
@@ -797,7 +1292,7 @@ impl<'a> Coder<'a> {
         }
         std::thread::scope(|scope| {
             // each lane is a chain of parallel steps; their own threads only wait
-            let a = Aside::new(scope, || self.text_lane(texts, words))?;
+            let a = Aside::new(scope, || self.text_lane(texts, words, None))?;
             let kept = owner.clone();
             let photos = Aside::new(scope, move || self.photos_lane(kept))?;
             let b = Aside::new(scope, move || {
@@ -850,6 +1345,7 @@ pub fn encode_thoroughly(
     p: &Pieces, scratch: bool, survey: &Survey, level: Level, much: bool, words: &Dictionary, owner: Arc<Owner>,
 ) -> Res {
     let tuning = match level {
+        Level::Ultra => &ULTRA,
         Level::Maximum => &MAXIMUM,
         _ if much => &MUCH,
         _ => &STANDARD,
@@ -859,22 +1355,54 @@ pub fn encode_thoroughly(
 
 /// Text gains a good deal from larger blocks and from repeats far away. As long as there is only little of it, not all
 /// threads would have something to do anyway if every block was a task of its own; here they share the steps of each.
-pub fn encode_little_text(p: &Pieces, works: Vec<Work>, words: &Dictionary, bring: Bring) -> Res {
-    Coder::new(p, &STANDARD, false, Some(bring)).text_lane(works, words)
+/// `some_free`: threads for the steps before the long ones.
+pub fn encode_little_text(p: &Pieces, works: Vec<Work>, words: &Dictionary, bring: Bring, some_free: SomeFree) -> Res {
+    Coder::new(p, &STANDARD, false, Some(bring)).text_lane(works, words, Some(some_free))
 }
 /// Values that come again all over the group, see `Fate::Scattered`.
-pub fn encode_scattered(p: &Pieces, works: Vec<Work>, slot: Slot, bring: Bring) -> Res {
+pub fn encode_scattered(p: &Pieces, works: Vec<Work>, slot: Slot, bring: Bring, some_free: SomeFree) -> Res {
     let nothing_else = works.iter().all(|w| w.percent >= 90);
     Coder::new(p, if nothing_else { &SCATTERED } else { &STANDARD }, false, Some(bring)).lz_stream(
         works,
         Lane::Code,
         slot,
+        Some(some_free),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bonus of LZ grows with the text that it sees.
+    #[test]
+    fn what_lies_far_away() {
+        const { assert!(LZ_HANDICAP < 1.0 && MIX_HANDICAP_ALONE < MIX_HANDICAP) };
+        let near = |(a, b): (f32, f32), c: f32, d: f32| (a - c).abs() < 1e-3 && (b - d).abs() < 1e-3;
+        assert!(near(against_mix(M, M), 1.0, MIX_HANDICAP_ALONE), "nothing else is there");
+        assert!(near(against_mix(4 * M, M), (1.0 + LZ_HANDICAP) / 2.0, (MIX_HANDICAP_ALONE + MIX_HANDICAP) / 2.0));
+        for all in [16 * M, 900 * M, 1 << 40] {
+            assert!(near(against_mix(all, M), LZ_HANDICAP, MIX_HANDICAP), "{all}");
+        }
+    }
+
+    /// A larger sample is only worth its time if another way could still win.
+    #[test]
+    fn open_questions() {
+        // sorted, with LZ, foretold by many contexts
+        for (prices, look, open) in [
+            ([0.30, 0.30, 0.20], Look::Text, false),
+            ([0.30, 0.20, 0.30], Look::Text, false),
+            ([0.20, 0.30, 0.30], Look::Text, false),
+            ([0.215, 0.40, 0.20], Look::Text, true), // the first and the last
+            ([0.40, 0.22, 0.20], Look::Text, true),  // LZ may find more than it shows
+            ([0.40, 0.235, 0.20], Look::Text, false),
+            ([0.20, 0.20, 0.40], Look::Prose, false), // but not in prose
+            ([0.20, 0.185, 0.40], Look::Prose, true),
+        ] {
+            assert_eq!(is_open(&prices, look), open, "{prices:?}, {look:?}");
+        }
+    }
 
     #[test]
     fn trends_go_on() {

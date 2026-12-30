@@ -7,8 +7,8 @@ use std::fs;
 use std::path::Path;
 
 use furl_engine::archive::io::key_of;
+use furl_engine::archive::other::crc32;
 use furl_engine::archive::other::pack::{Method, pack_part};
-use furl_engine::archive::other::{SevenZip, crc32};
 use furl_engine::{Archive, CreateOptions, Level, StopToken, UpdateRequest};
 use furl_tests::{Quietly, Rng, change, input, open_with};
 
@@ -586,9 +586,6 @@ fn examine(base: &Path, file: &Path, bytes: &[u8]) {
 pub fn run(seconds: f64) {
     type Make = fn(&mut Rng) -> Bytes;
     const KINDS: [(&str, Make); 4] = [("a.zip", zip), ("a.tar", tar), ("a.tar.gz", gzip), ("a.7z", seven_zip)];
-    if std::env::var("FURL_WITHOUT_7ZIP").is_ok() {
-        SevenZip::hide();
-    }
     let base = literal(&options().folder).join("formats");
     fs::create_dir_all(&base).unwrap();
     save_file(&base.join("more.txt"), b"xxxxx");

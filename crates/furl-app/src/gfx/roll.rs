@@ -240,12 +240,16 @@ impl Roll {
         });
     }
 
-    /// The end of an extraction. From the first curl at `ground` (t = 0) to all of the ribbon lying flat, scaled to fit the
-    /// width of `rest` on the line `rest.y` (t = 1).
-    pub fn draw_unfurl(&self, c: &Canvas, t: f32, ground: Point, rest: Rect, bands: &[Band], right: f32, ripple: f32) {
-        // What is left of the curl opens while every flat point glides to its place in the final, shorter picture.
-        let wound = self.start * (1.0 - t);
-        let lift = ground.x + self.lift(self.start);
+    /// The end of an extraction. From what `draw` shows with this much `wound` (t = 0) to all of the ribbon lying flat, scaled
+    /// to fit the width of `rest` on the line `rest.y` (t = 1). `swing` is how far it still swings, `phase` where it is in that.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_unfurl(
+        &self, c: &Canvas, t: f32, wound: f32, ground: Point, rest: Rect, bands: &[Band], right: f32, ripple: f32,
+        swing: f32, phase: f32,
+    ) {
+        // What is left of the roll opens while every flat point glides to its place in the final, shorter picture.
+        let lift = ground.x + self.lift(wound);
+        let wound = wound * (1.0 - t);
         let x_at = |s: f32| {
             let (now, then) = (lift + s - wound, rest.x + rest.w * s / self.length);
             now + (then - now) * t
@@ -255,10 +259,13 @@ impl Roll {
         let visible = self.length.min(wound + ((right - x_at(wound)).max(0.0) + self.thickness) / per);
         let level = ground.y + (rest.y - ground.y) * t;
         self.weave(c, wound, visible, self.thickness + 3.0 * t, bands, x_at, |x, s| {
-            let phase = 2.0 * PI * (x - rest.x) / rest.w;
+            let along = 2.0 * PI * (x - rest.x) / rest.w;
+            // A wave runs out to the free end, where it is highest.
+            let free = s / self.length;
             level
                 + ripple * wave_at(s, x - x_at(wound), self.length - wound) * (1.0 - t)
-                + 6.0 * t * (phase * 1.1 + 0.7).sin()
+                + 6.0 * t * (along * 1.1 + 0.7).sin()
+                + swing * t * free * (along * 0.9 - phase).sin()
         });
     }
 

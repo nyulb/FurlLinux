@@ -6,13 +6,13 @@ use furl_engine::codec::samples::{self, Shape};
 use furl_engine::codec::text::lzp;
 use furl_engine::codec::text::wide::{narrow, narrow_bound, widen};
 use furl_engine::codec::text::words::{self, Dictionary, WordCounter};
-use furl_engine::codec::{Vintage, runs};
+use furl_engine::codec::{Vintage, runs, weighed};
 use furl_tests::{Content, Guarded, Kind, Rng, any_shape, hard_content, or_long};
 
 /// Calls f(content, random numbers) with all small sizes and many others.
-fn with_contents(name: &str, rounds: usize, f: &mut dyn FnMut(&[u8], &mut Rng)) {
+fn with_contents(name: &str, rounds: impl Iterator<Item = usize>, f: &mut dyn FnMut(&[u8], &mut Rng)) {
     let (mut content, mut rng) = (Content::new(name), Rng::new(name));
-    for i in 0..rounds {
+    for i in rounds {
         let most = if i % 50 == 0 {
             3_000_000
         } else if i % 7 == 0 {
@@ -57,7 +57,7 @@ fn wrong_size(n: usize, rng: &mut Rng) -> usize {
 #[test]
 fn run_coder() {
     let mut space = runs::Workspace::default();
-    with_contents("runs", or_long(1500, 30_000), &mut |data, rng| unsafe {
+    with_contents("runs", 0..or_long(1500, 30_000), &mut |data, rng| unsafe {
         let n = data.len();
         let (from, mut out) = (Guarded::of(data, SLACK), Guarded::new(runs::bound(n), 0));
         let size = runs::encode(from.ptr(), n, out.mut_ptr(), &mut space);
@@ -76,10 +76,112 @@ fn run_coder() {
     });
 }
 
+fn weigh(data: &[u8], space: &mut weighed::Workspace) -> Vec<u8> {
+    let (from, mut out) = (Guarded::of(data, 0), Guarded::new(data.len(), 0));
+    let size = unsafe { weighed::encode(from.ptr(), data.len(), out.mut_ptr(), space) };
+    out.intact("encoder")[..size].to_vec()
+}
+/// None if that is refused.
+fn unweigh(coded: &[u8], n: usize, space: &mut weighed::Workspace) -> Option<Vec<u8>> {
+    let (from, mut back) = (Guarded::of(coded, SLACK), Guarded::new(n, 0));
+    let good = unsafe { weighed::decode(from.ptr(), coded.len(), back.mut_ptr(), n, space) };
+    let back = back.intact("decoder");
+    good.then(|| back.to_vec())
+}
+
+// Every third round each, side by side: in one piece it took so long that all other tests were waiting for it.
+#[test]
+fn weighing_coder_1() {
+    weighing_coder(0);
+}
+#[test]
+fn weighing_coder_2() {
+    weighing_coder(1);
+}
+#[test]
+fn weighing_coder_3() {
+    weighing_coder(2);
+}
+fn weighing_coder(first: usize) {
+    let mut space = weighed::Workspace::default();
+    let mut used = weighed::Workspace::default();
+    with_contents(&format!("weighed {first}"), (first..or_long(1500, 30_000)).step_by(3), &mut |data, rng| {
+        let n = data.len();
+        let coded = weigh(data, &mut space);
+        if coded.is_empty() {
+            return; // it would not have been less
+        }
+        assert!(coded.len() < n);
+        assert!(unweigh(&coded, n, &mut space).is_some_and(|b| b == data), "{n} bytes");
+        assert!(
+            rng.one_in(2) || weigh(data, &mut used) == coded,
+            "{n} bytes: something else comes out of a used workspace"
+        );
+        let _ = unweigh(&damaged(&coded, rng), wrong_size(n, rng), &mut used);
+        assert!(unweigh(&[&coded[..], &[0; 3]].concat(), n, &mut space).is_none(), "{n} bytes: something is left");
+    });
+}
+/// Runs of all lengths, up to a whole block, and letters that alternate, also with the one that a text begins with: which one cannot come is not known there.
+#[test]
+fn runs_to_weigh() {
+    let mut space = weighed::Workspace::default();
+    let mut rng = Rng::new("runs to weigh");
+    let mut there_and_back = |data: &[u8], what: &str| {
+        let coded = weigh(data, &mut space);
+        assert!(coded.is_empty() || unweigh(&coded, data.len(), &mut space).is_some_and(|b| b == data), "{what}");
+        coded.len()
+    };
+    let lengths = (1..70).chain((7..24).flat_map(|k| (1 << k) - 2..(1 << k) + 3)).chain((3..24).map(|k| (1 << k) + 8));
+    for n in lengths {
+        for first in [0, 1, 255] {
+            // of the longest ones a single letter will do
+            if n > 100_000 && first != 1 {
+                continue;
+            }
+            let n = n.min(weighed::MAX_BLOCK - 5);
+            let data = [&vec![first; n][..], b"ab", &[first; 3]].concat();
+            let size = there_and_back(&data, &format!("{n} times {first}"));
+            assert!(n < 100 || size != 0 && size < 40, "{n} times {first}: {size} bytes");
+        }
+    }
+    there_and_back(&vec![7; weighed::MAX_BLOCK], "a block of one byte");
+    for letters in 2..20 {
+        let data: Vec<u8> = (0..30_000).map(|_| rng.below(letters) as u8 * 13).collect();
+        there_and_back(&data, &format!("{letters} letters"));
+        let data: Vec<u8> = (0..30_000).map(|i| (i % letters) as u8 * 13).collect();
+        let size = there_and_back(&data, &format!("{letters} letters by turns"));
+        assert!((1..1500).contains(&size), "{letters} letters by turns: {size} bytes");
+    }
+}
+/// Archives have such parts in them: they can be read for ever. Furl 1.6.0 has made the first ones, so nobody writes this file anew.
+#[test]
+fn frozen_weights() {
+    let mut rng = Rng::from(19);
+    let mut data = Vec::new();
+    // as behind a sort: a few letters for a while, most of them in runs, then others
+    while data.len() < 120_000 {
+        let letters: Vec<u8> = (0..2 + rng.below(9)).map(|_| rng.number() as u8).collect();
+        for _ in 0..rng.below(600) {
+            let letter = letters[rng.below(letters.len()).min(rng.below(letters.len()))];
+            let n = if rng.one_in(200) { rng.size(3000) } else { 1 + rng.below(3) };
+            data.extend(core::iter::repeat_n(letter, n));
+        }
+    }
+    let mut space = weighed::Workspace::default();
+    let file = "tests/codecs/frozen-weighed.bin";
+    let coded = weigh(&data, &mut space);
+    if std::env::var("FURL_FREEZE").is_ok() {
+        std::fs::write(file, &coded).unwrap();
+    }
+    let frozen = std::fs::read(file).unwrap();
+    assert!(unweigh(&frozen, data.len(), &mut space).is_some_and(|b| b == data));
+    assert!(coded == frozen, "something else comes out now");
+}
+
 #[test]
 fn long_repeats() {
     let mut space = lzp::Workspace::default();
-    with_contents("repeats", or_long(1500, 30_000), &mut |data, rng| unsafe {
+    with_contents("repeats", 0..or_long(1500, 30_000), &mut |data, rng| unsafe {
         let n = data.len();
         if n == 0 {
             return;
@@ -103,7 +205,7 @@ fn long_repeats() {
 fn frequent_words() {
     let pool = Pool::new(4).unwrap();
     let (mut used, mut texts) = (0, Content::new("texts"));
-    with_contents("words", or_long(1500, 30_000), &mut |data, rng| unsafe {
+    with_contents("words", 0..or_long(1500, 30_000), &mut |data, rng| unsafe {
         let n = data.len();
         let text = texts.make(*rng.pick(&[Kind::Text, Kind::Code, Kind::Foreign]), n);
         let data = if rng.one_in(2) { &text } else { data };
@@ -142,7 +244,7 @@ fn frequent_words() {
 #[test]
 fn numbers() {
     let mut space = samples::Workspace::default();
-    with_contents("samples", or_long(700, 20_000), &mut |data, rng| unsafe {
+    with_contents("samples", 0..or_long(700, 20_000), &mut |data, rng| unsafe {
         let n = data.len();
         if n == 0 {
             return;
@@ -171,7 +273,7 @@ fn numbers() {
     });
 }
 
-/// Archives have such blocks in them: they can be read for ever. As long as no released version has made any, `FURL_FREEZE=1` writes the file anew.
+/// Archives have such blocks in them: they can be read for ever. Furl 1.5.0 has made the first ones, so nobody writes this file anew.
 /// Those of versions up to 1.4 are in `released/`.
 #[test]
 fn frozen_samples() {
@@ -235,7 +337,7 @@ fn frozen_samples() {
 #[test]
 fn wide_text() {
     let mut used = 0;
-    with_contents("wide", or_long(1500, 30_000), &mut |data, rng| unsafe {
+    with_contents("wide", 0..or_long(1500, 30_000), &mut |data, rng| unsafe {
         let mut wide = Vec::new();
         let kind = rng.below(5);
         let mut left = data;

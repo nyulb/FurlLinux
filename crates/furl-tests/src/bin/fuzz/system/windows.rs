@@ -23,6 +23,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, SEM_FAILCRITICALERRORS,
     SEM_NOGPFAULTERRORBOX, SetErrorMode, SetUnhandledExceptionFilter,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -38,12 +41,14 @@ use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, GetProcessAffinityMask, IDLE_PRIORITY_CLASS,
-    SetPriorityClass, SetProcessAffinityMask,
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentProcessId, GetPriorityClass, GetProcessAffinityMask,
+    GetProcessHandleCount, IDLE_PRIORITY_CLASS, SetPriorityClass, SetProcessAffinityMask,
 };
 use windows_sys::core::BOOL;
 
-use crate::faults::{Op, bad_page_in, hit, instead, is_recording, lied, note_op, note_page_error};
+use crate::faults::{
+    Op, as_many, bad_page_in, hit, instead, is_full, is_recording, lied, note_op, note_page_error, part_of,
+};
 use crate::watch::die;
 
 /// Which mappings a bad page can be in.
@@ -55,6 +60,12 @@ static BAD_PLACE: AtomicPtr<u8> = AtomicPtr::new(null_mut());
 /// The bytes that go to the disk instead of those that somebody wants to write there, if it is time for that.
 unsafe fn lie_about(name: &str, a: &[usize]) -> Option<Vec<u8>> {
     if name == "WriteFile" { lied(std::slice::from_raw_parts(a[1] as *const u8, a[2])) } else { None }
+}
+fn needs_room(name: &str, a: &[usize]) -> bool {
+    name == "WriteFile" || name == "SetFileInformationByHandle" && a[1] == FileEndOfFileInfo as usize
+}
+fn only_a_part(name: &str, a: &[usize]) -> Option<usize> {
+    matches!(name, "ReadFile" | "WriteFile").then(|| part_of(a[2], name == "WriteFile"))
 }
 unsafe fn write_down(name: &str, a: &[usize]) {
     let op = match name {
@@ -85,12 +96,17 @@ macro_rules! lead {
                     SetLastError($error);
                     return $result;
                 }
+                if needs_room(stringify!($name), &[$($a as usize),*]) && is_full() {
+                    SetLastError(ERROR_DISK_FULL);
+                    return $result;
+                }
                 if is_recording() {
                     write_down(stringify!($name), &[$($a as usize),*]);
                 }
                 let other = lie_about(stringify!($name), &[$($a as usize),*]);
+                let n = only_a_part(stringify!($name), &[$($a as usize),*]);
                 let mut k = 0;
-                $(let $a = instead(k, $a, &other); k += 1;)*
+                $(let $a = as_many(k, instead(k, $a, &other), n); k += 1;)*
                 _ = k;
                 ORIGINAL.get().unwrap()($($a),*)
             }
@@ -120,6 +136,7 @@ lead! {
     GetOverlappedResult(f: HANDLE, o: *const OVERLAPPED, done: *mut u32, wait: BOOL) -> BOOL, 0, ERROR_CRC;
     CreateThread(security: Any, stack: usize, start: Any, x: Any, flags: u32, id: *mut u32) -> HANDLE,
         null_mut(), ERROR_NOT_ENOUGH_MEMORY;
+    BCryptGenRandom(a: Any, to: *mut u8, n: u32, flags: u32) -> i32, -1, ERROR_NOT_ENOUGH_MEMORY;
     FindNextFileW(f: HANDLE, found: *mut WIN32_FIND_DATAW) -> BOOL, 0, ERROR_CRC;
 }
 
@@ -259,6 +276,29 @@ pub fn usage() -> (usize, usize) {
         let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
         GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut m).cast::<PROCESS_MEMORY_COUNTERS>(), size);
         (m.PrivateUsage, m.PeakPagefileUsage)
+    }
+}
+/// How many things of the system this process has open, and how many threads.
+pub fn handles_and_threads() -> (usize, usize) {
+    unsafe {
+        let (me, mut handles) = (GetCurrentProcess(), 0);
+        GetProcessHandleCount(me, &mut handles);
+        let (id, all) = (GetCurrentProcessId(), CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+        let mut t = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let (mut threads, mut more) = (0, Thread32First(all, &mut t));
+        while more != 0 {
+            threads += usize::from(t.th32OwnerProcessID == id);
+            more = Thread32Next(all, &mut t);
+        }
+        CloseHandle(all);
+        (handles as usize, threads)
+    }
+}
+/// There is no such limit here.
+pub struct FewFiles;
+impl FewFiles {
+    pub fn at_most(_files: u64) -> Option<Self> {
+        None
     }
 }
 /// Whatever goes wrong here must not drag the computer down, so the system limits the memory of this process.

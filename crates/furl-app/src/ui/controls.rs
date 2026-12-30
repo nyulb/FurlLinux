@@ -871,7 +871,7 @@ impl Widget for CompositionBar {
     fn label(&self) -> String {
         let totals = self.totals();
         let sum: u64 = totals.iter().sum();
-        let mut out = String::from("Contents:");
+        let mut out = String::from(t!("Contents:"));
         for kind in Kind::ALL.into_iter().filter(|&k| totals[k as usize] != 0) {
             out += &format!(" {} {}%", kind.name(), (totals[kind as usize] * 100 + sum / 2) / sum);
         }

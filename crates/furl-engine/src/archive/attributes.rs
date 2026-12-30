@@ -20,6 +20,11 @@ pub const A_FILE: u32 = 0o100000;
 pub const A_FOLDER: u32 = 0o040000;
 pub const A_LINK: u32 = 0o120000;
 
+/// Whether a mode stands for a device, a pipe or a socket. In archives these look like empty files.
+pub fn is_device(mode: u32) -> bool {
+    matches!(mode & KIND_MASK, 0o010000 | 0o020000 | 0o060000 | 0o140000)
+}
+
 /// What is written down of a file with this mode. What is as usual does not say so: then it is the same as from other systems. None if archives
 /// have no place for such a thing, like a pipe.
 pub fn from_mode(mode: u32) -> Option<u32> {

@@ -2,11 +2,11 @@
 # Runs the tests on Linux from a PC with Windows, in Git Bash, without a compiler or anything else on the Linux side: builds them here, against the
 # stand-ins that build-linux.sh makes, and runs them in WSL, each test in a process of its own, twelve at once, in memory. Three to four minutes.
 #
-#   tools/linux/tests.sh [NAME of a test program...]          furl_engine cli archives codecs formats images inside versions
+#   tools/linux/tests.sh [NAME of a test program...]          furl_engine furl cli archives codecs formats windows10 images inside versions
 #
 # CPUS=0-15 keeps it on these processors of the Linux side: which ones of the PC they are is up to Windows, but it leaves half of a PC with 32 to others.
 # LINUX=name says which system of WSL does it. It is not ended afterwards: wsl --terminate NAME. Tests of archives of other kinds need libarchive.so.13
-# and 7z.so there, and say so: without these they do not count as failures. A few look for files under the path of this PC, for which a folder with that name is made.
+# and 7z.so there, and say so: without these they do not count as failures. LIBRARIES=folder brings them along for a system that has not installed them. A few look for files under the path of this PC, for which a folder with that name is made.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
 cd "$(dirname "$0")/../.."
@@ -26,12 +26,14 @@ grep -q Executable "$built" || { tail -5 "$built"; exit 1; }
 system=(); [ -z "${LINUX:-}" ] || system=(-d "$LINUX")
 # the script for the other side comes from the end of this file
 sed '1,/^exit$/d' "$0" > "target/$target/tests.sh"
-here=$(wsl.exe "${system[@]}" -- wslpath -a "$root" | tr -d '\r\0')
-python tools/benchlock.py --limit 900 -- "$(cygpath -w "$SYSTEMROOT/System32/wsl.exe")" "${system[@]}" -- ${CPUS:+taskset -c "$CPUS"} bash "$here/target/$target/tests.sh" "$here" "$root" "$@"
+there() { wsl.exe "${system[@]}" -- wslpath -a "$1" | tr -d '\r\0'; }
+here=$(there "$root")
+[ -z "${LIBRARIES:-}" ] || libraries=$(there "$(cygpath -m "$LIBRARIES")")
+python tools/benchlock.py --limit 900 -- "$(cygpath -w "$SYSTEMROOT/System32/wsl.exe")" "${system[@]}" -- ${libraries:+env "LIBRARIES=$libraries"} ${CPUS:+taskset -c "$CPUS"} bash "$here/target/$target/tests.sh" "$here" "$root" "$@"
 exit
 # ---- on Linux: tests.sh SOURCES PATH-ON-WINDOWS [NAME...]
 here=$1 windows=${2//\//\\}; shift 2 # wsl.exe takes backslashes away
-all=(furl_engine cli archives codecs formats images inside versions)
+all=(furl_engine furl cli archives codecs formats windows10 images inside versions)
 [ $# = 0 ] || all=("$@")
 # never below /dev: Furl makes no images of anything there
 export room=$(mktemp -d /tmp/furl-tests-XXXXXX)
@@ -50,8 +52,10 @@ done
 cp "$here/target/x86_64-unknown-linux-gnu/sizes/furl" "$room/bin/$windows\\target\\x86_64-unknown-linux-gnu\\sizes\\furl"
 chmod +x "$room"/bin/*
 export PATH=$room/bin:$PATH
+# Furl looks for 7z.so beside itself first
+[ -z "${LIBRARIES:-}" ] || { cp "$LIBRARIES"/*.so* "$room/bin/"; export LD_LIBRARY_PATH=$room/bin; }
 for b in "${all[@]}"; do
-    case $b in furl_engine) d=furl-engine ;; cli) d=furl-cli ;; *) d=furl-tests ;; esac
+    case $b in furl_engine) d=furl-engine ;; cli | furl) d=furl-cli ;; *) d=furl-tests ;; esac
     # one that cannot say which tests it has must not pass for one whose tests are all good
     if ! listed=$(cd "$room/crates/$d" && "$room/bin/$b" --list 2>&1) ||
         [ "$(grep -c ': test$' <<< "$listed")" != "$(sed -n 's/^\([0-9]*\) tests*, .*/\1/p' <<< "$listed")" ]; then
@@ -63,20 +67,22 @@ done
 one() {
     read -r b d t <<< "$1"
     own=$(mktemp -d "$room/t/XXXXXX")
-    if (cd "$room/crates/$d" && TMPDIR=$own timeout 600 "$room/bin/$b" --exact "$t") > "$own.out" 2>&1; then
+    # one that was not found is none that went well
+    if (cd "$room/crates/$d" && TMPDIR=$own timeout 600 "$room/bin/$b" --exact "$t") > "$own.out" 2>&1 &&
+        grep -qE '^test result: ok\. (1 passed; 0 failed; 0|0 passed; 0 failed; 1) ignored' "$own.out"; then
         echo "good $b: $t"
     else
-        echo "FAILED $b: $t: $(grep -m 1 -A 3 panicked "$own.out" | tail -n +2 | grep -v RUST_BACKTRACE | tr '\n' ' ' | cut -c1-200)"
+        echo "FAILED $b: $t: $(grep -m 1 -A 3 panicked "$own.out" | tail -n +2 | grep -v RUST_BACKTRACE | tr '\n' ' ' | cut -c1-400)"
     fi
     rm -rf "$own" "$own.out"
 }
 export -f one
 xargs -a "$room/list" -d '\n' -P 12 -I{} bash -c 'one "$1"' _ {} > "$room/out"
 grep '^FAILED' "$room/out" | sort
-# what needs a library that is not installed here cannot work, which is no fault of Furl
+# What needs a library that is not installed here cannot work, which is no fault of Furl. It says so itself: the name of a test says nothing about why it has failed.
 excused='^FAILED for want of nothing$'
-PATH=$PATH:/usr/sbin:/sbin ldconfig -p | grep -q 'libarchive\.so\.13' || excused+='\|^FAILED.*libarchive'
-ls /usr/{lib,libexec,lib64,local/lib}/7zip/7z.so 2> /dev/null | grep -q . || excused+='\|^FAILED.*7z'
+[ -e "$room/bin/libarchive.so.13" ] || PATH=$PATH:/usr/sbin:/sbin ldconfig -p | grep -q 'libarchive\.so\.13' || excused+='\|^FAILED [^ ]*: [^ ]*: .*need the library libarchive\.so\.13\|^FAILED [^ ]*: behind_a_program: 7z: "7z\.exe" is not an archive'
+ls "$room/bin/7z.so" /usr/{lib,libexec,lib64,local/lib}/7zip/7z.so 2> /dev/null | grep -q . || excused+='\|^FAILED [^ ]*: [^ ]*: a\.7z.*This archive is encrypted in a way that Furl does not support'
 good=$(grep -c '^good' "$room/out") bad=$(grep -c '^FAILED' "$room/out") wanting=$(grep -c "$excused" "$room/out") count=$(wc -l < "$room/list")
 echo "$good of $count passed, $bad failed, of these $wanting for want of a library that is not installed"
 [ "$bad" = "$wanting" ] && [ $((good + bad)) = "$count" ]

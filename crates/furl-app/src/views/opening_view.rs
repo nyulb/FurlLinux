@@ -28,7 +28,7 @@ impl OpeningView {
             app: app.clone(),
             text,
             note,
-            cancel: Button::plain("Cancel"),
+            cancel: Button::plain(t!("Cancel")),
             places: Cell::default(),
         });
         view.add(view.cancel.clone()).set_tag("cancel");

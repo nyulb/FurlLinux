@@ -7,7 +7,7 @@ use furl_engine::{AboutLinks, Conflict, Errc, Error, Format, LinkOutside, Method
 
 use crate::base::geom::*;
 use crate::base::kinds::kind_of;
-use crate::base::{SYSTEM, format};
+use crate::base::{SYSTEM, format, words};
 use crate::core::archive_model::ArchiveModel;
 use crate::core::job::Existing;
 use crate::core::names::visible_name;
@@ -48,7 +48,7 @@ impl PasswordBody {
     fn new(wrong: bool) -> Rc<Self> {
         let body = Rc::new_cyclic(|me: &Weak<Self>| Self {
             base: Base::new(me),
-            field: TextField::new("Password", "Password"),
+            field: TextField::new(t!("Password"), t!("Password")),
             wrong: Cell::new(wrong),
             note: Cell::default(),
         });
@@ -79,14 +79,14 @@ impl Widget for PasswordBody {
     fn paint(&self, c: &Canvas) {
         self.paint_children(c);
         if self.wrong.get() {
-            c.text(self.note.get(), "That password does not open this archive.", Type::Caption, c[Tok::Bad]);
+            c.text(self.note.get(), t!("That password does not open this archive."), Type::Caption, c[Tok::Bad]);
         }
     }
 }
 pub fn password_dialog(
     archive: &str, wrong: bool, ok: impl Fn(String) + 'static, cancel: impl Fn() + 'static,
 ) -> Rc<Dialog> {
-    let dialog = Dialog::new("Password needed", format!("Type the password for {archive}."), 420.0);
+    let dialog = Dialog::new(t!("Password needed"), t!("Type the password for {}.", archive), 420.0);
     dialog.set_icon(Icon::Lock, Tok::Accent);
     let field = dialog.set_body(PasswordBody::new(wrong)).field.clone();
     dialog.set_first_focus(&*field);
@@ -96,10 +96,10 @@ pub fn password_dialog(
             ok(field.text());
         }
     };
-    dialog.add_button("Open", Look::Accent, open).set_tag("ok");
+    dialog.add_button(t!("Open"), Look::Accent, open).set_tag("ok");
     let cancel = Rc::new(cancel);
     let also = cancel.clone();
-    dialog.add_button("Cancel", Look::Plain, move || also()).set_tag("cancel");
+    dialog.add_button(t!("Cancel"), Look::Plain, move || also()).set_tag("cancel");
     dialog.on_cancel.set(move || cancel());
     dialog
 }
@@ -117,7 +117,7 @@ impl ConflictBody {
         let body = Rc::new_cyclic(|me: &Weak<Self>| Self {
             base: Base::new(me),
             question,
-            rest: Checkbox::new("Do the same for the rest"),
+            rest: Checkbox::new(t!("Do the same for the rest")),
             cards: Cell::default(),
         });
         body.add(body.rest.clone()).set_tag("rest");
@@ -133,10 +133,10 @@ impl ConflictBody {
         let first = words.cut_top(19.0, 0.0);
         let used = c.text(first, title, Type::RowStrong, c[Tok::Text1]);
         if newer {
-            let width = c.measure("Newer", Type::Caption).w + 14.0;
+            let width = c.measure(t!("Newer"), Type::Caption).w + 14.0;
             let chip = rect(first.x + used + 8.0, first.centre().y - 9.0, width, 18.0);
             c.stroke(chip, c[Tok::Good], 9.0);
-            c.text(chip, "Newer", Type::Caption.centre(), c[Tok::Good]);
+            c.text(chip, t!("Newer"), Type::Caption.centre(), c[Tok::Good]);
         }
         let facts = format!("{}, {}", format::size(bytes), format::date(modified));
         c.text(words, &facts, Type::Caption.tabular(), c[Tok::Text2]);
@@ -157,15 +157,15 @@ impl Widget for ConflictBody {
     fn paint(&self, c: &Canvas) {
         let ([there, new], q) = (self.cards.get(), &self.question);
         let (old, other) = (q.existing_modified, q.incoming_modified);
-        self.card(c, there, "Already there", q.existing_size, old, old > other);
-        self.card(c, new, "In the archive", q.incoming_size, other, other > old);
+        self.card(c, there, t!("Already there"), q.existing_size, old, old > other);
+        self.card(c, new, t!("In the archive"), q.incoming_size, other, other > old);
         self.paint_children(c);
     }
 }
 pub fn conflict_dialog(q: Existing, answer: impl Fn(Conflict, bool) + 'static) -> Rc<Dialog> {
     let folder = q.destination.parent().unwrap_or(Path::new("")).display().to_string();
-    let title = format!("{} already exists", name_of(&q.destination));
-    let dialog = Dialog::new(title, format!("In {folder}"), 460.0);
+    let title = t!("{} already exists", name_of(&q.destination));
+    let dialog = Dialog::new(title, t!("In {}", folder), 460.0);
     dialog.set_icon(Icon::Warning, Tok::Warn);
     let rest = Rc::downgrade(&dialog.set_body(ConflictBody::new(q)).rest);
     let answer = Rc::new(answer);
@@ -173,10 +173,10 @@ pub fn conflict_dialog(q: Existing, answer: impl Fn(Conflict, bool) + 'static) -
         let (rest, answer) = (rest.clone(), answer.clone());
         move || answer(choice, choice != Conflict::Abort && rest.upgrade().is_some_and(|rest| rest.on()))
     };
-    dialog.add_button("Replace", Look::Accent, choose(Conflict::Replace)).set_tag("replace");
-    dialog.add_button("Skip", Look::Plain, choose(Conflict::Skip)).set_tag("skip");
-    dialog.add_button("Keep both", Look::Plain, choose(Conflict::Rename)).set_tag("both");
-    dialog.add_button("Cancel", Look::Plain, choose(Conflict::Abort)).set_tag("cancel");
+    dialog.add_button(t!("Replace"), Look::Accent, choose(Conflict::Replace)).set_tag("replace");
+    dialog.add_button(t!("Skip"), Look::Plain, choose(Conflict::Skip)).set_tag("skip");
+    dialog.add_button(t!("Keep both"), Look::Plain, choose(Conflict::Rename)).set_tag("both");
+    dialog.add_button(t!("Cancel"), Look::Plain, choose(Conflict::Abort)).set_tag("cancel");
     dialog.on_cancel.set(choose(Conflict::Abort));
     dialog
 }
@@ -191,8 +191,8 @@ impl LinksBody {
     const AROUND: f32 = 4.0;
 
     fn new(links: &[LinkOutside]) -> Rc<Self> {
-        let leads_to = |x: &LinkOutside| (name_of(&x.path), format!("leads to {}", x.to.display()));
-        let list = FileList::new("Links", true, links.iter().map(leads_to).collect());
+        let leads_to = |x: &LinkOutside| (name_of(&x.path), t!("leads to {}", x.to.display()));
+        let list = FileList::new(t!("Links"), true, links.iter().map(leads_to).collect());
         let body = Rc::new_cyclic(|me: &Weak<Self>| Self { base: Base::new(me), list });
         body.add(body.list.clone()).set_tag("links");
         body
@@ -219,12 +219,18 @@ pub fn links_dialog(links: &[LinkOutside], more: bool, answer: impl Fn(AboutLink
     let n = links.len() as u64;
     let (title, text) = match more {
         false => {
-            let title = format!("{} out of what you chose", format::plural(n, "link leads", "links lead"));
-            (title, "Should what is there go into the archive as well?")
+            let title = match n {
+                1 => t!("1 link leads out of what you chose").into(),
+                _ => t!("{} links lead out of what you chose", format::count(n)),
+            };
+            (title, t!("Should what is there go into the archive as well?"))
         }
         true => {
-            let title = format!("{} elsewhere", format::plural(n, "more link leads", "more links lead"));
-            (title, "Found in what you have just included. Should what is there go into the archive as well?")
+            let title = match n {
+                1 => t!("1 more link leads elsewhere").into(),
+                _ => t!("{} more links lead elsewhere", format::count(n)),
+            };
+            (title, t!("Found in what you have just included. Should what is there go into the archive as well?"))
         }
     };
     let dialog = Dialog::new(title, text, 460.0);
@@ -235,9 +241,9 @@ pub fn links_dialog(links: &[LinkOutside], more: bool, answer: impl Fn(AboutLink
         let answer = answer.clone();
         move || answer(choice)
     };
-    dialog.add_button("Include", Look::Accent, choose(AboutLinks::Follow)).set_tag("include");
-    dialog.add_button("Leave out", Look::Plain, choose(AboutLinks::LeaveOut)).set_tag("leave-out");
-    dialog.add_button("Cancel", Look::Plain, choose(AboutLinks::Abort)).set_tag("cancel");
+    dialog.add_button(t!("Include"), Look::Accent, choose(AboutLinks::Follow)).set_tag("include");
+    dialog.add_button(t!("Leave out"), Look::Plain, choose(AboutLinks::LeaveOut)).set_tag("leave-out");
+    dialog.add_button(t!("Cancel"), Look::Plain, choose(AboutLinks::Abort)).set_tag("cancel");
     dialog.on_cancel.set(choose(AboutLinks::Abort));
     dialog
 }
@@ -256,56 +262,60 @@ impl InfoBody {
         let info = model.info();
         let own = info.format.is_own();
         let folder = path.parent().unwrap_or(Path::new("")).display().to_string();
-        let mut facts = vec![("Location", folder)];
+        let mut facts = vec![(t!("Location"), folder)];
         if info.created != 0 {
-            facts.push(("Created", format::date(info.created)));
+            facts.push((t!("Created"), format::date(info.created)));
         }
         let (files, folders) = (
             format::plural(info.files.into(), "file", "files"),
             format::plural(info.folders.into(), "folder", "folders"),
         );
-        facts.push(("Contents", format!("{files}, {folders}")));
+        facts.push((t!("Contents"), format!("{files}, {folders}")));
         let (before, after) = (format::size(info.bytes_unpacked), format::size(info.bytes_packed));
-        let all = if info.versions.is_empty() { "" } else { "all versions " };
-        facts.push(("Size", format!("{before}, {all}packed to {after}")));
+        let all = if info.versions.is_empty() { "" } else { t!("all versions ") };
+        facts.push((t!("Size"), t!("{}, {}packed to {}", before, all, after)));
         if let [first, ..] = &info.versions[..] {
             let count = format::count(info.versions.len() as u64);
             let shown = info.version;
-            facts.push(("Versions", format!("{count}, since {}. This is number {shown}", format::date(first.created))));
+            facts.push((
+                t!("Versions"),
+                t!("{}, since {}. This is number {}", count, format::date(first.created), shown),
+            ));
         }
         if info.bytes_deduplicated != 0 {
-            facts.push(("Duplicates", format!("{} stored only once", format::size(info.bytes_deduplicated))));
+            facts.push((t!("Duplicates"), t!("{} stored only once", format::size(info.bytes_deduplicated))));
         }
         // Other programs do not write down how they packed.
         if own {
-            let level = ["None, only packaged", "Fast", "Balanced", "Maximum"][info.level as usize];
-            facts.push(("Level", level.into()));
+            let level = [t!("None, only packaged"), t!("Fast"), t!("Balanced"), t!("Maximum"), t!("Ultra")]
+                [info.level as usize];
+            facts.push((t!("Level"), level.into()));
         }
         let opens = engine::settings_of(path).open;
         if !opens.is_empty() {
-            facts.push(("Opens then", visible_name(&opens)));
+            facts.push((t!("Opens then"), visible_name(&opens)));
         }
         let protection = match info.format {
-            _ if !info.encrypted => "None",
-            Format::Furl | Format::SelfExtracting => "Password, file names included",
-            Format::Zip => "Password, but not for file names",
-            _ => "Password",
+            _ if !info.encrypted => t!("None"),
+            Format::Furl | Format::SelfExtracting => t!("Password, file names included"),
+            Format::Zip => t!("Password, but not for file names"),
+            _ => t!("Password"),
         };
-        facts.push(("Protection", protection.into()));
+        facts.push((t!("Protection"), protection.into()));
         let name = &info.format_name;
         facts.push((
-            "Format",
+            t!("Format"),
             match own {
                 true => {
                     let blocks = format::plural(info.blocks.into(), "block", "blocks");
-                    format!("{name}, version {}, {blocks}", info.format_version)
+                    t!("{}, version {}, {}", name, info.format_version, blocks)
                 }
                 false if info.can_change => name.clone(),
-                false => format!("{name}, can only be read"),
+                false => t!("{}, can only be read", name),
             },
         ));
         if !info.comment.is_empty() {
-            facts.push(("Comment", info.comment.clone()));
+            facts.push((t!("Comment"), info.comment.clone()));
         }
         // Many kinds have only one method, and that says no more than the lines above.
         let methods = if own || info.methods.len() > 1 { info.methods.clone() } else { Vec::new() };
@@ -317,7 +327,7 @@ impl InfoBody {
     }
 }
 fn sizes(m: &MethodShare) -> String {
-    format!("{} to {}", format::size(m.bytes_in), format::size(m.bytes_packed))
+    t!("{} to {}", format::size(m.bytes_in), format::size(m.bytes_packed))
 }
 impl Widget for InfoBody {
     fn base(&self) -> &Base {
@@ -341,11 +351,11 @@ impl Widget for InfoBody {
         r.cut_top(11.0, 0.0);
         c.hline(r.x, r.right(), r.y, c[Tok::Line]);
         r.cut_top(11.0, 0.0);
-        c.text(r.cut_top(24.0, 0.0), HOW_PACKED, Type::RowStrong, c[Tok::Text1]);
+        c.text(r.cut_top(24.0, 0.0), words::of(HOW_PACKED), Type::RowStrong, c[Tok::Text1]);
         let most = self.methods.iter().map(|m| m.bytes_in).max().unwrap_or(0).max(1);
         for m in &self.methods {
             let mut line = r.cut_top(26.0, 0.0);
-            c.text(line.cut_left((NAME_WIDTH + 24.0) * room, 0.0), &m.name, Type::Row, c[Tok::Text2]);
+            c.text(line.cut_left((NAME_WIDTH + 24.0) * room, 0.0), &words::of_any(&m.name), Type::Row, c[Tok::Text2]);
             c.text(line.cut_right(148.0 * room, 0.0), &sizes(m), Type::Row.end().tabular(), c[Tok::Text2]);
             line.cut_right(16.0, 0.0);
             // The long bar is what went in, the solid part what came out.
@@ -362,9 +372,9 @@ impl Widget for InfoBody {
     fn label(&self) -> String {
         let mut out: String = self.facts.iter().map(|(name, value)| format!("{name}: {value}\n")).collect();
         if !self.methods.is_empty() {
-            out += &format!("{HOW_PACKED}\n");
+            out += &(words::of(HOW_PACKED).to_string() + "\n");
         }
-        out.extend(self.methods.iter().map(|m| format!("{}: {}\n", m.name, sizes(m))));
+        out.extend(self.methods.iter().map(|m| format!("{}: {}\n", words::of_any(&m.name), sizes(m))));
         out
     }
 }
@@ -373,7 +383,7 @@ pub fn info_dialog(model: &ArchiveModel, path: &Path) -> Rc<Dialog> {
     let scroll = dialog.set_body(ScrollView::new());
     scroll.set_bleed(16.0); // the bar lives in the dialog's margin
     scroll.set_content(InfoBody::new(model, path)).set_tag("facts");
-    dialog.add_button("Close", Look::Plain, || {}).set_tag("ok");
+    dialog.add_button(t!("Close"), Look::Plain, || {}).set_tag("ok");
     dialog
 }
 
@@ -382,41 +392,42 @@ pub fn info_dialog(model: &ArchiveModel, path: &Path) -> Rc<Dialog> {
 /// What an error says beyond the one sentence, for whoever wants to know.
 pub fn error_details(e: &Error) -> String {
     let kind = match e.code {
-        Errc::Cancelled => "cancelled",
-        Errc::NotFound => "not found",
-        Errc::AccessDenied => "access denied",
-        Errc::AlreadyExists => "already exists",
-        Errc::DiskFull => "disk full",
-        Errc::Io => "input/output error",
-        Errc::NotAnArchive => "not an archive",
-        Errc::UnsupportedVersion => "unsupported version",
-        Errc::Corrupt => "damaged data",
-        Errc::PasswordRequired => "password required",
-        Errc::WrongPassword => "wrong password",
-        Errc::OutOfMemory => "out of memory",
-        Errc::InvalidArgument => "invalid argument",
-        Errc::Unsupported => "not supported",
+        Errc::Cancelled => t!("cancelled"),
+        Errc::NotFound => t!("not found"),
+        Errc::AccessDenied => t!("access denied"),
+        Errc::AlreadyExists => t!("already exists"),
+        Errc::DiskFull => t!("disk full"),
+        Errc::Io => t!("input/output error"),
+        Errc::NotAnArchive => t!("not an archive"),
+        Errc::UnsupportedVersion => t!("unsupported version"),
+        Errc::Corrupt => t!("damaged data"),
+        Errc::PasswordRequired => t!("password required"),
+        Errc::WrongPassword => t!("wrong password"),
+        Errc::OutOfMemory => t!("out of memory"),
+        Errc::InvalidArgument => t!("invalid argument"),
+        Errc::Unsupported => t!("not supported"),
     };
     let mut out = String::new();
     if !e.detail.is_empty() {
-        out += &format!("{}\n", e.detail);
+        out += &(words::of_any(&e.detail) + "\n");
     }
     if !e.path.as_os_str().is_empty() {
         out += &format!("{}\n", e.path.display());
     }
-    out += &format!("Kind: {kind}");
+    out += &t!("Kind: {}", kind);
     if e.os_code != 0 {
         let words = std::io::Error::from_raw_os_error(e.os_code as i32).to_string();
         let words = words.split(" (os error").next().unwrap_or("").trim_end();
-        out += &format!("\n{SYSTEM} error {}: {words}", e.os_code);
+        out += "\n";
+        out += &t!("{} error {}: {}", SYSTEM, e.os_code, words);
     }
     out
 }
 pub fn error_dialog(e: &Error, title: &str) -> Rc<Dialog> {
-    let dialog = Dialog::new(title, e.to_string(), 440.0);
+    let dialog = Dialog::new(title, words::of_error(e), 440.0);
     dialog.set_icon(Icon::Error, Tok::Bad);
     dialog.set_body(Details::new(error_details(e))).set_tag("details");
-    dialog.add_button("Close", Look::Plain, || {}).set_tag("ok");
+    dialog.add_button(t!("Close"), Look::Plain, || {}).set_tag("ok");
     dialog
 }
 
@@ -436,8 +447,8 @@ impl Details {
         let details = Rc::new_cyclic(|me: &Weak<Self>| Self {
             base: Base::new(me),
             text,
-            toggle: Button::new("Details", Icon::ChevronDown, Look::Ghost),
-            copy: Button::new("Copy", Icon::Copy, Look::Ghost),
+            toggle: Button::new(t!("Details"), Icon::ChevronDown, Look::Ghost),
+            copy: Button::new(t!("Copy"), Icon::Copy, Look::Ghost),
             open: Cell::default(),
             centred: Cell::default(),
             on_size: Handler::default(),
@@ -448,7 +459,7 @@ impl Details {
         details.add(details.copy.clone()).show(false);
         details.copy.on_click(when(&me, |d: &Self| {
             d.ui().host().set_clipboard(&d.text);
-            d.ui().toast("Copied", Icon::Check);
+            d.ui().toast(t!("Copied"), Icon::Check);
         }));
         details
     }

@@ -1,10 +1,13 @@
 //! The console of Windows.
 use core::ptr::null;
+use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::io::stdin;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{ERROR_OPERATION_ABORTED, FILETIME, GetLastError, SYSTEMTIME, SetLastError};
 use windows_sys::Win32::System::Console::*;
+use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 /// Other tools of Windows look for lines that end like this.
@@ -19,9 +22,20 @@ pub fn is_terminal() -> bool {
 }
 
 static WHEN_CANCELLED: OnceLock<fn()> = OnceLock::new();
+static PRESSED: AtomicBool = AtomicBool::new(false);
+/// While somebody is asked something.
+static ASKS: AtomicBool = AtomicBool::new(false);
+/// Windows calls this in a thread of its own.
 unsafe extern "system" fn on_ctrl_c(_: u32) -> i32 {
+    PRESSED.store(true, SeqCst);
     if let Some(f) = WHEN_CANCELLED.get() {
         f();
+    }
+    // Ctrl+C only ends a reading that has begun. If it comes a moment before, that would wait for a line that nobody is going to type.
+    let begin = Instant::now();
+    while ASKS.load(SeqCst) && begin.elapsed() < Duration::from_secs(5) {
+        unsafe { CancelIoEx(GetStdHandle(STD_INPUT_HANDLE), null()) };
+        std::thread::sleep(Duration::from_millis(1));
     }
     1
 }
@@ -44,8 +58,13 @@ pub fn answer(secret: bool) -> Option<String> {
             if secret {
                 SetConsoleMode(keyboard, mode & !ENABLE_ECHO_INPUT);
             }
-            let (mut all, mut part) = (Vec::new(), [0u16; 256]);
+            // Windows 10 takes no more letters for a line than there is room for here, and does not say so. Windows 11 gives the rest the next time.
+            let (mut all, mut part) = (Vec::new(), [0u16; 8192]);
+            ASKS.store(true, SeqCst);
             let good = loop {
+                if PRESSED.load(SeqCst) {
+                    break false;
+                }
                 let mut n = 0;
                 SetLastError(0);
                 let read = ReadConsoleW(keyboard, part.as_mut_ptr().cast(), part.len() as u32, &mut n, null());
@@ -57,6 +76,7 @@ pub fn answer(secret: bool) -> Option<String> {
                     break true;
                 }
             };
+            ASKS.store(false, SeqCst);
             SetConsoleMode(keyboard, mode);
             if !good {
                 return None;

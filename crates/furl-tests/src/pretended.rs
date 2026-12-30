@@ -18,10 +18,23 @@ pub enum Mistake {
     Finish,
     End,
     Letter,
+    /// It has room for a single block, and the first one takes its time.
+    Slow,
+    /// The first block never gets done, and at some time it says so, as after a wait that has been too long.
+    Hangs,
 }
 impl Mistake {
-    pub const ALL: [Self; 7] =
-        [Self::None, Self::Late, Self::NotThere, Self::Begin, Self::Finish, Self::End, Self::Letter];
+    pub const ALL: [Self; 9] = [
+        Self::None,
+        Self::Late,
+        Self::NotThere,
+        Self::Begin,
+        Self::Finish,
+        Self::End,
+        Self::Letter,
+        Self::Slow,
+        Self::Hangs,
+    ];
 }
 
 /// It has the processor do the work.
@@ -35,6 +48,9 @@ pub struct Pretended {
 }
 static HOW: Mutex<Mistake> = Mutex::new(Mistake::None);
 static DONE: AtomicU32 = AtomicU32::new(0);
+/// Cards that are open, and blocks that somebody waits for right now.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+static WAITING: AtomicUsize = AtomicUsize::new(0);
 impl Pretended {
     /// For as long as the result lives, all blocks of so many symbols or more may go to a card: this one, or the one that the PC has indeed.
     pub fn card(how: Option<Mistake>, least: u64, program: Program) -> Card {
@@ -51,17 +67,31 @@ impl Pretended {
     pub fn blocks() -> u32 {
         DONE.load(Relaxed)
     }
+    /// How many cards nobody has closed yet.
+    pub fn still_open() -> usize {
+        OPEN.load(Relaxed)
+    }
+    /// Whether somebody waits for a block that takes its time.
+    pub fn is_at_work() -> bool {
+        WAITING.load(Relaxed) != 0
+    }
     fn open() -> Option<Box<dyn Helper>> {
         let how = *HOW.lock().unwrap_or_else(|e| e.into_inner());
         if how == Mistake::Late {
             std::thread::sleep(Duration::from_millis(300));
         }
         let (made, begun) = (AtomicUsize::new(0), AtomicU32::new(0));
+        OPEN.fetch_add(1, Relaxed);
         let card = Self { how, made, free: Mutex::default(), places: Default::default(), begun };
         (how != Mistake::NotThere && card.grow()).then(|| Box::new(card) as _)
     }
     fn wrong(&self, how: Mistake) -> bool {
         self.how == how && self.begun.load(Relaxed) > 2
+    }
+}
+impl Drop for Pretended {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Relaxed);
     }
 }
 pub struct Card([u64; 2]);
@@ -77,10 +107,11 @@ impl Drop for Card {
 impl Helper for Pretended {
     fn grow(&self) -> bool {
         let k = self.made.fetch_add(1, Relaxed);
-        if k < self.places.len() {
+        let room = if matches!(self.how, Mistake::Slow | Mistake::Hangs) { 1 } else { self.places.len() };
+        if k < room {
             self.give_back(k);
         }
-        k < self.places.len()
+        k < room
     }
     fn has_room(&self) -> bool {
         !self.free.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
@@ -107,6 +138,12 @@ impl Helper for Pretended {
         !self.wrong(Mistake::Begin)
     }
     fn finish(&self, _: usize) -> bool {
+        if matches!(self.how, Mistake::Slow | Mistake::Hangs) && self.begun.load(Relaxed) == 1 {
+            WAITING.fetch_add(1, Relaxed);
+            std::thread::sleep(Duration::from_millis(400));
+            WAITING.fetch_sub(1, Relaxed);
+            return self.how == Mistake::Slow;
+        }
         !self.wrong(Mistake::Finish)
     }
     fn text(&self, place: usize) -> &[u8] {

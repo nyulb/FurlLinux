@@ -93,9 +93,28 @@ pub unsafe fn give_back(at: *mut u8, _bytes: usize) {
 pub fn available() -> u64 {
     status().ullAvailPhys
 }
+/// All that the PC has.
+pub fn installed() -> u64 {
+    status().ullTotalPhys
+}
 /// What programs can still ask for before the system refuses, on the disk as well.
 pub fn left_to_ask_for() -> u64 {
     status().ullAvailPageFile
+}
+/// Of this program: what it has in memory, how much of that is its own and no part of a file, and what it has asked for.
+#[cfg(feature = "trace")]
+pub fn memory_in_use() -> [usize; 3] {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
+    let mut now =
+        PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+    unsafe {
+        K32GetProcessMemoryInfo(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            (&raw mut now).cast(),
+            now.cb,
+        )
+    };
+    [now.WorkingSetSize, now.PrivateWorkingSetSize, now.PrivateUsage]
 }
 /// All zero if the system does not say.
 fn status() -> MEMORYSTATUSEX {

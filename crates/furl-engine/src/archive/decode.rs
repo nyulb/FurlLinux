@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-use super::group::{IN_PARTS, Job, METADATA_PART, most_in_parts};
+use super::group::{IN_PARTS, Job, MATCHED, MATCHED_BEFORE, METADATA_PART, SORTED, most_in_parts};
 use super::index::*;
 use crate::base::agenda::{Agenda, Team};
 use crate::base::aside::Aside;
@@ -17,12 +17,26 @@ use crate::base::per_thread::PerThread;
 use crate::base::pool::{Priority, attempt, lock};
 use crate::base::system::raise_priority;
 use crate::base::topology::cache_groups;
-use crate::base::{Buffer, Fault, Handed, Res, SLACK, trace};
+use crate::base::{Buffer, Fault, Handed, Res, SLACK, Sent, trace};
 use crate::card::{self, Help, Helper, LIMITS};
 use crate::codec::text::lzp::histogram;
 use crate::codec::text::words::Dictionary;
 use crate::codec::text::{lzp, wide};
-use crate::codec::{bwt, exe, jpeg, lz, quick, replay, runs, samples};
+use crate::codec::{bwt, columns, exe, foretell, jpeg, lines, lz, mix, quick, replay, runs, samples, targets, weighed};
+
+/// What stands beside a piece of a program: for the instructions of x86, and for the targets.
+fn both_sides(transform: u8, side: &[u8]) -> Res<(&[u8], &[u8])> {
+    match transform & WITH_SIDE {
+        CODE => Ok((side, &[])),
+        TARGETS => Ok((&[], side)),
+        WITH_SIDE => {
+            let mut r = ByteReader::new(side);
+            let code = r.sized();
+            if r.ok() { Ok((code, r.rest())) } else { Err(Fault::Damaged) }
+        }
+        _ => Ok((&[], &[])),
+    }
+}
 
 /// A part of a group that somebody wants.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +59,30 @@ pub struct Ends<'a> {
     pub earlier: &'a (dyn Fn(u64, &mut [u8]) -> Res + Sync),
 }
 
+/// What stands in front of samples: what they are like.
+fn read_shape(r: &mut ByteReader, vintage: Vintage) -> Option<samples::Shape> {
+    let kind = r.byte();
+    let mut s = samples::Shape::default();
+    let mut more = 0;
+    if vintage == Vintage::First {
+        (s.width, s.big, s.negative, s.channels) = (1 + (kind & 1), kind & 2 != 0, kind & 4 != 0, 1 + (kind >> 3));
+    } else {
+        (s.width, s.big, s.negative) = (1 + (kind & 3), kind & 4 != 0, kind & 8 != 0);
+        s.channels = 1 + (kind >> 4);
+        if s.width > 2 {
+            more = r.byte();
+            (s.float, s.rest, s.scale) = (more & 1 != 0, more & 2 != 0, r.byte() as i8);
+            if more & 4 != 0 {
+                s.gain = r.bytes(8).try_into().map_or(0, u64::from_le_bytes);
+            }
+        }
+    }
+    s.row = r.number_up_to(samples::MAX_ROW.into()) as u32;
+    s.skip = r.number_up_to(63) as u32;
+    // Nobody has written any other bit so far. Whoever comes upon one must not make something else of the samples.
+    (r.ok() && s.valid() && more < 8).then_some(s)
+}
+
 /// Copies that it takes to restore the parts of a group that somebody wants.
 struct Copies<'a> {
     /// What has been opened and is to be made again.
@@ -62,7 +100,7 @@ impl<'a> Copies<'a> {
         let remakes: Vec<&Remake> = heap::gather(group.remakes.iter().filter(is_wanted));
         if let Some(wanted) = &mut wanted {
             for x in &remakes {
-                wanted.add(x.from - x.window, x.window + x.content);
+                x.needs().into_iter().for_each(|(at, size)| wanted.add(at, size));
                 wanted.add(x.notes, x.notes_size);
             }
         }
@@ -124,7 +162,11 @@ pub fn decode_group(
         everything: wanted.is_empty(),
         words: OnceLock::new(),
         samples_space: Stock::new(),
+        columns_space: Stock::new(),
         photos_space: Stock::new(),
+        mix_space: Stock::new(),
+        foretell_space: Stock::new(),
+        weigh_space: Stock::new(),
         sort_space: Stock::new(),
         help,
     };
@@ -134,6 +176,72 @@ pub fn decode_group(
     d.fill_holes(&copies.near)?;
     d.make_copies(&copies.near)?;
     d.make_again(copies.remakes)
+}
+
+/// Which blocks of a group cannot be restored: those whose bytes are not what they were, and LZ blocks that need one of these. Foretold ones lie in the same stream and need nobody, but others copy from them. Reads all of the group.
+pub fn lost_blocks(group: &Group, payload: &(dyn Fn(usize) -> Res<Buffer<u8>> + Sync), job: Job) -> Res<Vec<bool>> {
+    let nothing = || Err(Fault::Damaged);
+    let ends = Ends { raw: &nothing, payload, ready: &|_, _| Ok(()), earlier: &|_, _| Err(Fault::Damaged) };
+    let d = Decoder {
+        group,
+        ends,
+        job,
+        live: LiveMap::new(&group.repeats, group.whole()),
+        wanted: Ranges::default(),
+        everything: true,
+        words: OnceLock::new(),
+        samples_space: Stock::new(),
+        columns_space: Stock::new(),
+        mix_space: Stock::new(),
+        foretell_space: Stock::new(),
+        weigh_space: Stock::new(),
+        photos_space: Stock::new(),
+        sort_space: Stock::new(),
+        help: None,
+    };
+    let lost: Vec<AtomicBool> = heap::gather(group.blocks.iter().map(|_| AtomicBool::new(false)));
+    let is_lost = |r: Res| match r {
+        Err(e) if e.is_damage() => Ok(true),
+        r => r.map(|()| false),
+    };
+    job.pool.each(lost.len(), Priority::Normal, |i| {
+        lost[i].store(is_lost(d.checked(i).map(|_| ()))?, Ordering::Relaxed);
+        Ok(())
+    })?;
+    for which in [Lane::Code, Lane::Text] {
+        let of_lane = |(b, lost): (&Block, &AtomicBool)| {
+            b.codec.is_in_stream() && b.lane == which && lost.load(Ordering::Relaxed)
+        };
+        if !group.blocks.iter().zip(&lost).any(of_lane) {
+            continue;
+        }
+        let lane = LzLane::new(&d, which)?;
+        // What each of them needs is known when it has been decoded by itself. That is always something before it.
+        let mut needs: Vec<Vec<usize>> = heap::filled(Vec::new(), lane.blocks.len());
+        let filled = lane.filled();
+        job.pool.each_of(&mut needs, Priority::Normal, |i, needs| {
+            let x = &lane.blocks[i];
+            if !lost[x.index].load(Ordering::Relaxed) {
+                let r = lane.decode_one(x).map(|done| {
+                    // nobody else has it
+                    let copies = unsafe { done.copies.see() };
+                    lane.sources(x, copies, &filled, |k| {
+                        if needs.last() != Some(&k) {
+                            needs.add(k);
+                        }
+                    });
+                });
+                lost[x.index].store(is_lost(r)?, Ordering::Relaxed);
+            }
+            Ok(())
+        })?;
+        for (x, needs) in lane.blocks.iter().zip(needs) {
+            if needs.iter().any(|&k| lost[lane.blocks[k].index].load(Ordering::Relaxed)) {
+                lost[x.index].store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    Ok(heap::gather(lost.into_iter().map(AtomicBool::into_inner)))
 }
 
 /// Disjoint stretches of the group. There can be as many as there are copies, each of which adds one.
@@ -170,6 +278,9 @@ impl Ranges {
     pub fn touches(&self, offset: u64, size: u64) -> bool {
         // the last one that begins before the end
         size != 0 && self.0.range(..offset + size).next_back().is_some_and(|(_, &end)| end > offset)
+    }
+    pub fn has_all_of(&self, offset: u64, size: u64) -> bool {
+        self.0.range(..=offset).next_back().is_some_and(|(_, &end)| end >= offset + size)
     }
     /// Whether it has bytes that are made again there. What lies between slices is not: that is the file's own.
     pub fn has_some_of(&self, x: &Remake) -> bool {
@@ -218,7 +329,11 @@ struct Decoder<'a> {
     everything: bool,
     words: OnceLock<Res<Dictionary>>,
     samples_space: Stock<samples::Workspace>,
+    columns_space: Stock<columns::Workspace>,
     photos_space: Stock<jpeg::Workspace>,
+    mix_space: Stock<mix::Workspace>,
+    foretell_space: Stock<foretell::Workspace>,
+    weigh_space: Stock<weighed::Workspace>,
     sort_space: Stock<bwt::Workspace>,
     help: Option<&'a Help>,
 }
@@ -389,24 +504,7 @@ impl Decoder<'_> {
         let data = self.checked(index)?;
         let mut r = ByteReader::new(&data);
         let vintage = self.group.vintage;
-        let kind = r.byte();
-        let mut s = samples::Shape::default();
-        if vintage == Vintage::First {
-            (s.width, s.big, s.negative, s.channels) = (1 + (kind & 1), kind & 2 != 0, kind & 4 != 0, 1 + (kind >> 3));
-        } else {
-            (s.width, s.big, s.negative) = (1 + (kind & 3), kind & 4 != 0, kind & 8 != 0);
-            s.channels = 1 + (kind >> 4);
-            if s.width > 2 {
-                let more = r.byte();
-                (s.float, s.rest, s.scale) = (more & 1 != 0, more & 2 != 0, r.byte() as i8);
-                if more & 4 != 0 {
-                    s.gain = r.bytes(8).try_into().map_or(0, u64::from_le_bytes);
-                }
-            }
-        }
-        s.row = r.number_up_to(samples::MAX_ROW.into()) as u32;
-        s.skip = r.number_up_to(63) as u32;
-        good(r.ok() && s.valid())?;
+        let s = read_shape(&mut r, vintage).ok_or(Fault::Damaged)?;
         let body = r.rest();
         let _span = trace::span("samples");
         let mut space = self.samples_space.take();
@@ -414,6 +512,17 @@ impl Decoder<'_> {
             self.restore(&self.group.blocks[index].pieces[0], &mut own.room.aside, |to| {
                 let (from, n) = (body.as_ptr(), body.len());
                 good(unsafe { samples::decode(from, n, to.as_mut_ptr(), to.len(), &s, vintage, &mut space) })
+            })
+        })
+    }
+
+    fn restore_columns(&self, index: usize) -> Res {
+        let data = self.checked(index)?;
+        let _span = trace::span("columns");
+        let mut space = self.columns_space.take();
+        PerThread::with(&SPACE, |own| {
+            self.restore(&self.group.blocks[index].pieces[0], &mut own.room.aside, |to| {
+                good(unsafe { columns::decode(&data, to, &mut space) })
             })
         })
     }
@@ -469,7 +578,7 @@ impl Decoder<'_> {
         let size = r.number_up_to(data.len() as u64) as usize;
         let body = r.bytes(if size != 0 { size } else { content } as u64);
         let sides: Vec<&[u8]> =
-            heap::gather(b.pieces.iter().map(|p| if p.transform & CODE != 0 { r.sized() } else { &[][..] }));
+            heap::gather(b.pieces.iter().map(|p| if p.transform & WITH_SIDE != 0 { r.sized() } else { &[][..] }));
         good(r.ok() && r.at_end())?;
         PerThread::with(&SPACE, |space| {
             let Space { quick: own, plain, room, filter, .. } = space;
@@ -501,22 +610,72 @@ impl Decoder<'_> {
         let _span = trace::span("restore code");
         let Room { aside, code, narrow } = room;
         self.restore(p, aside, |to| {
-            if p.transform & CODE == 0 {
+            if p.transform & WITH_SIDE == 0 {
                 return self.restore_text(p, main, to, narrow);
             }
-            // it may write a little past the end, which can belong to a neighbour
-            code.resize(to.len());
-            good(unsafe { filter.decode(main, side, code.mut_ptr(), to.len()) })?;
-            to.copy_from_slice(code);
-            Ok(())
+            let (operands, calls) = both_sides(p.transform, side)?;
+            if p.transform & CODE != 0 {
+                // it may write a little past the end, which can belong to a neighbour
+                code.resize(to.len());
+                good(unsafe { filter.decode(main, operands, code.mut_ptr(), to.len()) })?;
+                to.copy_from_slice(code);
+            } else {
+                good(main.len() == to.len())?;
+                to.copy_from_slice(main);
+            }
+            if p.transform & TARGETS != 0 { good(targets::restore(to, calls)) } else { Ok(()) }
         })
     }
     fn restore_here(&self, p: &Piece, main: &[u8], side: &[u8]) -> Res {
         PerThread::with(&SPACE, |space| self.restore_matched(p, main, side, &mut space.room, &mut space.filter))
     }
+    /// It takes a while to restore such a block, so others get its first pieces while the last ones are still to come.
+    fn restore_mixed<'t>(&'t self, index: usize, agenda: &Agenda<'t>) -> Res {
+        let data = self.checked(index)?;
+        let b = &self.group.blocks[index];
+        let content = b.content() as usize;
+        let mut r = ByteReader::new(&data);
+        let size = r.number_up_to(data.len() as u64) as usize;
+        let body = r.bytes(if size != 0 { size } else { content } as u64);
+        good(r.ok() && r.at_end())?;
+        // those that are wanted, and where each of them lies
+        let mut at = 0;
+        let places = b.pieces.iter().map(|p| {
+            at += p.coded as usize;
+            (p, at - p.coded as usize..at)
+        });
+        let wanted: Vec<(&Piece, Range<usize>)> = heap::gather(places.filter(|(p, _)| self.needed(p)));
+        let Some((last, rest)) = wanted.split_last() else { return Ok(()) };
+        let plain = Arc::new(Handed::new(Buffer::<u8>::with_size(content)));
+        let to = unsafe { plain.get() }.mut_ptr();
+        // nobody writes there any more once it is said to be ready
+        let part = move |x: &Range<usize>| unsafe { core::slice::from_raw_parts(to.add(x.start), x.len()) };
+        let mut waiting = rest.iter();
+        let mut ready = |done: usize| {
+            while let Some((p, place)) = waiting.as_slice().first().filter(|x| x.1.end <= done) {
+                waiting.next();
+                let (kept, bytes) = (plain.clone(), Sent(part(place)));
+                let p: &'t Piece = p;
+                agenda.add(move |_| {
+                    let _kept = kept;
+                    self.restore_here(p, bytes.get(), &[])
+                });
+            }
+        };
+        if size != 0 {
+            let _span = trace::span("mix");
+            let space = &mut self.mix_space.take();
+            good(unsafe { mix::decode(body.as_ptr(), size, to, content, last.1.end, space, &mut ready) })?;
+        } else {
+            unsafe { core::ptr::copy_nonoverlapping(body.as_ptr(), to, content) };
+        }
+        ready(last.1.end);
+        self.restore_here(last.0, part(&last.1), &[])
+    }
     fn restore_alone(&self, index: usize) -> Res {
         match self.group.blocks[index].codec {
             Codec::Samples => self.restore_samples(index),
+            Codec::Columns => self.restore_columns(index),
             Codec::Quick => self.restore_quick(index),
             Codec::Photos => self.restore_photos(index),
             _ => self.restore_stored(index),
@@ -640,7 +799,22 @@ impl Decoder<'_> {
             // all of that has been restored, and nobody else writes where this goes
             let there = |at: u64, n: u64| unsafe { core::slice::from_raw_parts(raw.add(at as usize), n as usize) };
             let to = |at: u64, n: u64| unsafe { core::slice::from_raw_parts_mut(raw.add(at as usize), n as usize) };
-            let (notes, bytes) = (there(x.notes, x.notes_size), there(x.from - x.window, x.window + x.content));
+            let notes = there(x.notes, x.notes_size);
+            let mut lines = Buffer::<u8>::new();
+            let bytes = match &x.picture {
+                None => there(x.from - x.window, x.window + x.content),
+                Some(p) => {
+                    // the lines that have it, with their filters
+                    let _span = trace::span("filter lines");
+                    let begin = (x.from - x.window - p.at) as usize;
+                    let size = (x.window + x.content) as usize;
+                    let some = p.lines.with(begin..begin + size);
+                    let line = p.lines.size + 1;
+                    lines.resize(some.len() * line);
+                    good(lines::redo(there(p.at, p.lines.whole() as u64), &p.lines, some.clone(), &mut lines))?;
+                    &lines[begin - some.start * line..][..size]
+                }
+            };
             if x.slices.is_empty() {
                 good(replay::play(notes, bytes, x.window as usize, to(x.to, x.size)))?;
             } else {
@@ -665,7 +839,7 @@ impl Decoder<'_> {
         // Large blocks have several parts, which are tasks of their own. Any others are read by the thread that decodes them,
         // so that few are in memory at a time.
         let is_large = |b: &Block| b.content() > 3 << 20;
-        let sorted = (0..blocks.len()).filter(|&i| blocks[i].codec == Codec::Sorted && self.needs(&blocks[i]));
+        let sorted = (0..blocks.len()).filter(|&i| blocks[i].codec.is_sorted() && self.needs(&blocks[i]));
         let sorted: Vec<(usize, OnceLock<SortedBlock>)> = heap::gather(sorted.map(|i| (i, OnceLock::new())));
         self.job.pool.each(sorted.len(), Priority::Urgent, |i| {
             let (index, slot) = &sorted[i];
@@ -688,6 +862,7 @@ impl Decoder<'_> {
             Part(usize, usize),
             Code(usize),
             Text(usize),
+            Mixed(usize),
             Other(usize),
         }
         let mut tasks: Vec<(u64, Task)> = Vec::new();
@@ -697,11 +872,13 @@ impl Decoder<'_> {
         if blocks.iter().flat_map(|b| &b.pieces).any(|p| p.transform & WORDS != 0 && self.needed(p)) {
             tasks.add((u64::MAX, Task::Words)); // others will wait for it
         }
+        let weight = |index: usize| if blocks[index].codec == Codec::Weighed { 6 } else { 2 };
         for (i, (index, slot)) in sorted.iter().enumerate() {
             match slot.get() {
-                None => tasks.add((u64::from(blocks[*index].size) * 2, Task::Sorted(i))),
+                None => tasks.add((u64::from(blocks[*index].size) * weight(*index), Task::Sorted(i))),
                 Some(x) => {
-                    let cost = |c: &Coded| if in_order { u64::MAX / 2 - i as u64 } else { c.size as u64 * 2 };
+                    let cost =
+                        |c: &Coded| if in_order { u64::MAX / 2 - i as u64 } else { c.size as u64 * weight(*index) };
                     tasks.add_each(x.coded.iter().enumerate().map(|(k, c)| (cost(c), Task::Part(i, k))))
                 }
             }
@@ -711,24 +888,43 @@ impl Decoder<'_> {
             let coded = match b.codec {
                 Codec::Stored => size / 32,
                 Codec::Photos => size * 10,
+                // every number takes its time, however few bits it has
+                Codec::Columns => b.content(),
+                // nothing takes longer than these, whatever little they are coded in
+                Codec::Mixed | Codec::Foretold => size * 16 + b.content() * 2,
                 _ => size,
             };
             coded + b.content() / 64
         };
+        let of = |lane: &LzLane| (0..lane.order.len()).filter(|&k| lane.block(k).codec == Codec::Foretold).count();
+        self.foretell_space.expect(of(&code) + of(&text));
         for k in 0..code.order.len() {
             tasks.add((if chained { u64::MAX } else { cost_of(code.block(k)) }, Task::Code(k)));
         }
         tasks.add_each((0..text.order.len()).map(|k| (u64::MAX, Task::Text(k)))); // only made in chains
-        let (mut samples_blocks, mut photos_blocks) = (0, 0);
+        let (mut samples_blocks, mut columns_blocks, mut photos_blocks) = (0, 0, 0);
         for (i, b) in blocks.iter().enumerate() {
-            if matches!(b.codec, Codec::Stored | Codec::Samples | Codec::Quick | Codec::Photos) && self.needs(b) {
+            let alone = [Codec::Stored, Codec::Samples, Codec::Columns, Codec::Quick, Codec::Photos];
+            if alone.contains(&b.codec) && self.needs(b) {
                 samples_blocks += usize::from(b.codec == Codec::Samples);
+                columns_blocks += usize::from(b.codec == Codec::Columns);
                 photos_blocks += usize::from(b.codec == Codec::Photos);
                 tasks.add((cost_of(b), Task::Other(i)));
             }
         }
+        let mixed = (0..blocks.len()).filter(|&i| blocks[i].codec == Codec::Mixed && self.needs(&blocks[i]));
+        let before = tasks.len();
+        tasks.add_each(mixed.map(|i| (cost_of(&blocks[i]), Task::Mixed(i))));
+        self.mix_space.expect(tasks.len() - before);
+        let parts = |x: &(usize, OnceLock<SortedBlock>)| match x.1.get() {
+            Some(x) => x.coded.len(),
+            None => 1 + (blocks[x.0].content() >> 20) as usize,
+        };
+        let weighed = sorted.iter().filter(|x| blocks[x.0].codec == Codec::Weighed);
+        self.weigh_space.expect(weighed.map(parts).sum());
         tasks.sort_by_key(|t| core::cmp::Reverse(t.0));
         self.samples_space.expect(samples_blocks);
+        self.columns_space.expect(columns_blocks);
         self.photos_space.expect(photos_blocks);
         self.sort_space.expect(sorted.len());
 
@@ -752,6 +948,7 @@ impl Decoder<'_> {
                 Task::Part(i, part) => self.decode_part(sorted[i].1.get().unwrap(), part, &agenda, &away),
                 Task::Code(k) => code.decode(k, &agenda),
                 Task::Text(k) => text.decode(k, &agenda),
+                Task::Mixed(i) => self.restore_mixed(i, &agenda),
                 Task::Other(i) => self.restore_alone(i),
             });
             lock(&away.list).1 = true;
@@ -772,6 +969,10 @@ impl Decoder<'_> {
             let n = c.symbols.len();
             if c.plain {
                 unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), to, n) };
+            } else if x.block.codec == Codec::Weighed {
+                let _span = trace::span("weigh");
+                let space = &mut self.weigh_space.take();
+                good(unsafe { weighed::decode(from.as_ptr(), from.len(), to, n, space) })?;
             } else {
                 PerThread::with(&SPACE, |space| {
                     good(unsafe { runs::decode(from.as_ptr(), from.len(), to, n, &mut space.runs) })
@@ -904,7 +1105,7 @@ fn is_for_card(symbols: u64) -> bool {
 }
 /// How much there is in these groups that a card could help with.
 pub fn symbols_for_card(groups: &[Group]) -> u64 {
-    let sorted = groups.iter().flat_map(|g| &g.blocks).filter(|b| b.codec == Codec::Sorted);
+    let sorted = groups.iter().flat_map(|g| &g.blocks).filter(|b| b.codec.is_sorted());
     sorted.map(Block::content).filter(|n| is_for_card(*n)).sum()
 }
 /// Tasks that look at a block from the card.
@@ -1012,7 +1213,7 @@ impl<'a> Team<'a> for Unsorting<'a> {
 
 // ---- LZ blocks
 
-/// All LZ blocks of one lane; they form a stream of their own.
+/// All LZ blocks of one lane, and those in which programs are foretold; they form a stream of their own.
 struct LzLane<'a> {
     d: &'a Decoder<'a>,
     blocks: Vec<LzBlock<'a>>,
@@ -1054,7 +1255,7 @@ impl<'a> LzLane<'a> {
     fn new(d: &'a Decoder<'a>, which: Lane) -> Res<Self> {
         let (mut blocks, mut total) = (Vec::new(), 0);
         for (index, block) in d.group.blocks.iter().enumerate() {
-            if block.codec == Codec::Lz && block.lane == which {
+            if block.codec.is_in_stream() && block.lane == which {
                 let size = block.content() as usize;
                 blocks.add(LzBlock { index, block, at: total, size, take: d.needs(block), done: OnceLock::new() });
                 total += size;
@@ -1117,7 +1318,7 @@ impl<'a> LzLane<'a> {
         let size = r.number_up_to(payload.len() as u64) as usize;
         let body = r.bytes(if size != 0 { size } else { x.size } as u64);
         let mut sides = Vec::new();
-        for _ in x.block.pieces.iter().filter(|p| p.transform & CODE != 0) {
+        for _ in x.block.pieces.iter().filter(|p| p.transform & WITH_SIDE != 0) {
             let side = r.sized();
             let end = payload.len() - r.left();
             sides.add(end - side.len()..end);
@@ -1125,15 +1326,17 @@ impl<'a> LzLane<'a> {
         good(r.ok() && r.at_end())?;
         let to = self.place(x);
         let (mut open, mut copies) = (false, Buffer::new());
-        if size != 0 {
+        if size != 0 && x.block.codec == Codec::Foretold {
+            good(unsafe { foretell::decode(body.as_ptr(), size, to, x.size, &mut self.d.foretell_space.take()) })?;
+        } else if size != 0 {
             PerThread::with(&SPACE, |space| -> Res {
                 // One list per thread that keeps its size: growing lists for every block would mean big blocks of memory
                 // coming and going, for which all other threads have to wait.
                 let list = &mut space.copies;
                 list.clear();
                 list.make_room_exactly(x.size / 8);
-                let (from, before) = (body.as_ptr(), x.at as u64);
-                good(unsafe { lz::decode(from, size, to, x.size, before, list, &mut open, &mut space.lz) })?;
+                let (from, before, vintage) = (body.as_ptr(), x.at as u64, self.d.group.vintage);
+                good(unsafe { lz::decode(from, size, to, x.size, before, vintage, list, &mut open, &mut space.lz) })?;
                 if open {
                     copies = Buffer::copy_of(list);
                 }
@@ -1144,10 +1347,29 @@ impl<'a> LzLane<'a> {
         }
         Ok(Decoded { payload: Handed::new(payload), sides, copies: Handed::new(copies), open, restored: false })
     }
+    /// Blocks that can be referred to: some have nothing in the lane.
+    fn filled(&self) -> Vec<usize> {
+        heap::gather((0..self.blocks.len()).filter(|&i| self.blocks[i].size != 0))
+    }
+    /// Calls f for every block that these copies of another one take something from.
+    fn sources(&self, x: &LzBlock, copies: &[lz::Sequence], filled: &[usize], mut f: impl FnMut(usize)) {
+        let (begin, mut pos) = (x.at, x.at);
+        for s in copies {
+            pos += s.literals as usize;
+            let (distance, length) = (s.distance as usize, s.length as usize);
+            if length != 0 && pos - distance < begin {
+                let from = pos - distance;
+                let to = (from + length).min(begin);
+                let first = filled.partition_point(|&k| self.blocks[k].at <= from) - 1;
+                let last = filled.partition_point(|&k| self.blocks[k].at < to);
+                filled[first..last].iter().for_each(|&k| f(k));
+            }
+            pos += length;
+        }
+    }
     /// When only some blocks are wanted, their references lead to the others they depend on. Decodes all of them.
     fn follow_references(&mut self) -> Res {
-        // blocks that can be referred to: some have nothing in the lane
-        let filled: Vec<usize> = heap::gather((0..self.blocks.len()).filter(|&i| self.blocks[i].size != 0));
+        let filled = self.filled();
         let mut fresh: Vec<usize> = heap::gather((0..self.blocks.len()).filter(|&i| self.blocks[i].take));
         while !fresh.is_empty() {
             self.d.job.pool.each(fresh.len(), Priority::Normal, |k| {
@@ -1161,22 +1383,16 @@ impl<'a> LzLane<'a> {
                     Some(done) if done.open => core::mem::take(unsafe { done.copies.get() }),
                     _ => continue,
                 };
-                let (begin, mut pos) = (self.blocks[i].at, self.blocks[i].at);
-                for s in &copies[..] {
-                    pos += s.literals as usize;
-                    let (distance, length) = (s.distance as usize, s.length as usize);
-                    if length != 0 && pos - distance < begin {
-                        let from = pos - distance;
-                        let to = (from + length).min(begin);
-                        let first = filled.partition_point(|&k| self.blocks[k].at <= from) - 1;
-                        let last = filled.partition_point(|&k| self.blocks[k].at < to);
-                        for &k in &filled[first..last] {
-                            if !core::mem::replace(&mut self.blocks[k].take, true) {
-                                next.add(k);
-                            }
-                        }
+                let mut needed = Vec::new();
+                self.sources(&self.blocks[i], &copies, &filled, |k| {
+                    if needed.last() != Some(&k) {
+                        needed.add(k);
                     }
-                    pos += length;
+                });
+                for k in needed {
+                    if !core::mem::replace(&mut self.blocks[k].take, true) {
+                        next.add(k);
+                    }
                 }
                 *unsafe { self.blocks[i].done.get_mut().unwrap().copies.get() } = copies;
             }
@@ -1191,7 +1407,7 @@ impl<'a> LzLane<'a> {
         let payload: &[u8] = unsafe { done.payload.see() };
         let mut sides = done.sides.iter();
         for p in &x.block.pieces {
-            let side = if p.transform & CODE != 0 { &payload[sides.next().unwrap().clone()] } else { &[] };
+            let side = if p.transform & WITH_SIDE != 0 { &payload[sides.next().unwrap().clone()] } else { &[] };
             let part = main.split_off(..p.coded as usize).unwrap();
             if self.d.needed(p) {
                 f(p, part, side);
@@ -1256,8 +1472,8 @@ pub fn unpack_small(packed: &[u8]) -> Option<Vec<u8>> {
         return Some(heap::copy_of(rest));
     }
     let mut r = ByteReader::new(rest);
-    let n = r.number_up_to(if method == 1 { bwt::MAX_BLOCK } else { lz::MAX_BLOCK } as u64) as usize;
-    let start = if method == 1 { r.number_up_to(u32::MAX.into()) as u32 } else { 0 };
+    let n = r.number_up_to(if method == SORTED { bwt::MAX_BLOCK } else { lz::MAX_BLOCK } as u64) as usize;
+    let start = if method == SORTED { r.number_up_to(u32::MAX.into()) as u32 } else { 0 };
     if !r.ok() || n == 0 {
         return None;
     }
@@ -1267,16 +1483,17 @@ pub fn unpack_small(packed: &[u8]) -> Option<Vec<u8>> {
     let mut out = Buffer::<u8>::with_size(n);
     let good = unsafe {
         match method {
-            1 => {
+            SORTED => {
                 let mut sorted = Buffer::<u8>::with_size(n);
                 runs::decode(data.ptr(), data.len(), sorted.mut_ptr(), n, &mut runs::Workspace::default()) && {
                     sorted.clear_slack();
                     bwt::inverse(sorted.ptr(), n, &[start], out.mut_ptr(), &mut bwt::Workspace::default())
                 }
             }
-            2 => {
+            MATCHED_BEFORE | MATCHED => {
+                let vintage = if method == MATCHED { Vintage::Latest } else { Vintage::Second };
                 let (mut copies, mut open, mut ws) = (Vec::new(), false, lz::Workspace::default());
-                lz::decode(data.ptr(), data.len(), out.mut_ptr(), n, 0, &mut copies, &mut open, &mut ws)
+                lz::decode(data.ptr(), data.len(), out.mut_ptr(), n, 0, vintage, &mut copies, &mut open, &mut ws)
             }
             _ => false,
         }
@@ -1303,6 +1520,20 @@ mod tests {
                 let _ = unpack_small(&broken);
                 let _ = unpack_small(&packed[..i]);
             }
+        }
+    }
+
+    #[test]
+    fn heads_of_samples() {
+        let read = |bytes: &[u8]| read_shape(&mut ByteReader::new(bytes), Vintage::Latest);
+        // signed, two channels: 24 bits of which the lowest four are zero, and floats
+        let (whole, floats) = (read(&[0x1a, 0, 4, 0, 5]).unwrap(), read(&[0x1b, 3, 15, 0, 0]).unwrap());
+        assert_eq!((whole.width, whole.negative, whole.channels, whole.scale, whole.skip), (3, true, 2, 4, 5));
+        assert_eq!((floats.width, floats.float, floats.rest, floats.scale), (4, true, true, 15));
+        for more in 0..=255 {
+            let gain = if more & 4 != 0 { &0.5f64.to_le_bytes()[..] } else { &[] };
+            let there = read(&[&[0x1b, more, 0][..], gain, &[0, 0]].concat()).is_some();
+            assert_eq!(there, matches!(more, 0 | 1 | 3 | 5), "{more}");
         }
     }
 

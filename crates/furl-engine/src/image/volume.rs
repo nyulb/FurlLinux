@@ -1,4 +1,4 @@
-//! Volumes themselves, or shadow copies of them.
+//! Volumes themselves, or shadow copies of them, and whole disks.
 use std::path::{Path, PathBuf};
 
 use super::ntfs::Ntfs;
@@ -8,13 +8,15 @@ use crate::base::Res;
 use crate::base::heap;
 use crate::{Error, Result};
 
-/// A volume, or a shadow copy of one. Can only be read in whole sectors, so there is always an `Aligned` around it.
+/// A volume, a shadow copy of one, or a disk. Can only be read in whole sectors, so there is always an `Aligned` around it.
 ///
-/// Opening one takes administrator rights; `tools/image-test.ps1` does it.
+/// Opening one takes administrator rights; `tools/image-test.ps1` and `tools/boot-test.ps1` do it.
 pub struct Device {
     file: File,
     size: u64,
     sector: u32,
+    /// The first sector stands at the end once more.
+    is_volume: bool,
     /// What people call it.
     path: PathBuf,
 }
@@ -31,7 +33,13 @@ impl Device {
             let known = there.then(|| Ntfs::sector_and_size(&boot).ok()).flatten();
             known.map(|(sector, size)| (size, sector as u32)).ok_or(Error { path: path.to_path_buf(), ..e })
         })?;
-        Ok(Self { file, size, sector, path: path.to_path_buf() })
+        Ok(Self { file, size, sector, is_volume: true, path: path.to_path_buf() })
+    }
+    /// `disk`: as in "\\.\PhysicalDrive3".
+    pub fn whole_disk(disk: &Path) -> Res<Self> {
+        let file = File::open(disk)?;
+        let (size, sector) = file.size_of_volume()?;
+        Ok(Self { file, size, sector, is_volume: false, path: disk.to_path_buf() })
     }
 }
 impl Disk for Device {
@@ -48,7 +56,7 @@ impl Disk for Device {
         }
         // the copy of the first sector at the end, which some do not give away
         let last = self.size - u64::from(self.sector);
-        if at + there as u64 == last && to.len() - there == self.sector as usize {
+        if self.is_volume && at + there as u64 == last && to.len() - there == self.sector as usize {
             return self.read(0, &mut to[there..]);
         }
         Err(behind_the_end(&self.path))
@@ -129,6 +137,26 @@ mod tests {
         fn path(&self) -> &Path {
             self.0.path()
         }
+    }
+
+    /// Some drivers of volumes do not give away the last sector, in which the first one stands once more. On a disk that is an error like any other.
+    #[test]
+    fn the_last_sector() {
+        let path = std::env::temp_dir().join(format!("furl-device-{}", std::process::id()));
+        let data: Vec<u8> = (0..512 * 9usize).map(|i| (i / 7) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        for is_volume in [true, false] {
+            let file = File::open(&path).unwrap();
+            let device = Device { file, size: 512 * 10, sector: 512, is_volume, path: "X:".into() };
+            let mut to = [1; 1024];
+            device.read(512 * 7, &mut to).unwrap();
+            assert_eq!(to, data[512 * 7..]);
+            let end = device.read(512 * 8, &mut to);
+            assert_eq!(end.is_ok(), is_volume);
+            assert!(!is_volume || to[..512] == data[512 * 8..] && to[512..] == data[..512]);
+            assert!(device.read(512 * 9, &mut to).is_err(), "behind the end");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

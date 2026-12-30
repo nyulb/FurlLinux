@@ -6,17 +6,17 @@ use super::text::{TextEngine, UNLIMITED};
 pub enum Type {
     /// 56 or 46, light: the percentage of a running job.
     Huge,
-    /// 28 or 23, semibold: view titles.
+    /// 28 or 24, semibold: view titles.
     Title,
-    /// 18 or 16, semibold
+    /// 18 or 17, semibold
     Heading,
-    /// 14 or 13
+    /// 14
     Body,
     BodyStrong,
-    /// 13 or 12: list rows and buttons.
+    /// 13: list rows and buttons.
     Row,
     RowStrong,
-    /// 12 or 11
+    /// 12
     Caption,
     CaptionStrong,
 }

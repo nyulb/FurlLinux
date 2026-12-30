@@ -112,8 +112,7 @@ fn cut_off_anywhere() {
     }
 }
 
-/// Archives have such blocks in them: they can be read for ever. As long as no released version has made any, `FURL_FREEZE=1` writes the file
-/// anew.
+/// Archives have such blocks in them: they can be read for ever. Furl 1.5.0 has made the first ones, so nobody writes this file anew.
 #[test]
 fn frozen_photos() {
     let (mut rng, mut ws) = (Rng::from(7), Workspace::default());

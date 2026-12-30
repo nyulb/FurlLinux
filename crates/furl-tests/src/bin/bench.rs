@@ -18,7 +18,7 @@ use furl_engine::base::pool::Pool;
 use furl_engine::codec::samples::{self, Shape};
 use furl_engine::codec::text::words::{self, Dictionary, WordCounter};
 use furl_engine::codec::text::{lzp, wide};
-use furl_engine::codec::{Vintage, bwt, exe, lz, quick, runs};
+use furl_engine::codec::{Vintage, bwt, columns, exe, foretell, lz, mix, quick, runs, weighed};
 
 const MB: usize = 1 << 20;
 
@@ -42,14 +42,23 @@ trait Codec {
     fn unpack(&mut self, out: &mut Buffer<u8>) -> bool;
 }
 
+/// What codes the result of the block sort.
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Coder {
+    #[default]
+    None,
+    Runs,
+    Weighed,
+}
 /// The block sort, with what codes its result or without.
 #[derive(Default)]
 struct Sort {
-    coded: bool,
+    coder: Coder,
     space: bwt::Workspace,
     starts: Vec<u32>,
     sorted: Buffer<u8>,
     runs: runs::Workspace,
+    weighed: weighed::Workspace,
     out: Buffer<u8>,
     size: usize,
 }
@@ -59,19 +68,25 @@ impl Codec for Sort {
         self.starts.resize(lanes_for(n), 0);
         self.sorted.resize(n);
         bwt::forward(block.as_ptr(), n, self.sorted.mut_ptr(), &mut self.starts, &mut self.space);
-        if !self.coded {
-            return Some(n);
-        }
         self.out.resize(runs::bound(n));
-        self.size = runs::encode(self.sorted.ptr(), n, self.out.mut_ptr(), &mut self.runs);
-        Some(self.size)
+        let (from, to) = (self.sorted.ptr(), self.out.mut_ptr());
+        self.size = match self.coder {
+            Coder::None => return Some(n),
+            Coder::Runs => runs::encode(from, n, to, &mut self.runs),
+            Coder::Weighed => weighed::encode(from, n, to, &mut self.weighed),
+        };
+        (self.size != 0).then_some(self.size)
     }
     fn unpack(&mut self, out: &mut Buffer<u8>) -> bool {
         let n = out.len();
         unsafe {
-            let coded = self.coded;
-            (!coded || runs::decode(self.out.ptr(), self.size, self.sorted.mut_ptr(), n, &mut self.runs))
-                && bwt::inverse(self.sorted.ptr(), n, &self.starts, out.mut_ptr(), &mut self.space)
+            let (from, to) = (self.out.ptr(), self.sorted.mut_ptr());
+            let good = match self.coder {
+                Coder::None => true,
+                Coder::Runs => runs::decode(from, self.size, to, n, &mut self.runs),
+                Coder::Weighed => weighed::decode(from, self.size, to, n, &mut self.weighed),
+            };
+            good && bwt::inverse(self.sorted.ptr(), n, &self.starts, out.mut_ptr(), &mut self.space)
         }
     }
 }
@@ -234,20 +249,98 @@ impl Codec for Lz {
     unsafe fn pack(&mut self, block: &[u8]) -> Option<usize> {
         let n = block.len();
         self.out.resize(lz::bound(n));
-        self.size = lz::encode(block.as_ptr(), 0, n, &[], self.effort, self.out.mut_ptr(), &mut self.space);
+        self.size = lz::encode(
+            block.as_ptr(),
+            0,
+            n,
+            lz::Contents::Other,
+            &[],
+            self.effort,
+            self.out.mut_ptr(),
+            &mut self.space,
+        );
         (self.size != 0).then_some(self.size)
     }
     fn unpack(&mut self, out: &mut Buffer<u8>) -> bool {
         let (n, to, mut open) = (out.len(), out.mut_ptr(), false);
         let (copies, space) = (&mut self.copies, &mut self.space);
-        unsafe { lz::decode(self.out.ptr(), self.size, to, n, 0, copies, &mut open, space) && !open }
+        unsafe { lz::decode(self.out.ptr(), self.size, to, n, 0, Vintage::Latest, copies, &mut open, space) && !open }
     }
 }
 
-fn codecs() -> [(&'static str, Box<dyn Codec>); 12] {
+/// Text that many contexts foretell.
+#[derive(Default)]
+struct Mixed {
+    space: mix::Workspace,
+    out: Buffer<u8>,
+    size: usize,
+}
+impl Codec for Mixed {
+    fn most(&self) -> usize {
+        mix::MAX_BLOCK
+    }
+    unsafe fn pack(&mut self, block: &[u8]) -> Option<usize> {
+        self.out.resize(block.len());
+        self.size = mix::encode(block.as_ptr(), block.len(), self.out.mut_ptr(), &mut self.space);
+        (self.size != 0).then_some(self.size)
+    }
+    fn unpack(&mut self, out: &mut Buffer<u8>) -> bool {
+        let (n, to) = (out.len(), out.mut_ptr());
+        unsafe { mix::decode(self.out.ptr(), self.size, to, n, n, &mut self.space, &mut |_| ()) }
+    }
+}
+
+/// Programs and tables, foretold bit by bit.
+#[derive(Default)]
+struct Foretold {
+    space: foretell::Workspace,
+    out: Buffer<u8>,
+    size: usize,
+}
+impl Codec for Foretold {
+    fn most(&self) -> usize {
+        foretell::MAX_BLOCK
+    }
+    unsafe fn pack(&mut self, block: &[u8]) -> Option<usize> {
+        let n = block.len();
+        self.out.resize(n);
+        let tables = foretell::size_for(n, 1);
+        self.size = foretell::encode(block.as_ptr(), n, tables, self.out.mut_ptr(), &mut self.space);
+        (self.size != 0).then_some(self.size)
+    }
+    fn unpack(&mut self, out: &mut Buffer<u8>) -> bool {
+        let n = out.len();
+        unsafe { foretell::decode(self.out.ptr(), self.size, out.mut_ptr(), n, &mut self.space) }
+    }
+}
+
+/// Tables of numbers, column by column. To find out what a table consists of counts as packing.
+#[derive(Default)]
+struct Columns {
+    space: columns::Workspace,
+    out: Buffer<u8>,
+}
+impl Codec for Columns {
+    fn most(&self) -> usize {
+        columns::MAX_BLOCK
+    }
+    unsafe fn pack(&mut self, block: &[u8]) -> Option<usize> {
+        let copy = |at: usize, to: &mut [u8]| to.copy_from_slice(&block[at..at + to.len()]);
+        let (layout, _) = columns::find(block, block.len(), &copy, &mut self.space)?;
+        let coded = columns::encode(block, &layout, &mut self.space)?;
+        self.out = Buffer::copy_of(&coded); // the decoder reads past the end
+        Some(coded.len())
+    }
+    fn unpack(&mut self, out: &mut Buffer<u8>) -> bool {
+        unsafe { columns::decode(&self.out, out, &mut self.space) }
+    }
+}
+
+fn codecs() -> [(&'static str, Box<dyn Codec>); 16] {
     [
         ("sort", Box::new(Sort::default())),
-        ("sort+runs", Box::new(Sort { coded: true, ..Default::default() })),
+        ("sort+runs", Box::new(Sort { coder: Coder::Runs, ..Default::default() })),
+        ("sort+weighed", Box::new(Sort { coder: Coder::Weighed, ..Default::default() })),
         ("repeats", Box::new(Repeats::default())),
         ("words", Box::new(Words::default())),
         ("utf-16", Box::new(Wide::default())),
@@ -258,6 +351,9 @@ fn codecs() -> [(&'static str, Box<dyn Codec>); 12] {
         ("lz-fast", Box::new(Lz::new(lz::Effort::Fast))),
         ("lz-normal", Box::new(Lz::new(lz::Effort::Normal))),
         ("lz-thorough", Box::new(Lz::new(lz::Effort::Thorough))),
+        ("mixed", Box::new(Mixed::default())),
+        ("foretold", Box::new(Foretold::default())),
+        ("columns", Box::new(Columns::default())),
     ]
 }
 

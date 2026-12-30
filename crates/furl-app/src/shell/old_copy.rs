@@ -168,6 +168,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let old = folder.join("FurlApp.exe");
         std::fs::write(&old, "").unwrap();
+        crate::shell::keep_com();
         unsafe {
             _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             for (name, target) in [("a.lnk", &old), ("b.lnk", &folder.join("Other.exe"))] {

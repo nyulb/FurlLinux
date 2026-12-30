@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, TryLockError};
 
 use super::Receiver;
-use super::catalog::{Belongs, Catalog, Handover, Outcome, Parcel, SMALL, name_without_ending, share_out};
+use super::catalog::{Belongs, Catalog, Handover, Outcome, Parcel, SMALL, may_lack, name_without_ending, share_out};
 use super::seven_zip::{Opened, SevenZip};
 use super::volumes::Volumes;
 use crate::archive::contents::{Contents, Kind, Listing, Request};
@@ -26,7 +26,10 @@ pub struct BorrowedArchive {
     position: Arc<AtomicU64>,
     /// By item.
     entry_of: Vec<u32>,
+    /// Links and devices.
     links: Vec<bool>,
+    /// They are said to be empty but have the checksum of something, in ZIP files. The library passes over them without a word.
+    not_empty: Vec<bool>,
 }
 
 pub fn open(
@@ -39,7 +42,7 @@ pub fn open(
     let mut catalog = Catalog::default();
     let mut links = false;
     for x in &all {
-        if x.size.is_none() && !x.folder && !x.link {
+        if x.size.is_none() && !x.folder && !x.link && !x.device {
             let detail = "This archive does not say how large its files are.";
             return Err(Error::new(Errc::Unsupported, detail, path).into());
         }
@@ -71,6 +74,7 @@ pub fn open(
             return Err(error(Errc::Corrupt));
         }
     }
+    let is_zip = opened.format_name == "ZIP";
     let mut list = Listing::new(path.to_path_buf(), core::mem::take(&mut catalog.items), info);
     share_out(&mut list)?;
     let kind = BorrowedArchive {
@@ -81,7 +85,11 @@ pub fn open(
         password: password.into(),
         position: opened.position.clone(),
         opened: Mutex::new(opened),
-        links: heap::gather(entry_of.iter().map(|&k| all[k as usize].link)),
+        not_empty: heap::gather(entry_of.iter().map(|&k| {
+            let x = &all[k as usize];
+            is_zip && !x.folder && !x.link && x.size == Some(0) && x.checksum != 0
+        })),
+        links: heap::gather(entry_of.iter().map(|&k| all[k as usize].link || all[k as usize].device)),
         entry_of,
     };
     Ok(Contents { list, kind })
@@ -258,11 +266,14 @@ impl Receiver for Unpacking<'_> {
 }
 
 impl Kind for BorrowedArchive {
+    fn may_lack(&self) -> Option<Error> {
+        may_lack(&self.damage)
+    }
     fn sizes_are_certain(&self) -> bool {
         false
     }
     fn has_content(&self, list: &Listing, item: u32) -> bool {
-        list.item(item).size != 0 || self.links[item as usize]
+        list.item(item).size != 0 || self.links[item as usize] || self.not_empty[item as usize]
     }
     fn more_files(&self) -> Vec<PathBuf> {
         lock(&self.opened).volumes()
@@ -275,7 +286,9 @@ impl Kind for BorrowedArchive {
                 continue;
             }
             if self.links[i as usize] {
-                outcome.link(i, Error::new(Errc::Unsupported, "Links are not extracted.", ""))?;
+                outcome.link(i, Error::new(Errc::Unsupported, "Links and devices are not extracted.", ""))?;
+            } else if self.not_empty[i as usize] {
+                outcome.close(i, false)?;
             } else {
                 entries.add(self.entry_of[i as usize]);
             }

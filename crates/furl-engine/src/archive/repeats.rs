@@ -3,7 +3,7 @@
 //! at the data, which saves space and time.
 //!
 //! Sampling is separate because it is cheapest while the data is still in the cache from being read.
-use core::arch::x86_64::*;
+use crate::base::simd::*;
 use core::slice::from_raw_parts;
 use std::sync::OnceLock;
 
@@ -16,6 +16,8 @@ use crate::base::pool::{Pool, Priority};
 use crate::base::{Res, load, log2_floor, trace, unlikely};
 
 pub const SHORTEST: u64 = 512;
+/// The same for copies between blocks of text, see `Repeats::between`.
+pub const SHORT: u64 = 256;
 /// Bytes behind a sampled position that are hashed.
 pub const WINDOW: usize = 48;
 
@@ -122,6 +124,8 @@ impl Reach {
 pub struct Ways {
     pub text: Reach,
     pub other: Reach,
+    /// Whether text may go to blocks that know nothing of each other.
+    pub apart: bool,
 }
 
 /// Repeats must have this length to be worth a copy. Block sorting sees what is up to a few megabytes away and LZ all of
@@ -406,13 +410,21 @@ impl RepeatFinder {
                 let of = if cell == 0 { None } else { Some(&cells[cell - 1]) };
                 if n < shortest_copy(of, to - from, ways) {
                     hopeless = at + (n / 4).max(16); // the next samples most likely belong to the same repeat
-                    if n < SHORTEST {
-                        continue;
+                    let leave = |list: &mut Vec<Repeat>| {
+                        let before = list.last().map_or(begin, Repeat::end);
+                        if to + n > before {
+                            let cut = before.saturating_sub(to);
+                            list.add(Repeat { to: to + cut, from: (from + cut) as i64, size: n - cut });
+                            return true;
+                        }
+                        false
+                    };
+                    let is_text = || of.is_some_and(|c| c.look().is_text());
+                    if ways.apart && n >= SHORT && is_text() && leave(&mut found.between) {
+                        raw.check(found.between.last().unwrap());
                     }
-                    let before = found.left.last().map_or(begin, Repeat::end);
-                    if to + n > before {
-                        let cut = before.saturating_sub(to);
-                        found.left.add(Repeat { to: to + cut, from: (from + cut) as i64, size: n - cut });
+                    if n >= SHORTEST {
+                        leave(&mut found.left);
                     }
                     continue;
                 }
@@ -450,6 +462,7 @@ impl RepeatFinder {
         keep_in_step(out, files);
         for f in &found {
             result.left.add_all(&f.left);
+            result.between.add_all(&f.between);
         }
         if cfg!(any(test, feature = "testing")) {
             result.taken.iter().chain(&result.left).for_each(|c| raw.check(c));

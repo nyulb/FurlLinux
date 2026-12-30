@@ -1,7 +1,8 @@
 //! Made-up contents of all kinds.
+use furl_engine::codec::columns::{self, Field, Layout, MOST_RECORD, Unit, Way};
 use furl_engine::codec::samples::{self, Shape};
 
-use crate::{Packer, Rng, Wrap, photo};
+use crate::{Drawing, Packer, Rng, Wrap, any_gif, any_mail, photo};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -20,14 +21,16 @@ pub enum Kind {
     Keys,
     Packed,
     Photos,
+    Readings,
+    Arm,
     Mixed,
 }
 impl Kind {
-    pub const ALL: [Kind; 16] = {
+    pub const ALL: [Kind; 18] = {
         use Kind::*;
         [
             Zeros, Random, Text, Code, Table, Program, Repeats, Sound, Picture, Dense, Wide, Foreign, Keys, Packed,
-            Photos, Mixed,
+            Photos, Readings, Arm, Mixed,
         ]
     };
 }
@@ -38,7 +41,37 @@ pub struct Content {
     /// This one, and some of Windows if they are there: also for 32 bits.
     programs: Vec<Vec<u8>>,
 }
+/// The largest part of a program that is there to be run: of one for Windows, or for Linux with 64 bits.
+fn code_in(program: &[u8]) -> &[u8] {
+    let number = |at: usize, n: usize| program[at..at + n].iter().rev().fold(0, |x, b| x << 8 | *b as usize);
+    let part = |head: usize, at: usize, size: usize, n: usize| (number(head + size, n), number(head + at, n));
+    let (size, at) = if program.starts_with(b"\x7fELF") {
+        let heads = (0..number(56, 2)).map(|i| number(32, 8) + i * number(54, 2));
+        let runs = heads.filter(|h| number(*h, 4) == 1 && number(h + 4, 4) & 1 != 0);
+        runs.map(|h| part(h, 8, 32, 8)).max()
+    } else {
+        let head = number(60, 4);
+        let heads = (0..number(head + 6, 2)).map(|i| head + 24 + number(head + 20, 2) + 40 * i);
+        heads.filter(|h| number(h + 36, 4) & 0x2000_0000 != 0).map(|h| part(h, 20, 16, 4)).max()
+    }
+    .unwrap();
+    &program[at..at + size]
+}
 impl Content {
+    /// Numbers of a neural network, four bytes each: in every layer they lie around zero, some closer and some further away.
+    pub fn weights(&mut self, count: usize) -> Vec<u8> {
+        let layer = count.div_ceil(4);
+        let mut spread = 0.0;
+        let one = |i: usize| {
+            if i.is_multiple_of(layer) {
+                spread = 0.001 * (1 + self.rng.below(60)) as f32;
+            }
+            // the sum of many is close to what is called normal
+            let sum: usize = (0..6).map(|_| self.rng.below(1 << 20)).sum();
+            (sum as f32 / (1 << 20) as f32 - 3.0) * spread
+        };
+        (0..count).map(one).flat_map(f32::to_le_bytes).collect()
+    }
     pub fn new(name: &str) -> Self {
         let mut rng = Rng::new(name);
         let letter = |rng: &mut Rng| (b'a' + rng.below(26).min(rng.below(26)) as u8) as char;
@@ -53,6 +86,16 @@ impl Content {
     fn word(&mut self) -> &str {
         let most = 1 + self.rng.below(self.words.len());
         &self.words[self.rng.below(most)]
+    }
+    /// What the processor runs of this program, and nothing else. `Kind::Program` can be any part of a file, and in one for Linux two thirds are something else.
+    pub fn code(&mut self, n: usize) -> Vec<u8> {
+        let (code, mut b) = (code_in(&self.programs[0]), Vec::with_capacity(n));
+        while b.len() < n {
+            let left = n - b.len();
+            let at = if code.len() > left { self.rng.below(code.len() - left) } else { 0 };
+            b.extend_from_slice(&code[at..code.len().min(at + left)]);
+        }
+        b
     }
     pub fn any(&mut self, n: usize) -> Vec<u8> {
         let kind = *self.rng.pick(&Kind::ALL);
@@ -205,9 +248,28 @@ impl Content {
                     }
                 }
             }
-            // streams of DEFLATE as in ZIP files, pictures and the like, and some bytes in between
+            // streams of DEFLATE as in ZIP files, pictures and the like, GIF files, and some bytes in between
             Kind::Packed => {
                 while b.len() < n {
+                    if self.rng.one_in(6) {
+                        b.extend(any_gif(self, (3 * n).min(1 << 20)));
+                        continue;
+                    }
+                    if self.rng.one_in(6) {
+                        b.extend(any_mail(self, 1 + n.min(1 << 18)));
+                        continue;
+                    }
+                    if self.rng.one_in(4) {
+                        let size = 1 + self.rng.below((3 * n).min(1 << 20));
+                        let mut drawing = Drawing::any(self, size);
+                        if self.rng.one_in(8) {
+                            // one that lies about itself, but all sizes fit
+                            (drawing.depth, drawing.height) = (0, drawing.content.len() as u32);
+                        }
+                        let stream = Packer::any(&mut self.rng).pack(&drawing.content, &mut self.rng);
+                        b.extend(drawing.file(&stream, &mut self.rng));
+                        continue;
+                    }
                     let kind = Kind::ALL[self.rng.below(Kind::ALL.len() - 1)];
                     let size = 1 + self.rng.below((3 * n).min(2 << 20));
                     let content = self.make(kind, size);
@@ -228,6 +290,42 @@ impl Content {
                     }
                 }
             }
+            // records of numbers as instruments write them
+            Kind::Readings => {
+                let mut table = Readings::any(&mut self.rng);
+                while b.len() < n {
+                    table.add(&mut b, &mut self.rng);
+                }
+            }
+            // programs for ARM64: functions that call each other, made of phrases that come again and again, as compilers do it, with data in between
+            Kind::Arm => {
+                let functions: Vec<usize> = (0..60).map(|_| self.rng.below(n / 4 + 1)).collect();
+                let word = |rng: &mut Rng| {
+                    let any = rng.number() as u32;
+                    match rng.below(12) {
+                        0..=3 => 0xF940_0000 | any & 0x000F_FFFF,  // LDR
+                        4..=6 => 0xAA00_03E0 | any & 0x001F_001F,  // MOV
+                        7 | 8 => 0x9100_0000 | any & 0x000F_FFFF,  // ADD
+                        9 | 10 => 0xA900_0000 | any & 0x003F_FFFF, // STP
+                        _ => 0xD65F_03C0,                          // RET
+                    }
+                };
+                let phrases: Vec<Vec<u32>> =
+                    (0..150).map(|_| (0..2 + self.rng.below(7)).map(|_| word(&mut self.rng)).collect()).collect();
+                while b.len() < n {
+                    if self.rng.one_in(1500) {
+                        let size = 4 * self.rng.below(2000);
+                        let kind = *self.rng.pick(&[Kind::Zeros, Kind::Random, Kind::Keys]);
+                        b.extend_from_slice(&self.make(kind, size));
+                    }
+                    let phrase = &phrases[self.rng.below(150).min(self.rng.below(150))];
+                    phrase.iter().for_each(|w| b.extend_from_slice(&w.to_le_bytes()));
+                    let here = b.len() / 4;
+                    let call = 0x9400_0000 | self.rng.pick(&functions).wrapping_sub(here) as u32 & 0x03FF_FFFF;
+                    let page = 0x9000_0000 | (self.rng.below(200) as u32) << 5 | self.rng.below(4) as u32;
+                    b.extend_from_slice(&if self.rng.one_in(6) { page } else { call }.to_le_bytes());
+                }
+            }
             Kind::Mixed => {
                 while b.len() < n {
                     let kind = Kind::ALL[self.rng.below(Kind::ALL.len() - 1)];
@@ -238,6 +336,69 @@ impl Content {
         }
         b.truncate(n);
         b
+    }
+}
+
+/// A table of numbers that change by a little from one record to the next, each kind in its own way.
+pub struct Readings {
+    /// Bytes in front of the first record.
+    head: usize,
+    columns: Vec<Column>,
+}
+struct Column {
+    of: usize,
+    /// Its number now, in units of this. Below zero: so many of them make one.
+    now: i64,
+    unit: f64,
+    /// Whether some records have nothing there, or something that is no number.
+    odd: bool,
+}
+impl Column {
+    fn value(&self) -> f64 {
+        if self.unit < 0.0 { self.now as f64 / -self.unit } else { self.now as f64 * self.unit }
+    }
+}
+impl Readings {
+    pub fn any(rng: &mut Rng) -> Self {
+        let units = [-10.0, -100.0, -1000.0, -1e7, 0.01, 3.3 / 4095.0, 7.27e-8, 0.5, 25.0];
+        let mut column = || Column {
+            of: rng.below(10),
+            now: rng.below(100_000) as i64 - 20_000,
+            unit: *rng.pick(&units),
+            odd: rng.one_in(6),
+        };
+        let columns = (0..7).map(|_| column()).collect::<Vec<_>>();
+        let columns = columns.into_iter().take(1 + rng.below(7)).collect();
+        Self { head: if rng.one_in(2) { 0 } else { rng.below(60) }, columns }
+    }
+    pub fn add(&mut self, to: &mut Vec<u8>, rng: &mut Rng) {
+        for _ in 0..core::mem::take(&mut self.head) {
+            to.push(rng.number() as u8);
+        }
+        for c in &mut self.columns {
+            let step = rng.below(41) as i64 - 20;
+            c.now += if c.of < 2 { 1000 + step } else { step };
+            let odd = c.odd && rng.one_in(200);
+            let (now, value) = (c.now, c.value());
+            match c.of {
+                // a clock
+                0 => to.extend(now.to_le_bytes()),
+                1 => to.extend((now as i32).to_be_bytes()),
+                2 => to.extend((now as i16).to_be_bytes()),
+                3 => to.extend((now as i32).to_le_bytes()),
+                4 | 5 => {
+                    let odd_ones = [f64::NAN, -0.0, f64::INFINITY, 5e-324, -9999.0, f64::from_bits(rng.number())];
+                    to.extend(if odd { *rng.pick(&odd_ones) } else { value }.to_le_bytes());
+                }
+                6 | 7 => {
+                    let odd_ones = [f32::NAN, -0.0, f32::NEG_INFINITY, 1e-45, f32::from_bits(rng.number() as u32)];
+                    let x = if odd { *rng.pick(&odd_ones) } else { value as f32 };
+                    to.extend(if c.of == 6 { x.to_le_bytes() } else { x.to_be_bytes() });
+                }
+                8 => to.push(rng.below(3) as u8),
+                _ => to.extend([0x2a, 0]),
+            }
+        }
     }
 }
 
@@ -329,6 +490,31 @@ pub fn any_shape(rng: &mut Rng) -> Shape {
         skip: rng.below(64) as u32,
         ..Default::default()
     }
+}
+
+/// Some way to take data as a table: all of them have to work with whatever comes.
+pub fn any_layout(rng: &mut Rng) -> Layout {
+    let ways = [Way::Itself, Way::Last, Way::Trend, Way::Mean];
+    let units = [Unit::Over(100.0), Unit::Over(3.0), Unit::Times(0.5), Unit::Times(7.27e-8), Unit::Times(1e30)];
+    let (mut fields, mut size) = (Vec::new(), 0);
+    let most = 1 + rng.size(MOST_RECORD - 1);
+    while size < most {
+        let width = 1u8 << rng.below(4);
+        let (way, unit) = (*rng.pick(&ways), *rng.pick(&units));
+        let kind = match (rng.below(4), width) {
+            (0, 1) => columns::Kind::Same(rng.number() as u8),
+            (1 | 2, 2..) => columns::Kind::Whole(way),
+            (3, 4..) => columns::Kind::Float(unit, way),
+            _ => columns::Kind::Bytes { beside: rng.one_in(2) },
+        };
+        let is_number = matches!(kind, columns::Kind::Whole(_) | columns::Kind::Float(..));
+        fields.push(Field { width, big: is_number && rng.one_in(2), kind });
+        size += usize::from(width);
+    }
+    while size > MOST_RECORD {
+        size -= usize::from(fields.pop().unwrap().width);
+    }
+    Layout { skip: if rng.one_in(3) { rng.below(300) } else { 0 }, fields }
 }
 
 /// What stands before so many bytes of `Kind::Sound`: as in a WAV file, or in AIFF if the high bytes come first.

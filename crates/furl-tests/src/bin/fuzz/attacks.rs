@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 use std::{panic, thread};
 
 use furl_engine::archive::attributes::{A_LINK, HAS_MODE};
-use furl_engine::archive::container::Header;
+use furl_engine::archive::container::{Container, HEADER_SIZE, Header};
 use furl_engine::archive::group::PATIENCE;
-use furl_engine::archive::index::{CODE, Codec, Group, Index, Item, Lane, REPEATS, Remake, Repeat, WORDS};
+use furl_engine::archive::index::{CODE, Codec, Group, Index, Item, Lane, Picture, REPEATS, Remake, Repeat, WORDS};
 use furl_engine::archive::io::{self, Mapping};
 use furl_engine::archive::program::{MARK as MARK_OF_FURL, settings_of};
 use furl_engine::archive::read::KEEP_AT_MOST;
@@ -16,13 +16,16 @@ use furl_engine::base::hash::{HASH_LEAF, hash_bytes, hash_combine, hash_leaf};
 use furl_engine::base::pool::{Pool, Priority, attempt as attempt_to};
 use furl_engine::base::{SLACK, memory};
 use furl_engine::card::Program;
+use furl_engine::codec::lines::{Lines, redo};
 use furl_engine::codec::lz::Sequence;
+use furl_engine::codec::replay::letters::{self, Alphabet, Inner, Setting};
 use furl_engine::codec::{bwt, lz, replay};
 use furl_engine::*;
 use furl_tests::handmade::{Member, entry, gzip, member, program, seven_zip, tar, zip};
 use furl_tests::system::write_at;
 use furl_tests::{
-    Content, Kind, Mistake, Packer, Pretended, Quietly, Rng, SmallGroups, change, hard_content, input, make, open_with,
+    Content, GifPacker, Kind, Mistake, Packer, Pretended, Quietly, Rng, SmallGroups, Typist, can_be_made, change,
+    hard_content, input, make, open_with,
 };
 
 use crate::damage::{below, odd_number};
@@ -158,7 +161,7 @@ fn swollen(codec: Codec, blocks: usize) -> Attack {
     let mut m = one_file(0);
     let (n, lane, transform, payload) = if codec == Codec::Sorted {
         let n = bwt::MAX_BLOCK;
-        (n, Lane::Text, REPEATS, sort_block(&vec![b'a'; n], 1, true))
+        (n, Lane::Text, REPEATS, sort_block(&vec![b'a'; n], 1, Codec::Sorted))
     } else {
         let mut payload = long_run(lz::MAX_BLOCK, false);
         payload.push(0); // no operands
@@ -254,6 +257,32 @@ fn from_what_was_copied() -> Attack {
     a.model.index.items.push(file_item("chain", g.start + 1500, &pattern(1000)[200..300]));
     a
 }
+/// A small archive with thousands of groups, all of which are damaged. Whoever began once more for each of them, and asked all groups about every file, took a minute for this one and eight times as long for twice as many.
+fn damaged_groups(desk: &Desk, _: &mut Rng) {
+    const GROUPS: usize = 4000;
+    for (codec, lane) in [(Codec::Stored, Lane::Stored), (Codec::Quick, Lane::Code)] {
+        let content = pattern(16);
+        let mut m = Model::default();
+        for i in 0..GROUPS as u64 {
+            let mut g = Group { raw_size: 16, start: 16 * i, ..Default::default() };
+            g.blocks.push(block_of(codec, lane, vec![piece(0, 16, 16, 0)]));
+            m.index.groups.push(g);
+            m.index.items.push(file_item(i.to_string(), 16 * i, &content));
+            m.payloads.push(vec![content.clone()]);
+        }
+        let mut file = write(&mut m, &mut honestly);
+        // the last one is in order, if it can be at all
+        (0..GROUPS - 1).for_each(|i| file[HEADER_SIZE + 16 * i] ^= 1);
+        save_file(&desk.archive, &file);
+        let a = open_with(&desk.archive, "").unwrap_or_else(|e| panic!("{}", full(&e)));
+        let start = Instant::now();
+        let r = a.test(NO_PROGRESS, &StopToken::new());
+        let seconds = start.elapsed().as_secs_f64();
+        let right = if codec == Codec::Stored { GROUPS - 1 } else { GROUPS };
+        check(r.as_ref().is_ok_and(|r| r.skipped.len() == right), format!("{codec:?}: {}", full(&r)));
+        check(seconds < 10.0, format!("{codec:?}: that takes {seconds:.1} s"));
+    }
+}
 /// Very many groups, each of which wants a little of all that came before it.
 fn everybody_wants_something() -> Attack {
     const GROUPS: u64 = 100;
@@ -296,6 +325,47 @@ fn made_again(content: &[u8], manner: usize) -> Model {
     let index = Index { groups: vec![g], items, ..Default::default() };
     Model { index, payloads: vec![vec![whole]], ..Default::default() }
 }
+fn gif_dots() -> Bytes {
+    pattern(5000).iter().map(|x| x % 8).collect()
+}
+/// Dots of three bits, a code at the beginning and one at the end, blocks of 255 bytes, a new table after 4086 codes.
+const GIF_NOTES: [u8; 7] = [255, 3, 3, 255, 0xf6, 0x1f, 0];
+/// A picture of a GIF file that is made again, with notes that somebody has written by hand.
+fn picture_made_again(notes: &[u8], dots: &[u8], expected: Expected) -> Attack {
+    let stream = GifPacker::usual(3).pack(&gif_dots(), &mut Rng::from(1))[1..].to_vec();
+    made_again_by_hand(stream, notes, dots, expected)
+}
+/// The same for 800 letters of base64 in one line, or in lines of 80.
+fn letters_made_again(in_lines: bool, notes: &[u8], content: &[u8], expected: Expected) -> Attack {
+    let width = if in_lines { 80 } else { 0 };
+    let typist = Typist { letters: Typist::BASE64, fills: false, width, first: width, between: b"\n".to_vec() };
+    made_again_by_hand(typist.set(&pattern(600)), notes, content, expected)
+}
+/// Letters that stand for letters, and only those for bytes.
+fn letters_in_letters() -> Attack {
+    let typist = Typist { letters: Typist::BASE64, fills: false, width: 0, first: 0, between: Vec::new() };
+    let bytes = pattern(300);
+    let once = typist.set(&bytes);
+    let setting = Setting { alphabet: Alphabet::Base64, is_filled: false, width: 0, first: 0, between: Vec::new() };
+    let inner = Inner { size: once.len(), content: bytes.len(), notes: vec![254, 0, 0, 0], ..Default::default() };
+    let twice = typist.set(&[&once[..], &bytes].concat());
+    made_again_by_hand(twice, &letters::note(&setting, &[inner]), &[&bytes[..], &bytes].concat(), REFUSED)
+}
+/// A file that is made again, with notes that somebody has written by hand, and a hundred other bytes.
+fn made_again_by_hand(stream: Bytes, notes: &[u8], content: &[u8], expected: Expected) -> Attack {
+    let mut m = made_again(&pattern(5000), 0);
+    let more = pattern(100);
+    let whole = [&more[..], content, notes].concat();
+    let g = &mut m.index.groups[0];
+    (g.raw_size, g.opened) = (stream.len() as u64 + 100, (content.len() + notes.len()) as u64);
+    let (size, content, notes_size) = (stream.len() as u64, content.len() as u64, notes.len() as u64);
+    g.remakes = vec![Remake { size, from: g.raw_size, content, notes_size, ..Default::default() }];
+    let n = whole.len() as u32;
+    g.blocks = vec![block_of(Codec::Stored, Lane::Stored, vec![piece(0, n, n, 0)])];
+    m.index.items = vec![file_item("again", 0, &stream), file_item("more", size, &more)];
+    m.payloads = vec![vec![whole]];
+    attack(m, expected)
+}
 /// Another file of a hundred bytes that is a copy of what the first group has at `from`, in the same group or in the next one.
 fn copy_of_made_again(from: u64, in_next: bool, expected: Expected) -> Attack {
     let content = pattern(5000);
@@ -317,6 +387,22 @@ fn copy_of_made_again(from: u64, in_next: bool, expected: Expected) -> Attack {
         g.remakes[0].from += 100;
         m.index.items.push(file_item("copied", first.raw_size, copied));
     }
+    attack(m, expected)
+}
+/// The content of the first stream is a picture, stored without its filters.
+fn a_picture(lie: fn(&mut Picture, &mut [u8]), expected: Expected) -> Attack {
+    let lines = Lines { count: 50, size: 99, step: 3 };
+    let mut undone = pattern(lines.whole());
+    (0..50).for_each(|i| undone[i] = i as u8 % 5);
+    let mut content = vec![0; undone.len()];
+    assert!(redo(&undone, &lines, 0..50, &mut content));
+    let mut m = made_again(&content, 0);
+    let x = &mut m.index.groups[0].remakes[0];
+    let mut p = Picture { at: x.from, lines };
+    lie(&mut p, &mut undone);
+    x.picture = Some(p);
+    // behind a hundred bytes of another file
+    m.payloads[0][0][100..][..undone.len()].copy_from_slice(&undone);
     attack(m, expected)
 }
 /// The window of the first stream would begin in front of all contents, or it has more content than there is.
@@ -354,6 +440,52 @@ fn slow_stream() -> Attack {
     g.blocks[0].pieces = vec![piece(0, n, n, 0)];
     m.payloads[0][0] = own;
     attack(m, ANYTHING)
+}
+/// Every byte of a long line is a stream of its own, and each of them needs the whole line with its filter. That makes hours of work of a small archive.
+fn a_line_for_every_byte() -> Attack {
+    const TIMES: u32 = 16;
+    let line = 1 << 20;
+    let lines = Lines { count: 2, size: line, step: 1 };
+    // the second line has the filter that takes longest, and nothing is left of its dots
+    let mut dots = vec![b'a'; lines.whole()];
+    dots[..2].copy_from_slice(&[0, 4]);
+    // a usual packer, all of the stream, one block of a byte as it is, and nothing that was not foretold
+    let notes = vec![1, 8, 1, 4, 1, 0];
+    let mut stream = vec![0; 6];
+    assert!(replay::play(&notes, &[0], 0, &mut stream));
+    let first = Remake { size: 6, content: 1, notes_size: notes.len() as u64, ..Default::default() };
+    let mut m = one_file(1000);
+    let g = &mut m.index.groups[0];
+    let many = 1u64 << TIMES;
+    let files = first.size * many;
+    g.raw_size = files + 100;
+    let begin = g.raw_size;
+    let all_notes = begin + dots.len() as u64;
+    let picture = Some(Picture { at: begin, lines });
+    let from = |i: u64| begin + line as u64 + 2 + i.min(line as u64 - 2);
+    g.remakes = (0..many - 2)
+        .map(|i| Remake {
+            to: first.size * i,
+            from: from(i),
+            picture,
+            notes: all_notes + i * first.notes_size,
+            ..first.clone()
+        })
+        .collect();
+    let left = 2 * first.size;
+    let size = first.notes_size;
+    g.repeats =
+        (0..TIMES).map(|k| Repeat { to: all_notes + (size << k), from: all_notes as i64, size: size << k }).collect();
+    let whole_notes = size * (many - 2);
+    g.repeats.last_mut().unwrap().size -= 2 * size;
+    g.opened = dots.len() as u64 + whole_notes;
+    let own = [&vec![b'x'; left as usize][..], &pattern(100), &dots, &notes].concat();
+    let n = own.len() as u32;
+    g.blocks[0].pieces = vec![piece(0, n, n, 0)];
+    m.payloads[0][0] = own;
+    let again: Bytes = (0..many - 2).flat_map(|_| stream.clone()).collect();
+    m.index.items = vec![file_item("streams", 0, &again), file_item("more", files, &pattern(100))];
+    attack(m, REFUSED)
 }
 fn petabyte() -> Attack {
     let mut m = one_file(1000);
@@ -477,7 +609,7 @@ fn big_pieces() -> Model {
         at += SHORTEST + 199;
     }
     text.resize(text.len() + SIZE - at, b'a');
-    let payload = sort_block(&text, 1, true);
+    let payload = sort_block(&text, 1, Codec::Sorted);
     let checksum = hash_bytes(&vec![b'a'; SIZE]);
     let mut m = Model::default();
     for i in 0..40u64 {
@@ -1163,7 +1295,7 @@ fn no_memory(desk: &Desk, rng: &mut Rng) {
         m.index.items.push(file_item(g.blocks.len().to_string(), g.raw_size, content));
         g.raw_size += u64::from(n);
     };
-    let (sorted, matched) = (sort_block(&text, 64, true), Matched::plain(program.clone()).join());
+    let (sorted, matched) = (sort_block(&text, 64, Codec::Sorted), Matched::plain(program.clone()).join());
     (0..16).for_each(|_| add(Codec::Sorted, Lane::Text, &text, &sorted));
     (0..4).for_each(|_| add(Codec::Lz, Lane::Code, &program, &matched));
     save_file(&desk.archive, &write(&mut m, &mut honestly));
@@ -1219,6 +1351,91 @@ fn no_memory(desk: &Desk, rng: &mut Rng) {
     attempt("test with a card", 400, &|| code(&opened.check()));
     drop(card);
 
+    // No memory is no damage: whoever looks for what is left of a damaged archive must not call more of it lost.
+    let (folder, damaged) = (Inputs::new(desk), desk.more.join("damaged.furl"));
+    // Machine code alone: a program as a whole has all sorts of things in it, others with every build, and then the blocks are others as well.
+    // What cannot be packed is cut into small files: how large blocks are depends on what else there is, and one of them has to belong to several files in any case.
+    for i in 0..12 {
+        let kind = [Kind::Random, Kind::Program, Kind::Text][i % 3];
+        for part in if kind == Kind::Random { &["a", "b", "c"][..] } else { &[""] } {
+            let content = match kind {
+                Kind::Random => c.make(kind, 100_000),
+                Kind::Program => c.code(300_000),
+                _ => c.make(kind, 300_000),
+            };
+            save_file(&folder.join(format!("{i:02}{part}")), &content);
+        }
+    }
+    // and one that is put together from another, so that the lists of the group become long
+    let first = fs::read(folder.join("00a")).unwrap();
+    let mut mosaic = Vec::new();
+    for _ in 0..8000 {
+        let at = c.rng.below(first.len() - 1500);
+        mosaic.extend_from_slice(&first[at..at + 1500]);
+    }
+    save_file(&folder.join("12"), &mosaic);
+    let made = make(&damaged, &[input(folder.as_path(), "in")], &CreateOptions { threads, ..Default::default() });
+    let index = Container::open(&damaged, "", &StopToken::new()).map(|c| c.index);
+    let (true, Ok(index)) = (made.is_ok(), index) else {
+        check(false, "the archive to be damaged cannot be made");
+        return;
+    };
+    let long = index.groups.iter().any(|g| g.repeats.len() > 6000);
+    let mut bytes = fs::read(&damaged).unwrap();
+    let blocks = || index.groups.iter().flat_map(|g| g.blocks.iter().map(move |b| (g.at + b.at, b)));
+    // several files share it, and only one of them is lost
+    let stored = blocks().find(|(_, b)| b.codec == Codec::Stored && b.size > 200_000);
+    let packed = blocks().find(|(_, b)| !matches!(b.codec, Codec::Stored | Codec::Dictionary));
+    for (at, b) in stored.into_iter().chain(packed) {
+        bytes[at as usize + b.size as usize / 4] ^= 1;
+    }
+    save_file(&damaged, &bytes);
+    let opened = open_with(&damaged, "").unwrap_or_else(|e| panic!("{}", full(&e)));
+    let lost = |r: &Result<Stats>| -> Option<Vec<String>> {
+        let bad = r.as_ref().ok()?.skipped.iter().filter(|x| x.reason.code == Errc::Corrupt);
+        let mut names: Vec<_> = bad.map(|x| x.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        Some(names)
+    };
+    let right = lost(&opened.test(NO_PROGRESS, &StopToken::new())).unwrap_or_default();
+    check(long && stored.is_some() && packed.is_some(), "the archive has not got what this is about");
+    check((2..13).contains(&right.len()), format!("lost are {right:?}"));
+    let judged = |r: Result<Stats>| match (lost(&r), r) {
+        (None, r) => code(&r),
+        (Some(names), Ok(r)) if names.len() < r.skipped.len() => {
+            // some had no memory
+            if names.iter().all(|x| right.contains(x)) { Some(Errc::OutOfMemory) } else { Some(Errc::Corrupt) }
+        }
+        (Some(names), _) => (names != right).then_some(Errc::Corrupt),
+    };
+    attempt("test of a damaged one", 400, &|| judged(opened.test(NO_PROGRESS, &StopToken::new())));
+    let to = desk.out.join("damaged");
+    attempt("extract a damaged one", 400, &|| {
+        let r = opened.extract(&[], &to, &o, NO_PROGRESS, &StopToken::new());
+        clear(&desk.out);
+        judged(r)
+    });
+    // Nor is a disk that is away for a moment.
+    let test = || judged(opened.test(NO_PROGRESS, &StopToken::new()));
+    faults::begin(READ, Fault::None);
+    test();
+    let calls = faults::end().calls;
+    for which in 0..calls.min(400) {
+        begin_story(&format!("{before}; test of a damaged one, call {which} of {calls} and the next fail"));
+        begin_case();
+        faults::begin(READ, Fault::Twice(which));
+        let r = test();
+        faults::end();
+        end_case();
+        check(r != Some(Errc::Corrupt), "a disk that is away for a moment makes other files count as lost");
+        count(format!(
+            "no disk for a moment, test of a damaged one: {}",
+            if r.is_none() { "succeeds" } else { "gives up" }
+        ));
+    }
+    drop(opened);
+    _ = fs::remove_file(&damaged);
+
     // several threads look at what each of them has found
     let mut stream = c.make(Kind::Table, 12_000_000);
     stream.extend_from_within(..);
@@ -1267,7 +1484,10 @@ fn no_memory(desk: &Desk, rng: &mut Rng) {
     attempt("create with much text", 100, &|| pack("made.furl", Level::Balanced));
     choose_way(0);
     attempt("create, thorough", 100, &|| pack("made.furl", Level::Maximum));
-    for name in ["made.zip", "made.7z", "made.tar.gz", "made.tar.xz", "made.tar.zst"] {
+    for name in ["made.zip", "made.7z", "made.tar.gz", "made.tar.xz", "made.tar.bz2", "made.tar.zst"] {
+        if !can_be_made(name) {
+            continue;
+        }
         attempt(name, 100, &|| pack(name, Level::Fast));
     }
     // groups that copy from each other, with what they need kept and restored again
@@ -1528,6 +1748,9 @@ fn many_files(desk: &Desk, _: &mut Rng) {
     ] {
         begin_story(&format!("{before}; {ending}, {level:?}"));
         let file = desk.more.join(format!("many.{ending}"));
+        if !can_be_made(&format!("many.{ending}")) {
+            continue;
+        }
         note("create");
         let r = make(&file, &[input(folder.as_path(), "in")], &CreateOptions { level, ..Default::default() });
         if check(r.is_ok(), format!("create fails: {}", full(&r))) {
@@ -1617,7 +1840,7 @@ use How::{Archive as A, ByHand as H};
 /// The slow ones are not for the quick run.
 const SLOW: bool = true;
 #[rustfmt::skip]
-const ATTACKS: [(&str, How, bool); 67] = [
+const ATTACKS: [(&str, How, bool); 102] = [
     ("an index of no bytes", A(no_index), false),
     ("an index of two empty halves", A(empty_halves), false),
     ("a dictionary of no bytes", A(no_dictionary), false),
@@ -1625,6 +1848,7 @@ const ATTACKS: [(&str, How, bool); 67] = [
     ("a hole as a big file", A(|| hole_as_file(2 << 20)), false),
     ("a gap as a file", A(gap_as_file), false),
     ("a lane that nobody reads", A(lane_nobody_reads), false),
+    ("very many damaged groups", H(damaged_groups), false),
     ("names", H(names), false),
     ("links in the way", H(links), false),
     ("links in archives", H(links_inside), false),
@@ -1671,6 +1895,22 @@ const ATTACKS: [(&str, How, bool); 67] = [
     ("a copy from before everything", A(|| from_elsewhere(u64::MAX, 100, &[], REFUSED)), false),
     ("everybody wants something of everybody", A(everybody_wants_something), false),
     ("a stream that is made again", A(|| attack(made_again(&pattern(5000), 0), GOOD_IN_ALL_WAYS)), false),
+    ("a picture of a GIF file", A(|| picture_made_again(&GIF_NOTES, &gif_dots(), GOOD_IN_ALL_WAYS)), false),
+    ("letters", A(|| letters_made_again(false, &[254, 0, 0, 0], &pattern(600), GOOD_IN_ALL_WAYS)), false),
+    ("letters in lines", A(|| letters_made_again(true, &[254, 0, 80, 80, 1, 10, 0], &pattern(600), GOOD_IN_ALL_WAYS)), false),
+    ("letters of no alphabet", A(|| letters_made_again(false, &[254, 3, 0, 0], &pattern(600), REFUSED)), false),
+    ("letters whose first line is empty", A(|| letters_made_again(true, &[254, 0, 80, 0, 1, 10, 0], &pattern(600), REFUSED)), false),
+    ("letters in lines that nothing divides", A(|| letters_made_again(true, &[254, 0, 80, 80, 0, 0], &pattern(600), REFUSED)), false),
+    ("letters for fewer bytes than there are", A(|| letters_made_again(false, &[254, 0, 0, 0], &pattern(601), REFUSED)), false),
+    ("letters with a stream that is not there", A(|| letters_made_again(false, &[254, 0, 0, 1, 0, 9, 9, 0, 1, 0, 0], &pattern(600), REFUSED)), false),
+    ("letters that stand for letters", A(letters_in_letters), false),
+    ("a picture with a new table after every code", A(|| picture_made_again(&[255, 3, 3, 255, 1, 0], &gif_dots(), REFUSED)), false),
+    ("a picture whose tables never end", A(|| picture_made_again(&[255, 3, 3, 255, 0, 0], &vec![5; 1 << 20], REFUSED)), false),
+    ("a picture that ends in the middle of its notes", A(|| picture_made_again(&[255, 3, 7, 255, 0, 3], &gif_dots(), REFUSED)), false),
+    ("a picture without dots", A(|| picture_made_again(&GIF_NOTES, &[], REFUSED)), false),
+    ("a picture with dots that have too many bits", A(|| picture_made_again(&GIF_NOTES, &vec![8; 5000], REFUSED)), false),
+    ("a picture with dots of no bits", A(|| picture_made_again(&[255, 0, 3, 255, 0, 0], &gif_dots(), REFUSED)), false),
+    ("a picture in blocks of nothing", A(|| picture_made_again(&[255, 3, 3, 0, 0, 0], &gif_dots(), REFUSED)), false),
     ("a copy of content and other bytes", A(|| copy_of_made_again(made_again(&pattern(5000), 0).index.groups[0].raw_size - 50, true, GOOD_IN_ALL_WAYS)), false),
     ("a copy of bytes behind a stream", A(|| copy_of_made_again(made_again(&pattern(5000), 0).index.groups[0].raw_size - 100, false, GOOD_IN_ALL_WAYS)), false),
     ("a copy of what is made again", A(|| copy_of_made_again(0, false, REFUSED)), false),
@@ -1680,11 +1920,29 @@ const ATTACKS: [(&str, How, bool); 67] = [
     ("a stream with more notes than there are", A(|| stream_out_of_bounds(|x| x.notes_size += 1 << 20)), false),
     ("a stream in slices that are longer than itself", A(|| stream_out_of_bounds(|x| x.slices = vec![1 << 20])), false),
     ("a stream that takes as long as it may", A(slow_stream), false),
+    ("a picture as it should be", A(|| a_picture(|_, _| (), GOOD)), false),
+    ("a picture that begins before all contents", A(|| a_picture(|p, _| p.at -= 1, REFUSED)), false),
+    ("a picture that begins behind its stream", A(|| a_picture(|p, _| p.at += 1, REFUSED)), false),
+    ("a picture with more lines than there are", A(|| a_picture(|p, _| p.lines.count = 1 << 40, REFUSED)), false),
+    ("a picture with too few lines", A(|| a_picture(|p, _| p.lines.count -= 1, REFUSED)), false),
+    ("a line for every byte of a picture", A(a_line_for_every_byte), false),
+    ("a picture without lines", A(|| a_picture(|p, _| p.lines.count = 0, REFUSED)), false),
+    ("a picture with lines of nothing", A(|| a_picture(|p, _| p.lines.size = 0, REFUSED)), false),
+    ("a picture with lines beyond the end", A(|| a_picture(|p, _| p.lines.size = 1 << 20, REFUSED)), false),
+    ("a picture with lines without end", A(|| a_picture(|p, _| p.lines.size = usize::MAX, REFUSED)), false),
+    ("a picture with dots of nine bytes", A(|| a_picture(|p, _| p.lines.step = 9, REFUSED)), false),
+    ("a picture with a filter that nobody knows", A(|| a_picture(|_, undone| undone[49] = 5, REFUSED)), false),
     ("a broken program in front", H(broken_programs), false),
     ("the power fails while a version is made", H(crate::versions::power), false),
     ("a system that fails while a version is made", H(crate::versions::failing_system), false),
     ("no memory for another version", H(crate::versions::no_memory), false),
     ("a disk that writes something else", H(crate::versions::lying_disk), false),
+    ("failures over older files", H(|d, r| crate::older::failing(d, r, "made.furl", "")), false),
+    ("failures over older files, with a password", H(|d, r| crate::older::failing(d, r, "made.furl", "secret")), false),
+    ("failures over older files, with a ZIP file", H(|d, r| crate::older::failing(d, r, "made.zip", "secret")), false),
+    ("failures over older files, with a TAR archive", H(|d, r| crate::older::failing(d, r, "made.tar.gz", "")), false),
+    ("a system that does things by halves", H(crate::older::by_halves), false),
+    ("one job after the other, many of which fail", H(crate::older::again_and_again), false),
 ];
 
 pub fn run() {

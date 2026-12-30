@@ -1,6 +1,6 @@
 //! Folders as people have them: the same files in several places. Made-up files alone have nothing in common, and that is where mistakes hide that
 //! need two copies which meet: a picture lies in a folder, in its backup, and in the image of a disc, each time with other neighbours.
-use crate::{Camera, Content, Files, Kind, Rng, Wrap, packers::Packer};
+use crate::{Camera, Content, Drawing, Files, Kind, Packer, Rng, Wrap, any_gif, any_mail};
 
 /// Several files in one, with zeros up to the next multiple of `step`, as in images of discs and in TAR files.
 fn in_one<'a>(files: impl Iterator<Item = &'a Vec<u8>>, step: usize, head: usize) -> Vec<u8> {
@@ -58,17 +58,35 @@ fn small_picture(rng: &mut Rng) -> Vec<u8> {
 
 /// A small folder of that kind: pictures for the most part, or files of all kinds, some of them packed.
 pub fn a_folder(content: &mut Content) -> Files {
-    let pictures = !content.rng.one_in(4);
+    // mostly photographs, mostly something packed, or anything
+    let (photographs, full_of_packed) = match content.rng.below(8) {
+        0..5 => (true, false),
+        5 | 6 => (false, true),
+        _ => (false, false),
+    };
     let mut files = Files::new();
     for i in 0..4 + content.rng.below(8) {
-        let (picture, packed) = (pictures && !content.rng.one_in(8), content.rng.one_in(6));
+        let picture = photographs && !content.rng.one_in(8);
+        let packed = if full_of_packed { !content.rng.one_in(4) } else { content.rng.one_in(6) };
         let size = 1 + content.rng.size(150_000);
         let data = if picture {
             small_picture(&mut content.rng)
         } else if packed {
-            let (data, level) = (content.any(size), content.rng.below(9));
-            let stream = Packer::usual(level).pack(&data, &mut content.rng);
-            Wrap::Zip.around(&stream, &data, &mut content.rng)
+            // everything that is opened and made again
+            match content.rng.below(5) {
+                0 => any_gif(content, size),
+                1 => any_mail(content, size),
+                2 => {
+                    let drawing = Drawing::any(content, size);
+                    let stream = Packer::any(&mut content.rng).pack(&drawing.content, &mut content.rng);
+                    drawing.file(&stream, &mut content.rng)
+                }
+                _ => {
+                    let (data, level) = (content.any(size), content.rng.below(9));
+                    let stream = Packer::usual(level).pack(&data, &mut content.rng);
+                    Wrap::Zip.around(&stream, &data, &mut content.rng)
+                }
+            }
         } else {
             content.any(size)
         };

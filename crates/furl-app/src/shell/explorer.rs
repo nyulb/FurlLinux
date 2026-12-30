@@ -94,7 +94,15 @@ const ENTRY: &str = "Furl";
 /// entries that are COM objects, and one passes for that if it names a class. Nobody ever starts this one, as it only opens to the others, so there
 /// is no such class. What is in there comes with it, however many are selected.
 const FOR_ANY_NUMBER: &str = "{00E36403-C5F9-45DF-A98B-665020582836}";
-/// Name, text, argument, and whether it takes any number of files. Windows sorts by the names.
+/// If the program of some files does not take more than 15 of them, Windows takes the next best entry for what a double click does, and that is this one. The menu of
+/// Windows 11 then has it on top, where it opens nothing. This forbids it.
+///
+/// For archives there is a price: from 16 of them on Windows prefers the entry of all files, which cannot extract, unless theirs passes for the double click. So they only
+/// have it where the menu of Windows 11 has an entry in another way (`package.rs`), see `mark_archives`.
+const NEVER_DEFAULT: &str = "NeverDefault";
+/// Says that a command does not run the file. Otherwise Windows asks before it packs a program or a script from the internet, as if somebody had opened it: "Do you want to open this file?"
+const RUNS_NOTHING: &str = "NoSmartScreen";
+/// Name, text, argument, and whether it takes any number of files: these belong into one archive then. Windows sorts by the names.
 pub type Command = (&'static str, &'static str, &'static str, bool);
 pub const EXTRACT: [Command; 2] =
     [("1Extract", "Unfurl here", "--extract-here", false), ("2ExtractTo", "Unfurl to...", "--extract", false)];
@@ -136,6 +144,11 @@ pub fn values_of(part: Part, exe: &Path) -> Vec<RegistryValue> {
     }
     out.values
 }
+/// What `mark_archives` adds to it.
+fn marks_of(part: Part, exe: &Path) -> Vec<RegistryValue> {
+    let entries = values_of(part, exe).into_iter().filter(|v| v.key.contains(EXTENSIONS) && v.name == "SubCommands");
+    entries.map(|v| RegistryValue { name: NEVER_DEFAULT.into(), data: String::new(), ..v }).collect()
+}
 /// What versions 1.2 and 1.3 have written in its place: each command as an entry of its own.
 fn former_values_of(part: Part, exe: &Path) -> Vec<RegistryValue> {
     let mut out = Out { values: Vec::new(), exe: exe.display().to_string() };
@@ -161,8 +174,9 @@ fn former_values_of(part: Part, exe: &Path) -> Vec<RegistryValue> {
 const CAPABILITIES: &str = "Furl\\Capabilities";
 /// Attached to the extension, so that entries in there show up whichever program opens these files.
 fn shell_of(extension: &str) -> String {
-    format!("SystemFileAssociations\\{extension}\\shell\\")
+    format!("{EXTENSIONS}\\{extension}\\shell\\")
 }
+const EXTENSIONS: &str = "SystemFileAssociations";
 struct Out {
     values: Vec<RegistryValue>,
     exe: String,
@@ -177,6 +191,7 @@ impl Out {
     fn program(&mut self, id: &str, kind: &str) {
         self.class(id, "", kind);
         self.class(&format!("{id}\\DefaultIcon"), "", &format!("\"{}\",-2", self.exe));
+        self.class(&format!("{id}\\shell\\open"), RUNS_NOTHING, "");
         self.class(&format!("{id}\\shell\\open\\command"), "", &format!("\"{}\" \"%1\"", self.exe));
     }
     /// `many`: for more than 15 selected files, too. Each arrives in a process of its own, which hands it to the first one.
@@ -189,6 +204,7 @@ impl Out {
     }
     fn verb(&mut self, key: &str, text: &str, argument: &str, many: bool) {
         self.entry(key, text, many);
+        self.class(key, RUNS_NOTHING, "");
         self.class(&format!("{key}\\command"), "", &format!("\"{}\" {argument} \"%1\"", self.exe));
     }
     fn menu(&mut self, shell: &str, commands: &[Command]) {
@@ -199,6 +215,7 @@ impl Out {
         // entry of all files instead, which has only what takes them together.
         if commands.iter().all(|c| c.3) {
             self.class(&format!("{key}{COMMAND}"), "DelegateExecute", FOR_ANY_NUMBER);
+            self.class(&key, NEVER_DEFAULT, "");
         }
         for (name, text, argument, many) in commands {
             self.verb(&format!("{key}\\shell\\{name}"), text, argument, *many);
@@ -302,7 +319,7 @@ pub fn apply(store: &mut dyn RegistryStore, wish: ExplorerWish, exe: &Path) -> b
     for (part, on) in parts.into_iter().rev() {
         remove(store, part, &former_values_of(part, exe));
         if !on {
-            remove(store, part, &values_of(part, exe));
+            remove(store, part, &[values_of(part, exe), marks_of(part, exe)].concat());
         }
     }
     let mut all = true;
@@ -313,6 +330,17 @@ pub fn apply(store: &mut dyn RegistryStore, wish: ExplorerWish, exe: &Path) -> b
         }
     }
     all
+}
+
+/// Whether the menu of Windows 11 has an entry that does not come from here. Then that of the archives must not show up in there as well.
+pub fn mark_archives(store: &mut dyn RegistryStore, exe: &Path, on: bool) {
+    for part in [Part::Menu, Part::MenuOthers] {
+        if has_command(store, &values_of(part, exe)) {
+            for mark in marks_of(part, exe) {
+                if on { _ = store.write(&mark) } else { store.erase(&mark.key, &mark.name) }
+            }
+        }
+    }
 }
 
 /// What Furl 1.0 and 1.1 wrote down in their settings about what they had put into the registry of the user.
@@ -444,6 +472,14 @@ pub fn default_apps_page(for_everybody: bool) -> &'static str {
         "ms-settings:defaultapps?registeredAppUser=Furl"
     }
 }
+
+/// How the library for the menu of Windows 11 reads all this.
+#[cfg(all(test, windows))]
+#[path = "../../../furl-menu/src/entries.rs"]
+#[allow(dead_code)]
+mod entries;
+#[cfg(all(test, windows))]
+use tests::new_menu::classes;
 
 /// A registry in memory.
 #[cfg(any(test, feature = "dev"))]
@@ -610,6 +646,26 @@ mod tests {
             assert!(commands.len() == count && commands.contains(&"4Create".into()), "{what}: {commands:?}");
         }
     }
+    /// Whoever packs a script from the internet does not open it, and Windows must not ask as if they did.
+    #[test]
+    fn nothing_is_run() {
+        let mut store = Pretend::default();
+        assert!(apply(&mut store, ALL, exe()));
+        let marked = |store: &Pretend| -> (usize, usize) {
+            let commands = store.keys.iter().filter(|(key, values)| key.ends_with(COMMAND) && values.contains_key(""));
+            let all: Vec<bool> = commands
+                .map(|(key, _)| store.read(&key[..key.len() - COMMAND.len()], RUNS_NOTHING).is_some())
+                .collect();
+            (all.len(), all.iter().filter(|x| **x).count())
+        };
+        let (all, with) = marked(&store);
+        assert!(all > 20 && with == all, "{with} of {all}");
+        // up to 1.5.7 they did not say so
+        let fresh = store.clone();
+        store.keys.values_mut().for_each(|values| _ = values.remove(RUNS_NOTHING));
+        assert_eq!(state_of_any_version(&store, exe()), ALL);
+        assert!(renew(&mut store, exe()) && store == fresh);
+    }
     /// 1.2 and 1.3 had several entries, which must not stay beside the one.
     #[test]
     fn entries_of_former_versions() {
@@ -631,6 +687,37 @@ mod tests {
             assert!(renew(&mut store, exe()) && store == fresh);
             assert!(!renew(&mut store, exe()) && store == fresh, "once is enough");
         }
+    }
+
+    /// Where the menu of Windows 11 has the entry in another way, archives do not show it there a second time. Nothing of that stays behind.
+    #[test]
+    fn never_twice() {
+        let elsewhere = Path::new("D:\\old\\FurlApp.exe");
+        let marked = |store: &Pretend| -> Vec<String> {
+            let entries = store.keys.iter().filter(|(key, _)| key.ends_with("\\shell\\Furl"));
+            let all = entries.filter(|(_, values)| values.contains_key(NEVER_DEFAULT)).map(|(key, _)| key.clone());
+            all.map(|key| key["Classes\\".len()..key.len() - "\\shell\\Furl".len()].into()).collect()
+        };
+        let mut store = Pretend::default();
+        assert!(apply(&mut store, ALL, exe()));
+        let plain = store.clone();
+        assert_eq!(marked(&store), ["*", "Directory"]);
+        mark_archives(&mut store, elsewhere, true);
+        assert!(store == plain, "those of another copy are not ours to change");
+        mark_archives(&mut store, exe(), true);
+        assert_eq!(marked(&store).len(), 3 + other_extensions().count());
+        assert_eq!(state(&store, exe()), ALL);
+        assert!(apply(&mut store, ALL, exe()) && !renew(&mut store, exe()), "they are as they should be");
+        assert_eq!(marked(&store).len(), 3 + other_extensions().count(), "an update leaves them");
+        let mut few = store.clone();
+        assert!(apply(&mut few, ExplorerWish { others: false, ..ALL }, exe()));
+        assert_eq!(marked(&few), ["*", "Directory", "SystemFileAssociations\\.furl"]);
+        let mut off = store.clone();
+        assert!(apply(&mut off, ExplorerWish::default(), exe()) && off.keys.is_empty(), "{:?}", off.keys);
+        mark_archives(&mut store, exe(), false);
+        assert!(store == plain);
+        mark_archives(&mut off, exe(), true);
+        assert!(off.keys.is_empty(), "nothing is there to be marked");
     }
 
     /// Up to 1.5.5 the entry was not there for more than 100 selected files or folders.
@@ -673,13 +760,94 @@ mod tests {
         let names: Vec<_> = folders.iter().map(|f| format!("'{}'", f.display())).collect();
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\..\\installer\\menu.ps1");
         let ask = format!("& '{script}' 'HKCU:\\{below}\\Classes' {}", names.join(","));
-        let said = std::process::Command::new("pwsh").args(["-NoProfile", "-STA", "-Command", &ask]).output();
+        // this program has no console, and without the flag Windows would open a window for one
+        let mut shell = std::process::Command::new("pwsh");
+        let hidden = windows::Win32::System::Threading::CREATE_NO_WINDOW.0;
+        std::os::windows::process::CommandExt::creation_flags(&mut shell, hidden);
+        let said = shell.args(["-NoProfile", "-STA", "-Command", &ask]).output();
         apply(&mut store, ExplorerWish::default(), exe());
         assert_eq!(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&below)) }, ERROR_SUCCESS);
         std::fs::remove_dir_all(&base).unwrap();
         let Ok(said) = said else { return println!("There is no PowerShell 7 here to ask with") };
         let lines = String::from_utf8_lossy(&said.stdout).replace('\r', "");
         assert!(lines.contains("Furl\n    Furl here\n    Furl into an archive...\n"), "{lines}");
+    }
+
+    /// The library for the menu of Windows 11, which reads the real registry.
+    #[cfg(windows)]
+    pub mod new_menu {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, RegDeleteTreeW};
+        use windows::core::HSTRING;
+
+        use super::*;
+
+        thread_local!(static CLASSES: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+        /// Where the library looks.
+        pub fn classes() -> (HKEY, String) {
+            (HKEY_CURRENT_USER, CLASSES.with_borrow(Clone::clone))
+        }
+        /// The library for the menu of Windows 11 has no commands of its own. It has to find all of these, for the same files.
+        #[test]
+        fn the_menu_of_windows_11_has_the_same() {
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+            use windows::Win32::UI::Shell::{SHCreateShellItemArrayFromIDLists, SHParseDisplayName};
+            crate::shell::keep_com();
+            _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let base = std::env::temp_dir().join(format!("furl-new-menu-{}", std::process::id()));
+            let below = format!("Software\\FurlTest{}new", std::process::id());
+            CLASSES.set(format!("{below}\\Classes\\"));
+            let mut store = Software::of_user().below(Some(&below));
+            std::fs::create_dir_all(&base).unwrap();
+            let shown = |name: &str| -> Option<Vec<String>> {
+                let path = base.join(name);
+                if name == "folder" { std::fs::create_dir_all(&path) } else { std::fs::write(&path, "x") }.unwrap();
+                let found = unsafe {
+                    let mut item = std::ptr::null_mut();
+                    SHParseDisplayName(&HSTRING::from(path.as_path()), None, &mut item, 0, None).unwrap();
+                    let array = SHCreateShellItemArrayFromIDLists(&[item.cast_const()]).unwrap();
+                    CoTaskMemFree(Some(item.cast()));
+                    entries::entry_for(&array)?
+                };
+                assert_eq!(found.text, "Furl");
+                Some(
+                    found
+                        .commands
+                        .iter()
+                        .map(|c| {
+                            assert_eq!(
+                                (Path::new(&c.program), c.icon.to_string_lossy()),
+                                (exe(), format!("{},0", exe().display()))
+                            );
+                            let line = String::from_utf16(&c.lines(&[HSTRING::from("C:\\x")])[0]).unwrap();
+                            format!("{}: {line}", c.text.to_string_lossy())
+                        })
+                        .collect(),
+                )
+            };
+            let of = |commands: &[Command]| -> Option<Vec<String>> {
+                Some(commands.iter().map(|c| format!("{}: {} \"C:\\x\"", c.1, c.2)).collect())
+            };
+            let (create, extract) = (of(&CREATE), of(&[&EXTRACT[..], &CREATE].concat()));
+            let own = of(&[&EXTRACT[..], &TEST, &CREATE].concat());
+            let nothing = ExplorerWish { menu: false, ..ALL };
+            let menu = ExplorerWish { open: false, ..ALL };
+            for (wish, zip, furl, any) in [
+                (ALL, &extract, &own, &create),
+                (ExplorerWish { others: false, ..menu }, &create, &own, &create),
+                (nothing, &None, &None, &None),
+                (menu, &extract, &own, &create),
+            ] {
+                assert!(apply(&mut store, wish, exe()));
+                for (name, right) in [("a.zip", zip), ("a.7z", zip), ("a.furl", furl), ("a.txt", any), ("folder", any)]
+                {
+                    assert_eq!(&shown(name), right, "{name}, {}", wish.text());
+                }
+            }
+            apply(&mut store, ExplorerWish::default(), exe());
+            assert_eq!(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&below)) }, ERROR_SUCCESS);
+            std::fs::remove_dir_all(&base).unwrap();
+        }
     }
 
     #[cfg(windows)] // it needs a program that is there

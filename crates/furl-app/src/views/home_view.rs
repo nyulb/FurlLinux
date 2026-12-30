@@ -109,12 +109,12 @@ impl List for RecentList {
         };
         let gone = path.clone();
         let entries = vec![
-            MenuItem::new("Open", Icon::OpenFile, with_app(|app, path| app.open_archive(path))),
-            MenuItem::new("Unfurl to...", Icon::Extract, with_app(|app, path| app.open_and_extract(path)))
-                .help("Extract to a folder"),
-            MenuItem::new("Show in folder", Icon::FolderOpen, with_app(|app, path| app.host().reveal(path))),
+            MenuItem::new(t!("Open"), Icon::OpenFile, with_app(|app, path| app.open_archive(path))),
+            MenuItem::new(t!("Unfurl to..."), Icon::Extract, with_app(|app, path| app.open_and_extract(path)))
+                .help(t!("Extract to a folder")),
+            MenuItem::new(t!("Show in folder"), Icon::FolderOpen, with_app(|app, path| app.host().reveal(path))),
             MenuItem::line(),
-            MenuItem::new("Remove from list", Icon::Remove, when(&self.me, move |list: &Self| list.forget(&gone)))
+            MenuItem::new(t!("Remove from list"), Icon::Remove, when(&self.me, move |list: &Self| list.forget(&gone)))
                 .shortcut("Del"),
         ];
         open_menu(&self.ui(), at, entries);
@@ -140,7 +140,7 @@ impl Widget for RecentList {
         if self.hot_row().is_some() { Cursor::Hand } else { Cursor::Arrow }
     }
     fn label(&self) -> String {
-        "Recent archives".into()
+        t!("Recent archives").into()
     }
 }
 
@@ -182,8 +182,8 @@ impl HomeView {
         let view = Rc::new_cyclic(|me: &Weak<Self>| Self {
             base: Base::new(me),
             app: app.clone(),
-            create: Button::new("Furl files", Icon::Add, Look::Accent),
-            open: Button::new("Open archive", Icon::OpenFile, Look::Plain),
+            create: Button::new(t!("Furl files"), Icon::Add, Look::Accent),
+            open: Button::new(t!("Open archive"), Icon::OpenFile, Look::Plain),
             recent: RecentList::new(app),
             places: Cell::default(),
             energy: Cell::default(),
@@ -196,7 +196,7 @@ impl HomeView {
             last_mouse: Cell::default(),
         });
         view.add(view.create.clone()).set_tag("create");
-        view.create.set_tooltip("Create a new archive");
+        view.create.set_tooltip(t!("Create a new archive"));
         view.create.on_click(when(app, |app: &App| app.show_create(Vec::new())));
         view.add(view.open.clone()).set_tag("open");
         view.open.on_click(when(app, |app: &App| {
@@ -359,18 +359,18 @@ impl Widget for HomeView {
             draw_ribbon(c, r.x - 20.0, r.right() + 20.0, y, RIBBON + 2.0 * lift, &wave, &bands);
         }
         let headline = match (dragging, held.single) {
-            (false, _) => "Drop files here to furl them",
-            (true, true) => "Release to open",
-            (true, false) => "Release to create an archive",
+            (false, _) => t!("Drop files here to furl them"),
+            (true, true) => t!("Release to open"),
+            (true, false) => t!("Release to create an archive"),
         };
         c.text(p.headline, headline, Type::Title.centre(), c[Tok::Text1]);
         let hint = Type::Body.centre();
-        c.text(p.hint, "or open an archive to look inside", hint, c[Tok::Text2].alpha(1.0 - lift));
+        c.text(p.hint, t!("or open an archive to look inside"), hint, c[Tok::Text2].alpha(1.0 - lift));
         if lift > 0.0 {
             c.text(p.hint, &held.name, hint, c[Tok::Text2].alpha(lift));
         }
         if self.recent.visible() {
-            c.text(p.recent_title, "Recent", Type::RowStrong, c[Tok::Text2]);
+            c.text(p.recent_title, t!("Recent"), Type::RowStrong, c[Tok::Text2]);
         }
         self.paint_children(c);
     }
@@ -378,6 +378,6 @@ impl Widget for HomeView {
         Role::Group
     }
     fn label(&self) -> String {
-        "Drop files here to create an archive, or open one to look inside".into()
+        t!("Drop files here to create an archive, or open one to look inside").into()
     }
 }

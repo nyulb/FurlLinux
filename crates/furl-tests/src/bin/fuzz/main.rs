@@ -3,7 +3,7 @@
 //! or report success when something is missing or wrong.
 //!
 //! ```text
-//! cargo fuzz [--quick] [--seconds N] [--seed N] [--only attacks|codecs|archives|folders|versions|images|formats] [--case N] [--from N]
+//! cargo fuzz [--quick] [--seconds N] [--seed N] [--only attacks|codecs|archives|leftovers|folders|versions|images|formats] [--case N] [--from N]
 //!            [--threads N] [--processors N] [--patience SECONDS] [--memory MB] [--folder PATH] [--keep] [--stay] [--guard]
 //!
 //! --processors  stay on so many       --patience, --memory  what a case may take      --folder  where to work
@@ -13,10 +13,11 @@
 //! attacks   archives made by hand, one for every trick that came to mind, and a system that fails
 //! codecs    spoiled input for each decoder on its own, between pages that nobody may touch
 //! archives  random damage to the blocks, index, header and names of whole archives
+//! leftovers  archives that were damaged on their way: all that can still be had comes out at once
 //! folders   nothing is spoiled: folders with the same files in several places have to come out of the archive as they were
 //! versions  the same for archives that keep versions, and the power fails while one is added or taken out
 //! images    disks and volumes with nonsense in their tables, of which somebody wants to have an image
-//! formats   ZIP, TAR, GZIP and 7z files put together from random parts; FURL_WITHOUT_7ZIP=1 as for the tests
+//! formats   ZIP, TAR, GZIP and 7z files put together from random parts; FURL_WITHOUT_7ZIP=1 and FURL_OLD_LIBRARY=1 as for the tests
 //! ```
 //!
 //! A failure prints the command that repeats it. When the process dies, "now.txt" in its folder says what it was doing.
@@ -28,18 +29,21 @@ mod faults;
 mod folders;
 mod formats;
 mod images;
+mod leftovers;
 mod model;
+mod older;
 mod system;
 mod vandal;
 mod versions;
 mod watch;
 
-use std::process::{Command, Stdio, exit};
+use std::process::{Command, Output, Stdio, exit};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 use std::{env, fs, path::PathBuf};
 
 use furl_engine::Level;
+use furl_engine::archive::index::Codec;
 use furl_engine::archive::io;
 use furl_engine::archive::program::{MARK, PLACE};
 use furl_engine::archive::read::KEEP_AT_MOST;
@@ -88,7 +92,8 @@ fn bases(c: &mut Content, rng: &mut Rng) -> (Vec<Base>, usize) {
         of("photographs", 6, 250_000, &[Photos], Maximum),
         of("repeats", 8, 200_000, &[Repeats, Zeros], Balanced),
         of("mixed", 20, 100_000, &all, Fast),
-        of("mixed, smallest", 8, 150_000, &all, Maximum),
+        of("mixed, dense", 8, 150_000, &all, Maximum),
+        of("mixed, smallest", 8, 150_000, &all, Ultra),
         of("mixed, stored", 10, 50_000, &all, Store),
         of("many", 120, 3_000, &all, Balanced),
         of("encrypted", 8, 60_000, &all, Balanced),
@@ -100,6 +105,28 @@ fn bases(c: &mut Content, rng: &mut Rng) -> (Vec<Base>, usize) {
     list.push(make_base("holes", &holes, Balanced, ""));
     let folders = ["a/", "a/b/", "nothing", "c/d"].map(|name| NewFile::new(name, Vec::new()));
     list.push(make_base("folders", &folders, Balanced, ""));
+    // Text with fields in a fixed order, as in JSON. That is what goes to the codec that mixes contexts; what the other kinds make up goes elsewhere.
+    let mut records = |lines: usize, noise: usize, wide: bool| -> Vec<u8> {
+        let mut text = String::new();
+        for i in 0..lines {
+            let (a, b, on) = (rng.below(100_000), rng.below(500), rng.one_in(3));
+            text += &format!("{{\"id\": {i}, \"user\": \"name{b}\", \"score\": {a}, \"active\": {on}, \"hash\": \"");
+            (0..noise).for_each(|_| text += &format!("{:016x}", rng.number()));
+            text += "\"},\n";
+        }
+        if wide { text.encode_utf16().flat_map(u16::to_le_bytes).collect() } else { text.into_bytes() }
+    };
+    let several = (0..6).map(|i| NewFile::new(format!("{i}.json"), records(300 + 200 * i, i % 2, i % 3 == 2)));
+    let few = make_base("records", &several.collect::<Vec<_>>(), Ultra, "");
+    let large: Vec<_> = (0..4).map(|i| NewFile::new(format!("{i}.json"), records(8000, i % 2, i == 3))).collect();
+    let small_groups = SmallGroups::of(1);
+    let many = make_base("records in several groups", &large, Ultra, "secret");
+    drop(small_groups);
+    for (b, least) in [(&few, 1), (&many, 2)] {
+        let mixed = b.model.index.groups.iter().flat_map(|g| &g.blocks).filter(|k| k.codec == Codec::Mixed).count();
+        watch::check(mixed >= least, format!("only {mixed} blocks of \"{}\" are mixed", b.name));
+    }
+    list.extend([few, many]);
     // enough programs for several LZ blocks, most of which a single file does not need
     let libraries: Vec<_> =
         (0..8).map(|i| NewFile::new(format!("lib {i}.dll"), c.make(Program, 300_000 + 25_000 * i))).collect();
@@ -281,7 +308,7 @@ fn read_options() -> Options {
 
 /// Makes one of the mistakes that the guard is there for, and does not come back if it finds out.
 fn stumble(way: u32) -> ! {
-    watch::behave();
+    system::watch_for_crashes();
     let small = vec![1u8; 100];
     let large = Buffer::<u8>::with_size(1 << 20);
     let (at, far) = (small.as_ptr().cast_mut(), large.ptr().cast_mut());
@@ -312,8 +339,13 @@ fn try_guard() {
     let program = env::current_exe().unwrap();
     for way in 0..6 {
         let mut same = Command::new(&program);
-        let r = same.args(["--guard", "--stumble", &way.to_string()]).stderr(Stdio::null()).status();
-        watch::check(r.is_ok_and(|r| !r.success()), format!("the guard does not notice mistake number {way}"));
+        let r = same.args(["--guard", "--stumble", &way.to_string()]).stdout(Stdio::null()).output();
+        // It ends like that because of the mistake, and not before it for another reason: for some days it did, and all was said to be well.
+        // What was written around a block shows when that is given back. The guard says so itself then and ends the program, which is no crash that anybody could catch.
+        let says_so = |r: &Output| String::from_utf8_lossy(&r.stderr).contains("somebody has written around a block");
+        let noticed =
+            r.is_ok_and(|r| if way == 5 { !r.status.success() && says_so(&r) } else { r.status.code() == Some(2) });
+        watch::check(noticed, format!("the guard does not notice mistake number {way}"));
     }
 }
 
@@ -330,6 +362,7 @@ fn main() {
     watch::limit_memory((o.memory + 5000) << 20);
     watch::start_watching();
     println!("seed {}", o.seed);
+    furl_tests::start(); // FURL_WITHOUT_7ZIP, FURL_OLD_LIBRARY
     if guard::is_on() {
         try_guard();
     }
@@ -344,7 +377,8 @@ fn main() {
     };
     stage("attacks", 0.0, &|_| attacks::run());
     stage("codecs", 0.2, &codecs::run);
-    stage("archives", 0.3, &archives);
+    stage("archives", 0.25, &archives);
+    stage("leftovers", 0.05, &leftovers::run);
     stage("folders", 0.1, &folders::run);
     stage("versions", 0.15, &versions::run);
     stage("images", 0.05, &images::run);

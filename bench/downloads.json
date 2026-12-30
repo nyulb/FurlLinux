@@ -1,0 +1,676 @@
+{
+ "about": "Small public files for the kinds of test data that installed programs do not have. `python tools/wide.py fetch` gets them, checks them and sorts them in. They are only for tests on the own PC: nothing of them belongs into the repository. changes: what is there is another file after a while, then the master copies count (tools/corpora.py).",
+ "files": [
+  {
+   "kind": "camera-raw",
+   "side": "wide",
+   "name": "sony-ilce-7s.arw",
+   "url": "https://raw.pixls.us/getfile.php/1582/nice/Sony%20-%20ILCE-7S%20-%2014bit%2014bit%20compressed%20%283%3A2%29.ARW",
+   "licence": "CC0",
+   "sha256": "a35ebb2fbec929daa5beb20d1ce5c15a8aac7b1a7a231455387f3df8a7442e07",
+   "bytes": 6160384
+  },
+  {
+   "kind": "camera-raw",
+   "side": "wide",
+   "name": "panasonic-lx7.rw2",
+   "url": "https://raw.pixls.us/getfile.php/7008/nice/Panasonic%20-%20DMC-LX7%20-%201%3A1.RW2",
+   "licence": "CC0",
+   "sha256": "d142a23aca836053ed53e9ce3cb3ed2d434541d734d71a94a6eefadcd08bd31b",
+   "bytes": 3249664
+  },
+  {
+   "kind": "camera-raw",
+   "side": "wide",
+   "name": "sigma-fp.dng",
+   "url": "https://raw.pixls.us/getfile.php/7278/nice/Sigma%20-%20fp%20-%2012bit%20%2816%3A9%29.DNG",
+   "licence": "CC0",
+   "sha256": "99bcffd118630af5cf5712eeac6832045420311fe258094e3489b94c8d51236a",
+   "bytes": 3244544
+  },
+  {
+   "kind": "camera-raw",
+   "side": "wide",
+   "name": "nikon-coolscan-iv.nef",
+   "url": "https://raw.pixls.us/getfile.php/4282/nice/Nikon%20-%20Nikon%20COOLSCAN%20IV%20ED%20-%20uncompressed%20%284%3A3%29.nef",
+   "licence": "CC0",
+   "sha256": "268d9a98920a9f3ea3ebf6a2b9ff68b956df74ac0e46b980bee69e7ef3ebc172",
+   "bytes": 2201849
+  },
+  {
+   "kind": "camera-raw",
+   "side": "blind",
+   "name": "canon-40d.cr2",
+   "url": "https://raw.pixls.us/getfile.php/2102/nice/Canon%20-%20EOS%2040D%20-%20sRAW2%20%28sRAW%29%20%283%3A2%29.CR2",
+   "licence": "CC0",
+   "sha256": "ba644e7dd2abe74eca260e67f0206ff113bf0f62e710f8130611e964d6be5bf1",
+   "bytes": 5805950
+  },
+  {
+   "kind": "camera-raw",
+   "side": "blind",
+   "name": "nikon-d2h.nef",
+   "url": "https://raw.pixls.us/getfile.php/5227/nice/Nikon%20-%20D2H%20-%2012bit%2012bit%20compressed%20%28Lossy%20%28type%201%29%29%20%283%3A2%29.NEF",
+   "licence": "CC0",
+   "sha256": "155edb938f884ea7372ce98d4ff5f965c3e413b43b95bc9923da6e92082cf914",
+   "bytes": 3236017
+  },
+  {
+   "kind": "camera-raw",
+   "side": "blind",
+   "name": "blackmagic-micro.dng",
+   "url": "https://raw.pixls.us/getfile.php/7317/nice/Blackmagic%20-%20Micro%20Cinema%20Camera%20-%2012bit%20%2816%3A9%29.dng",
+   "licence": "CC0",
+   "sha256": "4c65b8cda205087cfb94d8931811e53e15eb4df538ad67c1b4a3e76c1185b277",
+   "bytes": 1228096
+  },
+  {
+   "kind": "camera-raw",
+   "side": "blind",
+   "name": "canon-5d3-film.dng",
+   "url": "https://raw.pixls.us/getfile.php/2204/nice/Canon%20-%20EOS%205D%20Mark%20III%20-%2014bit%2014bit%20%282.3471882640587%29.dng",
+   "licence": "CC0",
+   "sha256": "1d77dcc6cdb839b10c1948f0b4471984ab48cf15e973fb77520584cee72b603e",
+   "bytes": 1538165
+  },
+  {
+   "kind": "maps-osm",
+   "side": "wide",
+   "name": "monaco.osm.pbf",
+   "url": "https://download.geofabrik.de/europe/monaco-250101.osm.pbf",
+   "licence": "ODbL",
+   "sha256": "27ef6e03d3792f43beb319a5bca7b4ac494e8a62c2ace4bf89c68e5a52b00bd9",
+   "bytes": 626624
+  },
+  {
+   "kind": "maps-osm",
+   "side": "wide",
+   "name": "vaduz.osm",
+   "url": "https://overpass-api.de/api/interpreter?data=%5Bout%3Axml%5D%5Btimeout%3A60%5D%3B%28node%2847.137%2C9.515%2C47.148%2C9.527%29%3B%3C%3B%29%3Bout%20body%3B",
+   "licence": "ODbL",
+   "cut": 900000,
+   "changes": true,
+   "sha256": "734de73fc8f4d1d24e81d4068a2a9089e97809fb0da5ca6d630552f78225f30e",
+   "bytes": 2413970
+  },
+  {
+   "kind": "maps-osm",
+   "side": "blind",
+   "name": "niue.osm.pbf",
+   "url": "https://download.geofabrik.de/australia-oceania/niue-250101.osm.pbf",
+   "licence": "ODbL",
+   "sha256": "2ae3479ffe5d7abbd2babb4d1ab6c436b5961fcdc09b65b79d8c633068ed36af",
+   "bytes": 392561
+  },
+  {
+   "kind": "maps-osm",
+   "side": "blind",
+   "name": "nauru.osm.pbf",
+   "url": "https://download.geofabrik.de/australia-oceania/nauru-250101.osm.pbf",
+   "licence": "ODbL",
+   "sha256": "00e7452dc5fbfb3c1faee5e0eb334740358515d77158aef787f396cc5bfe164b",
+   "bytes": 235909
+  },
+  {
+   "kind": "maps-osm",
+   "side": "blind",
+   "name": "andorra.osm",
+   "url": "https://raw.githubusercontent.com/graphhopper/graphhopper/c60dbd8100dc7dba0a2fa422b49f31470b4a9892/core/files/andorra.osm.gz",
+   "licence": "ODbL",
+   "range": [
+    0,
+    500000
+   ],
+   "unpack": "gz",
+   "cut": 900000,
+   "sha256": "72d5269fede6c3c3304970da5f267a097a30eeed1a65371ff93cd14586ac81aa",
+   "bytes": 500001
+  },
+  {
+   "kind": "maps-shapes",
+   "side": "wide",
+   "name": "coastline.shp",
+   "url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/50m_physical/ne_50m_coastline.shp",
+   "licence": "public domain",
+   "cut": 700000,
+   "sha256": "797d675af9613f80b51ab6049fa32e589974d7a97c6497ca56772965f179ed26",
+   "bytes": 1046728
+  },
+  {
+   "kind": "maps-shapes",
+   "side": "wide",
+   "name": "rivers.geojson",
+   "url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_50m_rivers_lake_centerlines.geojson",
+   "licence": "public domain",
+   "cut": 600000,
+   "sha256": "f286e0ce978fde999ca2d7a78c764be08542e19b63cded52b05c12d5173ccc51",
+   "bytes": 827318
+  },
+  {
+   "kind": "maps-shapes",
+   "side": "wide",
+   "name": "populated-places.dbf",
+   "url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/50m_cultural/ne_50m_populated_places_simple.dbf",
+   "licence": "public domain",
+   "cut": 600000,
+   "sha256": "73ffbcb50c46a7de88c136e928eb1169799d3d0c1ffe8e73d5cbc14f2b20e102",
+   "bytes": 1900044
+  },
+  {
+   "kind": "maps-shapes",
+   "side": "blind",
+   "name": "us-counties",
+   "url": "https://www2.census.gov/geo/tiger/GENZ2023/shp/cb_2023_us_county_20m.zip",
+   "licence": "public domain",
+   "unpack": "zip",
+   "pick": [
+    ".shp",
+    ".dbf"
+   ],
+   "cut": 800000,
+   "sha256": "479956f6e3cb1573705c1ceb35d17ca7cd1b5179f3947ee6adbaa274b7e931e4",
+   "bytes": 900375
+  },
+  {
+   "kind": "maps-shapes",
+   "side": "blind",
+   "name": "us-states",
+   "url": "https://www2.census.gov/geo/tiger/GENZ2023/kml/cb_2023_us_state_20m.zip",
+   "licence": "public domain",
+   "unpack": "zip",
+   "pick": [
+    ".kml"
+   ],
+   "cut": 600000,
+   "sha256": "0a272527261a71ca26c1453480da63eafacf38a9bb2cab874ddc8ae1d2d74c55",
+   "bytes": 158013
+  },
+  {
+   "kind": "elevation",
+   "side": "wide",
+   "name": "alps.hgt",
+   "url": "https://s3.amazonaws.com/elevation-tiles-prod/skadi/N46/N46E007.hgt.gz",
+   "licence": "public domain and attribution, see Mapzen Terrain Tiles",
+   "range": [
+    0,
+    1100000
+   ],
+   "unpack": "gz",
+   "first": 1037088,
+   "sha256": "4defbfeeee3b6943aaf5ef82f7b7cf5711f4b9e004689fc62eb1c08c50bee340",
+   "bytes": 1100001
+  },
+  {
+   "kind": "elevation",
+   "side": "wide",
+   "name": "alps-tile.tif",
+   "url": "https://s3.amazonaws.com/elevation-tiles-prod/geotiff/10/534/363.tif",
+   "licence": "public domain and attribution, see Mapzen Terrain Tiles",
+   "sha256": "87779f01873b60c31f0af9a2c3d7adf004907de7d4a1aec702cb27f8b237484b",
+   "bytes": 242022
+  },
+  {
+   "kind": "elevation",
+   "side": "blind",
+   "name": "grand-canyon.hgt",
+   "url": "https://s3.amazonaws.com/elevation-tiles-prod/skadi/N36/N36W113.hgt.gz",
+   "licence": "public domain and attribution, see Mapzen Terrain Tiles",
+   "range": [
+    0,
+    1100000
+   ],
+   "unpack": "gz",
+   "first": 1037088,
+   "sha256": "53cad96f9195bba5f47fd3522b72aff139b74320b4bead9704e623cf65d17657",
+   "bytes": 1100001
+  },
+  {
+   "kind": "elevation",
+   "side": "blind",
+   "name": "grand-canyon-tile.tif",
+   "url": "https://s3.amazonaws.com/elevation-tiles-prod/geotiff/11/386/800.tif",
+   "licence": "public domain and attribution, see Mapzen Terrain Tiles",
+   "sha256": "6cbba0ba98430f9b8e258af27c9699c0816f5e3835c209cb0578084fb8df77f8",
+   "bytes": 154469
+  },
+  {
+   "kind": "elevation",
+   "side": "blind",
+   "name": "etopo.asc",
+   "url": "https://coastwatch.pfeg.noaa.gov/erddap/griddap/etopo180.esriAscii?altitude%5B(45):1:(48)%5D%5B(5):1:(12)%5D",
+   "licence": "public domain",
+   "sha256": "58106be1def51e44315c50eb3f2bfa97d13138382d3b546e2ebb7d712b35898c",
+   "bytes": 327341
+  },
+  {
+   "kind": "spreadsheets",
+   "side": "wide",
+   "name": "oil-prices.xls",
+   "url": "https://www.eia.gov/dnav/pet/hist_xls/RWTCd.xls",
+   "licence": "public domain",
+   "changes": true,
+   "sha256": "8229016478be787d7e8f6b20cb154cec6bb28d741dad6f5c34786e7bfb53fe68",
+   "bytes": 473600
+  },
+  {
+   "kind": "spreadsheets",
+   "side": "wide",
+   "name": "us-counties.xlsx",
+   "url": "https://www2.census.gov/programs-surveys/popest/tables/2020-2023/counties/totals/co-est2023-pop.xlsx",
+   "licence": "public domain",
+   "sha256": "58c3e2dea35857422fad63591f20df04af7c77c42bf91af248d083ca0f5961b4",
+   "bytes": 170197
+  },
+  {
+   "kind": "spreadsheets",
+   "side": "wide",
+   "name": "us-income.xlsx",
+   "url": "https://www2.census.gov/programs-surveys/cps/tables/time-series/historical-income-households/h01ar.xlsx",
+   "licence": "public domain",
+   "changes": true,
+   "sha256": "c5dd26a49f6b66bfc11cd665841012d96cca493a2c4b76b69c933f3853bd3d0a",
+   "bytes": 12934
+  },
+  {
+   "kind": "spreadsheets",
+   "side": "wide",
+   "name": "uk-houses-255.ods",
+   "url": "https://assets.publishing.service.gov.uk/media/667bf5594ae39c5e45fe4ca3/LiveTable255.ods",
+   "licence": "OGL 3",
+   "sha256": "bf55f4e068d22e12332b87d3ccef49bdc31e2abd3cccc240dd0195574cb428b0",
+   "bytes": 57816
+  },
+  {
+   "kind": "spreadsheets",
+   "side": "wide",
+   "name": "uk-houses-213.ods",
+   "url": "https://assets.publishing.service.gov.uk/media/6b229bf579d576f302ed27bf/LiveTable213.ods",
+   "licence": "OGL 3",
+   "sha256": "def021028514358d6a935237a3283d2de50222b212e72259065d3d130ae5cc88",
+   "bytes": 27288
+  },
+  {
+   "kind": "spreadsheets",
+   "side": "blind",
+   "name": "world-population.xls",
+   "url": "https://api.worldbank.org/v2/en/indicator/SP.POP.TOTL?downloadformat=excel",
+   "licence": "CC BY 4.0",
+   "changes": true,
+   "sha256": "3a4ffb516a147339ba204b349eb25d8c7397ad838bfe75898909955daa91fc3c",
+   "bytes": 265216
+  },
+  {
+   "kind": "spreadsheets",
+   "side": "blind",
+   "name": "us-vehicles.xlsx",
+   "url": "https://www.fhwa.dot.gov/policyinformation/statistics/2021/xls/mv1.xlsx",
+   "licence": "public domain",
+   "sha256": "a96f232a223d55d1df7f6c847766077717de420259caf5e6ff7eaed108f20918",
+   "bytes": 28150
+  },
+  {
+   "kind": "spreadsheets",
+   "side": "blind",
+   "name": "uk-houses-253.ods",
+   "url": "https://assets.publishing.service.gov.uk/media/6b229c31fb80a545f4290f66/LiveTable253.ods",
+   "licence": "OGL 3",
+   "sha256": "c2a45b46889e482ebd0fa41ee325b3293917a24a2506258dc19ad31b134592e8",
+   "bytes": 1238028
+  },
+  {
+   "kind": "hdf5",
+   "side": "wide",
+   "name": "gravitational-wave.hdf5",
+   "url": "https://gwosc.org/eventapi/html/GWTC-1-confident/GW150914/v3/H-H1_GWOSC_4KHZ_R1-1126259447-32.hdf5",
+   "licence": "CC BY 4.0",
+   "sha256": "c5ea87beced5094b56b4d694f3a36e6d59f74d3a46e546b980a6a199d1f252a9",
+   "bytes": 1040781
+  },
+  {
+   "kind": "hdf5",
+   "side": "wide",
+   "name": "pandas-table.h5",
+   "url": "https://raw.githubusercontent.com/pandas-dev/pandas/v2.2.0/pandas/tests/io/data/legacy_hdf/legacy_table_fixed_py2.h5",
+   "licence": "BSD",
+   "sha256": "4dbc5685a0777be3a1f6c1b7bd568f48e8bb57e6843652bb256669d8a462d39a",
+   "bytes": 1064200
+  },
+  {
+   "kind": "hdf5",
+   "side": "blind",
+   "name": "mobilenet.h5",
+   "url": "https://storage.googleapis.com/tensorflow/keras-applications/mobilenet/mobilenet_2_5_128_tf_no_top.h5",
+   "licence": "Apache 2.0",
+   "sha256": "7d8b7f3c9555cb4579f9659ee233a540e66fd7ad514c0a8b14493b667447c5d6",
+   "bytes": 2108140
+  },
+  {
+   "kind": "hdf5",
+   "side": "blind",
+   "name": "ocean-basins.nc",
+   "url": "https://raw.githubusercontent.com/pydata/xarray-data/a35297e9da2cc99c811014f0c8a4297345a5c28d/basin_mask.nc",
+   "licence": "Apache 2.0",
+   "sha256": "0691944602267c1063e82a45e2150372031afa3f223b38e0cf846b81d0b90a1e",
+   "bytes": 111992
+  },
+  {
+   "kind": "parquet",
+   "side": "wide",
+   "name": "taxi-trips.parquet",
+   "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/green_tripdata_2023-02.parquet",
+   "licence": "open data of New York City",
+   "sha256": "bcc2821d639197cbb09aeb8994121a7004f2a6568a64bf4839015db802f62743",
+   "bytes": 1533740
+  },
+  {
+   "kind": "parquet",
+   "side": "wide",
+   "name": "tiny-pages.parquet",
+   "url": "https://raw.githubusercontent.com/apache/parquet-testing/dd09f3582a7aa86ad6cc6d8445972c845b7b9698/data/alltypes_tiny_pages.parquet",
+   "licence": "Apache 2.0",
+   "sha256": "f7a7678a53bfdb434d9a51f7f42a71365eae807b3f8e16bfcad67cd623748228",
+   "bytes": 454233
+  },
+  {
+   "kind": "parquet",
+   "side": "blind",
+   "name": "film-reviews.parquet",
+   "url": "https://huggingface.co/datasets/cornell-movie-review-data/rotten_tomatoes/resolve/main/train.parquet",
+   "licence": "published for research",
+   "sha256": "f899e3cb8124a12b7d82c30ba5cd35d27eb6575d1b10d65f731a60348454a959",
+   "bytes": 698845
+  },
+  {
+   "kind": "parquet",
+   "side": "blind",
+   "name": "lz4.parquet",
+   "url": "https://raw.githubusercontent.com/apache/parquet-testing/dd09f3582a7aa86ad6cc6d8445972c845b7b9698/data/lz4_raw_compressed_larger.parquet",
+   "licence": "Apache 2.0",
+   "sha256": "2c65cd301a9d8b4b4ff408089113ed5a91a99aaeb70ecf587018f3c4f6c1d01e",
+   "bytes": 380836
+  },
+  {
+   "kind": "parquet",
+   "side": "blind",
+   "name": "delta.parquet",
+   "url": "https://raw.githubusercontent.com/apache/parquet-testing/dd09f3582a7aa86ad6cc6d8445972c845b7b9698/data/delta_binary_packed.parquet",
+   "licence": "Apache 2.0",
+   "sha256": "d1c2173fe97255959e3d087b3fa5b7b5c27b2aac135337b2896772d7bbdc31b4",
+   "bytes": 72971
+  },
+  {
+   "kind": "genomes",
+   "side": "wide",
+   "name": "mycoplasma.fna",
+   "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/027/325/GCF_000027325.1_ASM2732v1/GCF_000027325.1_ASM2732v1_genomic.fna.gz",
+   "licence": "public domain",
+   "unpack": "gz",
+   "sha256": "03193570144f5c8f16062e10f25603dc3b103a811e0d079bc7cf6a2e0cd80b4a",
+   "bytes": 165775
+  },
+  {
+   "kind": "genomes",
+   "side": "wide",
+   "name": "mycoplasma.gbff",
+   "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/027/325/GCF_000027325.1_ASM2732v1/GCF_000027325.1_ASM2732v1_genomic.gbff.gz",
+   "licence": "public domain",
+   "unpack": "gz",
+   "cut": 500000,
+   "sha256": "ab592144be80a74a108dedbb03fdd6447cc56f1055b7e1145f2db7aeb331cc19",
+   "bytes": 427907
+  },
+  {
+   "kind": "genomes",
+   "side": "wide",
+   "name": "mycoplasma.gff",
+   "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/027/325/GCF_000027325.1_ASM2732v1/GCF_000027325.1_ASM2732v1_genomic.gff.gz",
+   "licence": "public domain",
+   "unpack": "gz",
+   "sha256": "2b12017e058550353e0b70518c3390013f4fcdac1fcd8f9e7b03368293561a18",
+   "bytes": 49480
+  },
+  {
+   "kind": "genomes",
+   "side": "wide",
+   "name": "mycoplasma.faa",
+   "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/027/325/GCF_000027325.1_ASM2732v1/GCF_000027325.1_ASM2732v1_protein.faa.gz",
+   "licence": "public domain",
+   "unpack": "gz",
+   "sha256": "7117e926bed866db7fab6d53567d6de4fe55845deb2dc995a86720850e808c58",
+   "bytes": 116994
+  },
+  {
+   "kind": "genomes",
+   "side": "blind",
+   "name": "yeast-chromosome-2.fa",
+   "url": "https://hgdownload.soe.ucsc.edu/goldenPath/sacCer3/chromosomes/chrII.fa.gz",
+   "licence": "free for all use",
+   "unpack": "gz",
+   "sha256": "5b27429a3b578af651c63aa3baca3d34ec0d3fc34e6e39004709e5da5df14bfc",
+   "bytes": 256424
+  },
+  {
+   "kind": "genomes",
+   "side": "blind",
+   "name": "coli.gff",
+   "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/005/845/GCF_000005845.2_ASM584v2/GCF_000005845.2_ASM584v2_genomic.gff.gz",
+   "licence": "public domain",
+   "unpack": "gz",
+   "cut": 500000,
+   "sha256": "afdf03dc1d06e423d874ee29d9e0df14f5d32baf893f4da9f93aa721eb5f495e",
+   "bytes": 387627
+  },
+  {
+   "kind": "genomes",
+   "side": "blind",
+   "name": "corona.gbff",
+   "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/009/858/895/GCF_009858895.2_ASM985889v3/GCF_009858895.2_ASM985889v3_genomic.gbff.gz",
+   "licence": "public domain",
+   "unpack": "gz",
+   "sha256": "5878f09ec682fd121d00bfb1a57b8217ad0e6398799502b1dc27b43b711b7346",
+   "bytes": 24276
+  },
+  {
+   "kind": "sequencing",
+   "side": "wide",
+   "name": "mitochondria.vcf",
+   "url": "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/ALL.chrMT.phase3_callmom-v0_4.20130502.genotypes.vcf.gz",
+   "licence": "open data of the 1000 Genomes Project",
+   "unpack": "gz",
+   "cut": 600000,
+   "sha256": "ab1a8264c49c15728905d60dd11c881697ffcfe88f0437cfe01ad07a4e74c726",
+   "bytes": 206142
+  },
+  {
+   "kind": "sequencing",
+   "side": "wide",
+   "name": "example.sam",
+   "url": "https://raw.githubusercontent.com/samtools/samtools/1.21/examples/ex1.sam.gz",
+   "licence": "MIT",
+   "unpack": "gz",
+   "sha256": "dc89fe1d2277324ff0de90bce457cf1579ec078a25944c8400b8a0576712993a",
+   "bytes": 114565
+  },
+  {
+   "kind": "sequencing",
+   "side": "wide",
+   "name": "corona-illumina.fastq",
+   "url": "https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/sarscov2/illumina/fastq/test_1.fastq.gz",
+   "licence": "MIT",
+   "unpack": "gz",
+   "sha256": "0515ba304cb1bf7abcdd9c156b6affad7e580273f983dfed2e8fe2d918e800ff",
+   "bytes": 9413
+  },
+  {
+   "kind": "sequencing",
+   "side": "wide",
+   "name": "corona-nanopore.fastq",
+   "url": "https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/sarscov2/nanopore/fastq/test.fastq.gz",
+   "licence": "MIT",
+   "unpack": "gz",
+   "sha256": "1618a10a4ffc87ad88e8fabb10c4bc19764b1abf7073c6602f2a678465143348",
+   "bytes": 42965
+  },
+  {
+   "kind": "sequencing",
+   "side": "wide",
+   "name": "corona.bam",
+   "url": "https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/sarscov2/illumina/bam/test.paired_end.sorted.bam",
+   "licence": "MIT",
+   "sha256": "2bebae3cb61c7cb900ef1afa58f6260887664501bc3cf38b4d1a73a9cf60b040",
+   "bytes": 19725
+  },
+  {
+   "kind": "sequencing",
+   "side": "blind",
+   "name": "human-illumina.fastq",
+   "url": "https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/illumina/fastq/test_1.fastq.gz",
+   "licence": "MIT",
+   "range": [
+    0,
+    400000
+   ],
+   "unpack": "gz",
+   "cut": 600000,
+   "sha256": "9b5fc9ae8463840b44fe5f67accc1ce9b3d6bee08732c6e888d18e385e5b1811",
+   "bytes": 400001
+  },
+  {
+   "kind": "sequencing",
+   "side": "blind",
+   "name": "human.bam",
+   "url": "https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/illumina/bam/test.paired_end.sorted.bam",
+   "licence": "MIT",
+   "sha256": "1ab90e4d913e6078c5c5234322b3db4e0de1f5a09e923c21891b1f9e5a37cc77",
+   "bytes": 179552
+  },
+  {
+   "kind": "sequencing",
+   "side": "blind",
+   "name": "clinvar.vcf",
+   "url": "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh38/clinvar.vcf.gz",
+   "licence": "public domain",
+   "range": [
+    0,
+    200000
+   ],
+   "unpack": "gz",
+   "cut": 500000,
+   "changes": true,
+   "sha256": "ec306d89bfd583920ad2088759ca95605677f6a36492eb438b85e041142daa8e",
+   "bytes": 200001
+  },
+  {
+   "kind": "mail",
+   "side": "wide",
+   "name": "hard-ham",
+   "url": "https://spamassassin.apache.org/old/publiccorpus/20030228_hard_ham.tar.bz2",
+   "licence": "public corpus of Apache SpamAssassin",
+   "unpack": "tar.bz2",
+   "count": 40,
+   "ending": ".eml",
+   "sha256": "ce2ce67880643dbde65ea7f85bffbfe4417349c4bd80b6b0de56262ae6b0a9c9",
+   "bytes": 1029898
+  },
+  {
+   "kind": "mail",
+   "side": "blind",
+   "name": "ietf-tls.mbox",
+   "url": "https://www.ietf.org/ietf-ftp/ietf-mail-archive/tls/2014-02.mail",
+   "licence": "public archive of the IETF",
+   "sha256": "3e30f628751267ab22e95235d420eac814a440be990e6bb2b7a82e1136d14068",
+   "bytes": 432977
+  },
+  {
+   "kind": "mail",
+   "side": "blind",
+   "name": "ietf-http.mbox",
+   "url": "https://www.ietf.org/ietf-ftp/ietf-mail-archive/httpbisa/2012-02.mail",
+   "licence": "public archive of the IETF",
+   "range": [
+    1000000,
+    1700000
+   ],
+   "sha256": "7f1fb186a0e7f6f83dc8a3b668c55b30f94d46933798c6b23ef7fefaeeb8baa1",
+   "bytes": 700001
+  },
+  {
+   "kind": "server-logs",
+   "side": "wide",
+   "name": "web-server.log",
+   "url": "https://raw.githubusercontent.com/elastic/examples/6d86454ebb7a850bcd7e80abe86fe683370018a6/Common%20Data%20Formats/apache_logs/apache_logs",
+   "licence": "Apache 2.0",
+   "range": [
+    0,
+    700000
+   ],
+   "sha256": "599fd7cb7f03a2348c9486ccb1e538e275c762bfd5c7a237962b6ce72dd86d11",
+   "bytes": 700001
+  },
+  {
+   "kind": "server-logs",
+   "side": "wide",
+   "name": "openssh.log",
+   "url": "https://raw.githubusercontent.com/logpai/loghub/dd61d0952749ee7963bde24220d1be5ede023033/OpenSSH/OpenSSH_2k.log",
+   "licence": "free for research",
+   "sha256": "1e4912727fa88245113d41b16a0cd25ceadba7f931e1c406542885b91254264f",
+   "bytes": 225216
+  },
+  {
+   "kind": "server-logs",
+   "side": "wide",
+   "name": "hdfs.log",
+   "url": "https://raw.githubusercontent.com/logpai/loghub/dd61d0952749ee7963bde24220d1be5ede023033/HDFS/HDFS_2k.log",
+   "licence": "free for research",
+   "sha256": "7c967000980c086ed55fa6544ba4f05fe66d44622795e890c68caf8bbb635035",
+   "bytes": 287848
+  },
+  {
+   "kind": "server-logs",
+   "side": "wide",
+   "name": "hadoop.log",
+   "url": "https://raw.githubusercontent.com/logpai/loghub/dd61d0952749ee7963bde24220d1be5ede023033/Hadoop/Hadoop_2k.log",
+   "licence": "free for research",
+   "sha256": "9ecaeb807d50d5fb5a20982ea66f1c8d32545259a51ce7456c1ab78db0509732",
+   "bytes": 384948
+  },
+  {
+   "kind": "server-logs",
+   "side": "blind",
+   "name": "openstack.log",
+   "url": "https://raw.githubusercontent.com/logpai/loghub/dd61d0952749ee7963bde24220d1be5ede023033/OpenStack/OpenStack_2k.log",
+   "licence": "free for research",
+   "sha256": "025a1bc64ff5b2ef4a4bda6c4ad5c5c5f18478b71cd1ad2b0676e01625629f2f",
+   "bytes": 595119
+  },
+  {
+   "kind": "server-logs",
+   "side": "blind",
+   "name": "zookeeper.log",
+   "url": "https://raw.githubusercontent.com/logpai/loghub/dd61d0952749ee7963bde24220d1be5ede023033/Zookeeper/Zookeeper_2k.log",
+   "licence": "free for research",
+   "sha256": "e40e0af5ef9eb6e4097200f260b9d1f626b3676f861a432e87977242e75543d8",
+   "bytes": 279891
+  },
+  {
+   "kind": "server-logs",
+   "side": "blind",
+   "name": "linux.log",
+   "url": "https://raw.githubusercontent.com/logpai/loghub/dd61d0952749ee7963bde24220d1be5ede023033/Linux/Linux_2k.log",
+   "licence": "free for research",
+   "sha256": "b3e20bc1afe732ab1bf3ed1de4bf9c809e4194e02f7dea911d918e5342e8e173",
+   "bytes": 216485
+  },
+  {
+   "kind": "server-logs",
+   "side": "blind",
+   "name": "epa-web-server.log",
+   "url": "https://ita.ee.lbl.gov/traces/epa-http.txt.Z",
+   "licence": "public, Internet Traffic Archive",
+   "unpack": "z",
+   "cut": 600000,
+   "sha256": "4543603fa5257206a31670217b6c58fd5a691ab493807c8abb95f417ab92d5fd",
+   "bytes": 1101319
+  }
+ ]
+}

@@ -520,11 +520,11 @@ impl Widget for TextField {
         let press = |c| when(&self.me, move |field: &Self| _ = field.key_down(&KeyEvent::with(key::of(c), Mods::CTRL)));
         let paste = !ui.host().clipboard().is_empty();
         let entries = vec![
-            MenuItem::new("Cut", Icon::Cut, press('X')).shortcut("Ctrl+X").enabled(has && !secret),
-            MenuItem::new("Copy", Icon::Copy, press('C')).shortcut("Ctrl+C").enabled(has && !secret),
-            MenuItem::new("Paste", Icon::Paste, press('V')).shortcut("Ctrl+V").enabled(paste),
+            MenuItem::new(t!("Cut"), Icon::Cut, press('X')).shortcut("Ctrl+X").enabled(has && !secret),
+            MenuItem::new(t!("Copy"), Icon::Copy, press('C')).shortcut("Ctrl+C").enabled(has && !secret),
+            MenuItem::new(t!("Paste"), Icon::Paste, press('V')).shortcut("Ctrl+V").enabled(paste),
             MenuItem::line(),
-            MenuItem::new("Select all", Icon::None, press('A')).shortcut("Ctrl+A").enabled(!s.text.is_empty()),
+            MenuItem::new(t!("Select all"), Icon::None, press('A')).shortcut("Ctrl+A").enabled(!s.text.is_empty()),
         ];
         let at_caret = || point(self.text_rect().x + self.x_of(s.caret) - self.scroll.get(), self.rect().bottom());
         open_menu(&ui, at.unwrap_or_else(at_caret), entries);

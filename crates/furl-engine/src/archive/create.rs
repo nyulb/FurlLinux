@@ -9,7 +9,7 @@ use super::attributes::is_link;
 use super::container::{Container, SIGNATURE};
 use super::contents::{Family, thread_count};
 use super::index::{Item, group_at, path_is_plain};
-use super::io::{self, File, Found, Original, Outward, Places, Scanned, There};
+use super::io::{self, Agreed, File, Found, Original, Outward, Scanned, There};
 use super::other;
 use super::program;
 use super::progress::{Status, reporting};
@@ -21,8 +21,8 @@ use crate::*;
 
 /// Names are unique as they have to be on the disk, on Windows without regard to case. What has been given twice goes in once. Other files of the same
 /// name get a number, with which they do not replace anything either: `old` are the paths, in lower case, that are in use
-/// in the archive they come to.
-pub fn make_unique(found: &mut Vec<Found>, old: &HashSet<String>) {
+/// in the archive they come to. Returns the names that these have wanted, by the ones they have got.
+pub fn make_unique(found: &mut Vec<Found>, old: &HashSet<String>) -> HashMap<String, String> {
     // folders keep their names, for the sake of what is in them
     let mut owner: HashMap<String, usize> = HashMap::new();
     for folders in [true, false] {
@@ -31,8 +31,9 @@ pub fn make_unique(found: &mut Vec<Found>, old: &HashSet<String>) {
             owner.entry(io::key_of(&f.name)).or_insert(i);
         }
     }
+    let mut renamed = HashMap::new();
     if owner.len() == found.len() {
-        return;
+        return renamed;
     }
     let native = |f: &Found| io::name_for(&f.source);
     let native_lower = |f: &Found| io::without_case(native(f));
@@ -72,16 +73,18 @@ pub fn make_unique(found: &mut Vec<Found>, old: &HashSet<String>) {
             let key = io::key_of(&name);
             owner.make_room();
             if !old.contains(&key)
-                && let Place::Vacant(x) = owner.entry(key)
+                && let Place::Vacant(x) = owner.entry(key.clone())
             {
                 x.insert(i);
-                found[i].name = name;
+                renamed.make_room();
+                renamed.insert(key, core::mem::replace(&mut found[i].name, name));
                 break;
             }
         }
     }
     let mut gone = gone.into_iter();
     found.retain(|_| !gone.next().unwrap());
+    renamed
 }
 
 /// The old version of a file stays if the new one cannot be read, for example because another program has it open: such
@@ -118,13 +121,20 @@ fn leave_out_unreadable(
 /// replace.
 #[derive(Default)]
 pub struct Going {
-    /// Folders with everything below them.
+    /// Files or folders, these with everything below them.
     removed: Family,
+    /// What has to be a folder.
+    folders: Family,
     /// Files, exactly as they are called: for Windows "a.txt" and "A.txt" are one name, but an archive can have both.
     alone: HashSet<String>,
-    /// What new files take the place of, as the system compares names ...
-    replaced: HashSet<String>,
-    /// ... or exactly.
+    /// What new files take the place of, as the system compares names, or exactly. A file only replaces a file.
+    by_files: Names,
+    /// And a folder only a folder: what was a file with its name stays as well.
+    by_folders: Names,
+}
+#[derive(Default)]
+struct Names {
+    alike: HashSet<String>,
     same: HashSet<String>,
 }
 impl Going {
@@ -137,11 +147,17 @@ impl Going {
             going.alone.make_room();
             going.alone.insert(x.path.clone());
         }
-        request.remove.iter().filter(|p| !going.alone.contains(*p)).for_each(|p| going.removed.add(p));
+        for p in request.remove.iter().filter(|p| !going.alone.contains(*p)) {
+            match p.strip_suffix('/') {
+                Some(folder) => going.folders.add(folder),
+                None => going.removed.add(p),
+            }
+        }
         for f in found {
+            let by = if f.folder { &mut going.by_folders } else { &mut going.by_files };
             let (to, name) = match names.contains(&f.name) {
-                true => (&mut going.same, f.name.clone()),
-                false => (&mut going.replaced, io::key_of(&f.name)), // but not what is below
+                true => (&mut by.same, f.name.clone()),
+                false => (&mut by.alike, io::key_of(&f.name)), // but not what is below
             };
             to.make_room();
             to.insert(name);
@@ -149,23 +165,26 @@ impl Going {
         going
     }
     /// `name`: as it stands in the archive, see `Originals`.
-    pub fn takes(&self, path: &str, name: &str) -> bool {
-        if self.same.contains(name) || self.alone.contains(path) {
+    pub fn takes(&self, folder: bool, path: &str, name: &str) -> bool {
+        let by = if folder { &self.by_folders } else { &self.by_files };
+        if by.same.contains(name) || (!folder && self.alone.contains(path)) {
             return true;
         }
         let key = io::key_of(path);
-        self.replaced.contains(&key) || self.removed.has(&key)
+        by.alike.contains(&key) || self.removed.has(&key) || self.folders.has_in_folders(&key, folder)
     }
 }
 
 /// Lists what is to be packed. If somebody wants to be asked about links that lead out of it, this is where that happens: before anything is written, and with all of them at once. Behind them there
 /// can be links to other places again. Whoever has agreed to the first ones has not heard of these, so they are asked about as well, however deep they lie: that makes two questions at most, unless somebody
 /// changes where links lead while people think about the answer.
+///
+/// They take their time for that, and meanwhile a link can lead elsewhere, or take the place of a file or folder. So no list from before a question is used after it.
 pub fn look_around(
     inputs: &[Input], options: &CreateOptions, pool: &Pool, status: &Status, stop: &StopToken,
 ) -> Res<Scanned> {
     let _span = trace::span("(scan)");
-    let scan = |outward| {
+    let scan = |outward: Outward<'_>| {
         status.bytes_total.store(0, Ordering::Relaxed);
         status.files_total.store(0, Ordering::Relaxed);
         io::scan(inputs, &options.exclude, outward, pool, &|f| {
@@ -178,38 +197,27 @@ pub fn look_around(
         LinksOutside::LeaveOut => return scan(Outward::LeaveOut),
         LinksOutside::Ask(ask) => ask,
     };
-    // nobody has to decide on links that lead to nothing, or that nobody can follow for another reason
-    let ask = |links: &[LinkOutside], more| match links {
-        [] => AboutLinks::Follow,
-        _ => stop.while_asked(|| ask(links, more)),
-    };
     // Not simply without them: what is out of reach at the moment is not among those that people are shown, so their answer says nothing about it.
-    let nowhere = Places::default();
-    let first = scan(Outward::Agreed(&nowhere))?;
-    if first.outside.is_empty() {
-        return Ok(first);
-    }
-    match ask(&first.ways_out(&nowhere, &options.exclude), false) {
-        AboutLinks::Follow => {}
-        // One that led to something that is packed anyway was in no question. If it leads elsewhere by now, files would be read from there.
-        AboutLinks::LeaveOut if first.links_are_as_before() => return Ok(first),
-        AboutLinks::LeaveOut => return scan(Outward::Agreed(&nowhere)),
-        AboutLinks::Abort => return Err(Fault::Cancelled),
-    }
-    let mut agreed = first.places_outside();
-    drop(first);
+    let mut agreed = Agreed::default();
+    let mut more = false;
     loop {
-        // Once more from the beginning: then the archive is the same as if nobody had been asked.
-        let all = scan(Outward::Follow)?;
-        match ask(&all.ways_out(&agreed, &options.exclude), true) {
-            AboutLinks::Follow if all.links_are_as_before() => return Ok(all),
-            AboutLinks::Follow => agreed.add(all.places_outside()),
+        // once somebody has agreed, everything is listed as if nobody had been asked: then the archive is the same as well
+        let all = scan(if more { Outward::Follow } else { Outward::Agreed(&agreed) })?;
+        let links = all.ways_out(&agreed.places, &options.exclude);
+        if links.is_empty() {
+            return Ok(all);
+        }
+        match stop.while_asked(|| ask(&links, more)) {
+            AboutLinks::Follow => agreed.places.add(all.places_outside()),
             AboutLinks::LeaveOut => {
+                all.refuse(&mut agreed, &options.exclude);
                 drop(all);
-                return scan(Outward::Agreed(&agreed));
+                let rest = scan(Outward::Agreed(&agreed))?;
+                return Ok(Scanned { refused: agreed.names, ..rest });
             }
             AboutLinks::Abort => return Err(Fault::Cancelled),
         }
+        more = true;
     }
 }
 
@@ -374,7 +382,7 @@ impl Work<'_> {
             };
             let mut items: Vec<Item> = core::mem::take(&mut old.index.items);
             let going = Going::new(request, &found, &items, &HashSet::new());
-            items.retain(|i| !going.takes(&i.path, &i.path));
+            items.retain(|i| !going.takes(i.folder, &i.path, &i.path));
             // groups and files are both in the order of the stream
             let groups = &old.index.groups;
             let mut rest = items.iter().filter(|i| !i.folder && i.size != 0).peekable();
@@ -568,7 +576,17 @@ mod tests {
             ("exact", false),
             ("a", false),
         ] {
-            assert_eq!(going.takes(path, path), takes, "{path}");
+            assert_eq!(going.takes(path == "Docs", path, path), takes, "{path}");
+        }
+        for path in ["new/A.txt", "Exact"] {
+            assert!(!going.takes(true, path, path), "{path}: a file does not take the place of a folder");
+        }
+        // a file and a folder with the same name
+        let items = [item("notes", false), item("notes", true), item("notes/child", false)];
+        for (asked, goes) in [("notes", [true, false, false]), ("notes/", [false, true, true])] {
+            let request = UpdateRequest { remove: vec![asked.into()], ..Default::default() };
+            let going = Going::new(&request, &[], &items, &HashSet::new());
+            assert_eq!(items.each_ref().map(|x| going.takes(x.folder, &x.path, &x.path)), goes, "{asked}");
         }
     }
 }

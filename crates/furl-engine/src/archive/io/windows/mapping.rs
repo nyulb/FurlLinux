@@ -34,7 +34,7 @@ fn granularity() -> u64 {
 }
 
 /// Whether this driver has a part in getting at the file.
-fn run_by(file: HANDLE, driver: &str) -> bool {
+pub fn run_by(file: HANDLE, driver: &str) -> bool {
     /// FILE_FS_DRIVER_PATH_INFORMATION
     #[repr(C)]
     struct DriverPath {

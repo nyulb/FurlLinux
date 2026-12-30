@@ -1,11 +1,11 @@
 //! What the parts of the app that show nothing ask the system for, on Linux.
 use std::ffi::{CStr, CString};
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use unicode_normalization::char::decompose_canonical;
 
@@ -127,6 +127,23 @@ pub fn documents() -> PathBuf {
 pub fn can_write(folder: &Path) -> bool {
     let Ok(name) = CString::new(folder.as_os_str().as_bytes()) else { return false };
     folder.is_dir() && unsafe { libc::access(name.as_ptr(), libc::W_OK | libc::X_OK) } == 0
+}
+
+/// Several windows save one after the other: each has to see what the one before has written. It is over when this is dropped, or when the program is gone.
+pub struct Turn {
+    _held: Option<File>,
+}
+impl Turn {
+    pub fn take() -> Self {
+        let folder = crate::start::runtime_folder().filter(|folder| std::fs::create_dir_all(folder).is_ok());
+        let file = folder.and_then(|folder| File::create(folder.join("settings.lock")).ok());
+        let start = Instant::now();
+        // nobody needs that long, and to save without a turn is better than not at all
+        while file.as_ref().is_some_and(|file| file.try_lock().is_err()) && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Self { _held: file }
+    }
 }
 
 #[cfg(test)]

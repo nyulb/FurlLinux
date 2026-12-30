@@ -17,6 +17,8 @@ What helps:
 
 You will hear whether it can be confirmed, and when a correction is out. Whoever has found it is named in the commit, unless they do not want that.
 
+What an archive can try, and what stops it, stands in [docs/SAFETY.md](docs/SAFETY.md).
+
 ## What counts
 
 - An archive that makes Furl run something, or write outside of the folder that somebody has chosen, or read or write memory where it must not.

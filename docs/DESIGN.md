@@ -72,20 +72,22 @@ must each be obvious at a glance, in both themes, without relying on hue alone.
 - Icons: Segoe Fluent Icons (Segoe MDL2 Assets when missing), 16 px, one weight.
 - Space-efficient: at 1080 x 720 the archive view shows at least 14 rows.
 - **Compact UI**, a switch in the settings that is off at first, is the same layout at 25/32 of its size, in every window: rows and buttons have 25 px, the title bar 34, the small
-  window 360 x 186, and the window with an archive shows 21 rows. Text shrinks by less, because people have to read it: 23, 16, 13, 12 and 11, the percentage 46; icons have 14 px. Rows
+  window 360 x 186, and the window with an archive shows 21 rows. Text that people read keeps its size (14, 13 and 12), because smaller text was hard to read; only titles shrink, to 24 and 17, and the percentage to 46. Icons have 14 px. Rows
   are whole pixels at every scale of the monitor. The switch works at once, in other open windows as well: they stay as large as they are, and only small ones fit themselves around their contents.
   Large ones can be made as small as 706 x 406, otherwise 760 x 520. Archives that unpack themselves always have the normal look.
 
 ## 4. Motion
 
 - Hover and press: 90 ms. Views and sheets: 220 ms ease-out with a 12 px rise. Menus 120 ms.
-- The roll turns at a speed tied to real throughput and eases to a stop.
-- Jobs are often done in a fraction of a second. Never delay the result for the animation: let the roll finish
-  winding (400 ms) while the result text is already on screen.
+- The roll turns at a speed tied to real throughput. It hangs on a spring that keeps its speed, because progress comes in steps, and moves the same way at every refresh rate.
+  The quicker it turns, the tighter the ribbon is pulled; when it is slow or paused, the ribbon hangs in waves.
+- Jobs are often done in a fraction of a second. Never delay the result for the animation: the roll goes on from where it is, without a jump, while the result is
+  already there to read. Furling ends with a little tug on the end of the ribbon (half a second); unfurling lets the roll open, and the ribbon swings until it lies still (1.3 s).
 - Respect the Windows "animation effects" setting: when off, everything snaps.
 - Zero CPU and GPU work while idle. Nothing loops forever: the wave on the start page coasts to a stop in a few
   seconds and wakes when the pointer brushes past or files are dragged over; the text cursor stops blinking after 5 s.
-- While a job runs, monitors faster than 110 Hz are drawn at half their rate; the cores are needed elsewhere.
+- While a job runs, monitors faster than 110 Hz are drawn at half their rate if frames would take more than a tenth of a core; the cores are needed elsewhere.
+- To judge how something moves: `--shot SCENE OUT.png --film 30` makes a series of pictures.
 
 ## 5. Window
 
@@ -116,15 +118,19 @@ of any kind, and the line under it says what is held.
 
 ### New archive
 Left: what goes in (icon, name, size, remove button), `Add files`, `Add folder`, then a one-line total with a
-composition bar. Accepts drops. Right: **Name**, **Save in** with Browse, **Level** as three cards, password toggle
+composition bar. Accepts drops. Right: **Name**, **Save in** with Browse, **Level** as cards, password toggle
 that reveals two fields with show/hide and a strength bar ("File names are encrypted too"), and `Furl`.
 
 Level cards: `Fast` "Quickest", `Balanced` "Best for almost everything", `Maximum` "Smallest file". Each shows two
 small meters, "Speed" and "Saving"; more is better in both. No codec jargon.
+Whoever has switched on `Ultra level (experimental)` in the settings has a fourth card for `.furl`, `Ultra` "Smallest, but slow to unpack"; `Maximum` says "Small, and quick to unpack"
+then. Ultra is chosen for a single archive and never remembered: neither the default level nor the right-click menu has it. Other kinds of archives keep three cards. An archive that was
+made with Ultra goes on like that, whatever the settings say.
 
 At the end of the name, inside its field, sits a small button with the extension and an arrow: `.furl`. It opens a menu
 with every kind of archive that can be created, each with a few words on what it is good for ("ZIP: Opens everywhere
-without any program"), a check mark at the current one. Choosing one changes the extension. The last choice is remembered, except for self-extracting: that is for one archive only.
+without any program"), a check mark at the current one. A kind that cannot be made on this PC stays in there, switched off, and says why instead:
+"Only on Windows 11" (TAR.ZST on Windows 10), "Only with 7z.dll, which is missing". Choosing one changes the extension. The last choice is remembered, except for self-extracting: that is for one archive only.
 An extension typed at the end of the name counts more, for as long as it stands there: "photos.tar.gz" becomes just
 that, and the button then shows the kind (`TAR.GZ`), because nothing will be added. Names that are only suggested never
 choose the kind.
@@ -157,18 +163,21 @@ here, Unfurl to "name\"; with a selection "Unfurl selected to...", "Unfurl 3 sel
 its extension: "a.tar.gz" goes to "a\".
 Under it an up arrow and a breadcrumb that starts with an icon (the name is right above), then the list: Name (with
 icon), Size, Packed, Saved (thin bar plus number), Modified, Type. A narrow window drops Type, then Modified, Packed.
+Folders whose names differ only in case are one folder, as they will be on the disk.
 Sortable columns, resizable, folders first, virtualised for a million entries, type-to-select, multi-select with
 Ctrl/Shift/rubber band, drag out to Explorer, drop in to add (onto a folder row to add it there). Enter or
 double-click opens a folder, or extracts the file to a temporary folder and opens it. Status line: selection count
 and size.
 Search filters the whole archive as you type and shows paths, with the match marked. Several words must all match;
-`*` and `?` are wildcards; a slash searches paths. Case and accents do not matter.
+`*` and `?` are wildcards; a slash searches paths. Case and accents do not matter. In very large archives the old rows
+stay until the results are there. Down and Enter wait for these, and what has gone from the list is no longer selected:
+"selected" never means what nobody can see, and never everything.
 
 Adding, deleting and opening one file are errands: the archive stays on screen, the job view only appears after
 0.3 s, and a short message says what happened; files that could not be read are named as not added, with the reason.
-Replacing something in the archive asks first. Until the changed archive has been read again (for 7z and TAR that takes
-as long as reading all of it) the old contents stay, the buttons are off and the thin busy line runs under the table
-header.
+Replacing something in the archive asks first, whatever the case of the letters in its name. Until the changed archive
+has been read again (for 7z and TAR that takes as long as reading all of it) the old contents stay, the buttons are off
+and the thin busy line runs under the table header.
 
 Some archives can only be read. `Add` and `Delete` are off then, in the toolbar and in the menus, and their tooltip says
 why: "RAR 5 archives can only be read", or "This TAR.GZ archive can only be read" when it is only this one. A short message
@@ -209,6 +218,7 @@ more than 5 s.
 from the beginning. Every job begins at full speed, and after `Cancel` it is back at it, so that nobody waits long. Screen readers find "42%, in the background".
 
 `Pause` becomes `Resume` and keeps its size. Meanwhile "Paused" stands where the file name was, there is no speed, and the clock stops, so that what is left stays right.
+The PC stays awake while a job is at work, but not during a pause or while it waits for an answer, and the screen may go dark at any time.
 The taskbar shows its yellow bar, and the title says "Paused, 42% Harbour.furl". A pause ends with `Resume` or when the job is cancelled, never by itself. Pauses do not count in "Furled in 0.31 s".
 
 The meters are about Furl alone, not about the PC, and count as the Task Manager does: the share of all processors, a new number four times a second, and the memory that
@@ -224,13 +234,15 @@ is never a third one: it is about all that are left, however deep they lie. So n
 A new archive only replaces a file when somebody has said so. If another one with its name has appeared in the meantime, that one stays and the
 new archive gets a number; the result says which.
 
-From a damaged archive everything is extracted that can be read. The result is **Not everything was extracted**, "What
-could be read is in Harbour, but something may be missing", and `Show in folder`. Files dragged out come as far as they
-could be read, with a short message about the rest. A single damaged file is not opened; a message says why.
+From a damaged archive everything is extracted that can be read. The result is **Not everything was extracted**, with a warning, and a list of the files that are lost, each with the reason. If Furl cannot tell which files these are, as with some other
+kinds of archives, it says "What could be read is in Harbour, but something may be missing". Both have `Show in folder`. If the disk is full, it is "What there was room for is in Harbour, but the rest is missing". Files dragged out come as far as they
+could be read, with a short message about the rest. A single damaged file is not opened; a message says why. If the newest version of an archive is
+damaged, or the page with the newest state cannot be read, the state before comes out: the headline is **An older state was unfurled**, with a warning, the summary says why, and the small window stays. The page
+of the archive says "Its newest state cannot be read", the list of versions why, and a test ends with **The newest state cannot be read**.
 
 A test ends with **No problems found**. TAR, ISO and a few others have no checksums; for them it is **Everything could be
 read**, and "This archive has no checksums, so damage inside a file would not show." A test that fails says **This archive
-is damaged** only when it is. Anything else that keeps Furl from reading it is **This archive could not be tested**, with
+is damaged** only when it is, "2,614 files in order", and lists the damaged ones. Anything else that keeps Furl from reading it is **This archive could not be tested**, with
 the reason.
 
 ### The small window
@@ -275,17 +287,26 @@ written as for those of 7-Zip and WinRAR. It writes nothing to the registry, kee
 it lies in, where anybody may have put something.
 
 ### Settings (sheet)
-Theme (System, Light, Dark) and beside it `Compact UI`, default level, where new archives go (next to the files, or a folder), processor use
+Theme (System, Light, Dark) and beside it a globe for the language and `Compact UI`, default level, `Ultra level (experimental)`, which is off, where new archives go (next to the files, or a folder), processor use
 (slider up to all cores), Explorer: open `.furl` with Furl, right-click menu, both also for archives of other
-kinds, and when the small window closes. Changes apply at once. Theme and `Compact UI` are for all windows of Furl that are open, not only for this one.
+kinds, and when the small window closes. Changes apply at once. Theme and `Compact UI` are for all windows of Furl that are open, not only for this one; the language is for this one
+and all that are opened from then on. In its menu each language stands under its own name, so that whoever cannot read the others finds it.
+The others stay as they are in windows that are open already, but no window undoes what was changed in another one.
 
 The right-click menu of Explorer has a single entry, "Furl", with everything else in its submenu: "Furl here" and "Furl into an archive..." on files and
 folders, and before these "Unfurl here", "Unfurl to..." and "Test archive" on `.furl` files. "Furl here" asks nothing but what to do about links that lead outside: the archive lies beside what goes in and is named after it, with a number if that name is taken. Its
 level is that from the settings, its kind the one chosen last. Several selected files become one archive, although Explorer starts Furl once
-for each: the first one waits a moment for more. Switching off removes exactly what was written.
+for each. The first one asks Explorer what is selected in the window in front, and begins as soon as all of that is there. Where nobody can say so, as with other file managers, it waits 0.4 seconds for more, and a second once there are several. Switching off removes exactly what was written.
+
+Windows 11 has two of these menus, one that opens first and the old one behind "Show more options". Furl is in both, once in each, with the same commands. The first one only takes what comes as a package, and Windows wants an administrator
+for that. So it is there for installed copies, for everybody who uses the PC; in any other copy the entry is in the old menu alone. If Windows does not take the package, nobody is told: the entry in the old menu is there as before. Whoever signs in
+on a PC for the very first time finds it in the first menu from the second time on. For folders alone, versions 23H2 and 24H2 of Windows need their updates: as they came out they show no app there. On Windows 10 the installer brings nothing of all this; whoever changes to Windows 11 has it from the next update of Furl on.
+
+Since the end of 2026 Windows gives this first menu another form, step by step (KB5127936): all that comes from apps is below "App extensions" there, and only Shift leads to the old menu. Furl is below "App extensions" then. Whoever wants it in the menu itself
+switches it on under "Customize menu", the last line of it. That is a choice of the person, so Furl never makes it.
 
 The entry is there for any number of files and folders. For more than 100 archives it only has "Furl here" and "Furl into an archive...", because each of them would be
-extracted in a window of its own.
+extracted in a window of its own. Where Furl is in the first menu of Windows 11 the old one does that from 16 on: otherwise Windows would show the entry twice in the first.
 
 In a copy that came with the installer the switches count for everybody who uses the PC. Their tooltip says so, and Windows asks for permission. If
 that is refused the switch goes back, with the message "Windows did not allow that change." In any other copy they count for this user only,
@@ -339,7 +360,7 @@ Versions 1.0 and 1.1 were installed for one user, in AppData. Such a copy goes w
 What it had switched on stays on, `.furl` files open with Furl from then on, and a button on the taskbar leads to the new one. If it is at
 work just then it stays, and the new copy tries again whenever it starts. Settings are in the profile of each user, as before.
 
-For all this the installer calls the app without a window: "--register" writes the Explorer entries for everybody, "--state" tells which ones
+For all this the installer calls the app without a window: "--register" writes the Explorer entries for everybody and adds the package for the menu of Windows 11, "--state" tells which ones
 there are, "--leave-old-copy" does what is said above, and "--clean-up" is for the uninstaller, which takes back everything that was written.
 
 ### Dialogs
@@ -357,6 +378,9 @@ in the job view ("Furling", "Unfurled in 0.31 s"). The other verbs are Open, Add
 guess: wherever something is explained, asked or has gone wrong it is "create" and "extract". That goes for tooltips
 (`Furl`: "Create the archive"), the lines under headlines, questions ("Stop creating Harbour.furl?"), the title of the
 folder picker, the settings, and for what screen readers say about a button, a menu entry or a running job.
+
+**Other languages** say the same as plainly, and need not keep the play on words: in Chinese both Furl and create are 压缩. Every text is a whole sentence with places to fill in, because other languages have another
+order. `crates/furl-app/languages` has them, and nobody needs to know Rust to correct one. What goes to the disk, such as `Archive.furl` or the folder `photos files`, is called the same in every language.
 
 ## 8. Keyboard
 

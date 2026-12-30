@@ -1,8 +1,9 @@
 //! Archives that are not Furl's own.
 //!
-//! ZIP files are read, written and changed here (`zip`, `zip_writer`), like 7z archives when they are made
-//! (`seven_zip_writer`). For all else there is the library of the system (`library`, `reader`) and that of
-//! 7-Zip (`seven_zip`), which comes first for 7z and RAR.
+//! ZIP files are read, written and changed here (`zip`, `zip_writer`), like 7z and TAR archives when they are made
+//! (`seven_zip_writer`, `tar_writer`). For all else there is the library of the system (`library`, `reader`) and that of
+//! 7-Zip (`seven_zip`), which comes first for 7z and RAR. The system's library also packs (`pack`), and where it cannot,
+//! that of 7-Zip does.
 mod borrowed;
 mod catalog;
 mod library;
@@ -13,6 +14,7 @@ mod reader;
 mod seven_zip;
 mod seven_zip_writer;
 mod system;
+mod tar_writer;
 mod volumes;
 #[allow(clippy::useless_conversion)] // the same
 mod write;
@@ -20,7 +22,9 @@ mod zip;
 mod zip_archive;
 mod zip_writer;
 
+pub use library::pretend_old;
 pub use open::{Other, open};
+pub use pack::can_make;
 pub use seven_zip::SevenZip;
 pub use volumes::other_parts;
 pub use write::{Task, Written, write};

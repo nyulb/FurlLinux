@@ -5,6 +5,7 @@ use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::{s, w};
 
@@ -80,9 +81,25 @@ pub fn run_in_background(on: bool) {
     }
 }
 
+/// Whether the PC stays awake although nobody touches it. The screen may go dark all the same. It counts as long as the calling thread lives, or until that takes it back.
+pub fn stay_awake(on: bool) {
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | if on { ES_SYSTEM_REQUIRED } else { 0 }) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleep() {
+        // it tells what was before
+        let state = |new| unsafe { SetThreadExecutionState(ES_CONTINUOUS | new) };
+        stay_awake(true);
+        assert_eq!(state(0), ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        stay_awake(true);
+        stay_awake(false);
+        assert_eq!(state(0), ES_CONTINUOUS);
+    }
 
     /// What the process has of its memory without asking for it again.
     fn working_set() -> usize {

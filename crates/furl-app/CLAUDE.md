@@ -15,6 +15,7 @@ behaves; read section 7 before you write a text that people see.
 
 Views know the window only as a `Host` (`ui/host.rs`): `shell/window.rs` is the real one, `dev/stage.rs` that of tests and pictures. All of this lives in one thread; calls of the
 engine have threads of their own (`core/job.rs`, `worker.rs`) and report to it. A mistake inside leaves a line in `%LOCALAPPDATA%\Furl\crash.log`.
+Somebody waits for every one of these threads: what it does goes through `or_error` (`core/worker.rs`), or a mistake there would leave the window waiting for ever.
 
 **The app on Linux.** What Windows and Linux do differently has the same names in both: beside `gfx/device.rs`, `canvas.rs`, `text.rs` and `shell/window.rs`, `platform.rs`,
 `processes.rs` stand those of Linux in a folder `linux`, and `#[path]` chooses. `gfx/linux` draws everything itself, on the processor (zeno for shapes, cosmic-text for text) into the
@@ -26,7 +27,8 @@ systemd gives to the group of processes (`platform::run_in_background`), and win
 ## What people want from it
 
 - Easy to read, and no space wasted. Everything that can be pressed shows clearly when the mouse is over it and when it is pressed, also with a contrast theme.
-- One entry in the right-click menu of Explorer, "Furl", with everything else in its submenu. Never a second one.
+- One entry in the right-click menu of Explorer, "Furl", with everything else in its submenu. Never a second one. Windows 11 has two such menus, and each of them has it once: `shell/explorer.rs` writes it into the registry, and
+  [crates/furl-menu](../furl-menu/CLAUDE.md) shows the same in the new menu, if `shell/package.rs` could add it to Windows.
 - "Furl here" makes an ordinary archive, and asks nothing but whether to include what lies elsewhere, if links lead there. The kind that was chosen last is remembered, but never the self-extracting one: that is for one archive only.
 - Nothing pops up by itself, nothing takes the focus, nothing is downloaded or installed without being told to.
 
@@ -45,14 +47,32 @@ takes the settings of whoever uses this PC.
 ## Rules that are easy to break
 
 - The thread of the window, and whoever holds a lock that it needs, never calls `StopToken::stopped()`: that waits while a job is paused. They ask `cancelled()`.
-- Views count in units of the layout, never in pixels. In the compact look (`gfx/density.rs`) a unit has fewer pixels, but text shrinks by less and needs more units: multiply a width that
+- Views count in units of the layout, never in pixels. In the compact look (`gfx/density.rs`) a unit has fewer pixels, but text keeps its size and needs more units: multiply a width that
   is there for words by `room()`, and keep nothing that you have measured from one layout to the next. The self-test `labels` finds words that are cut off; `--shot all OUT --compact --cut`
   makes the pictures and names such words.
+- Several windows have the same settings file, and each only reads it when it opens. So it is written with `Settings::save_changes`, which only takes along what this window has changed; a new field goes into its list.
 - No `RefCell` may stay borrowed while a widget or a handler is called: it may come back to the same place.
+- What somebody has opened has to be there as soon as possible, in the very first picture. The driver of a graphics card takes longer to load than all else together, so the processor draws at first, and the card takes over as soon as it can
+  (`gfx/device.rs`). `Window::show` waits a moment for the archive before it draws. What loads libraries of Explorer, such as the helper for drag and drop, waits until somebody needs it, or until there is something to see. The part `pace` of the
+  self-test says how long the start takes and what a frame of everyday things costs; `FurlApp.exe --first-picture ARCHIVE` does it for one start.
+- Whatever is made for a graphics device goes by `Gfx::generation()`: there is a second one a moment after the start, and another one whenever a driver crashes. The last picture stands until there is a new one.
+- Rows can come later than keys and clicks (`SYNC_LIMIT`). Whatever is selected has to be among the rows on the screen, and whoever takes "nothing selected" for everything looks whether that is what people were told.
+- Every command in the registry says that it runs nothing (`RUNS_NOTHING`, "NoSmartScreen", which Windows documents nowhere). Without it Explorer takes "Furl here" for opening and asks first, for scripts and programs from the internet. Tried on Windows 11 26H2 with all ways to register an entry: a command, DelegateExecute and
+  DropTarget all ask, and only this value and a library in Explorer do not. The entry in the new menu never asks, as `FurlMenu.dll` starts Furl itself.
+- Two names are the same if `furl_engine::key_of()` says so: for Windows, and so for the engine, "Docs" and "docs" are one folder. `compare_names()` is only for the order of a list.
 - Look for empty slices before they go to functions of Windows: a length of 0 often means "up to the next zero" there (`update/web.rs`, `trust.rs`).
 - Never start the app with `--register`, `--clean-up` or `--leave-old-copy`, and do not switch on its integration into Explorer on a PC that is not yours. The self-tests use a
   pretended registry; only `installer/test.ps1` uses the real one, in a part of its own (`--below`), and cleans up.
 - The programs' manifest (`crates/furl.manifest`) must not switch the character set of the process to UTF-8: old ZIP files and their passwords need the old ones.
+
+**Languages**
+- What the system is called goes into a text as `SYSTEM`: `t!("{} did not allow that change.", SYSTEM)`. Texts that only Linux has stand at the end of the translations.
+- Every text that people read goes through `t!("...")` (`base/words.rs`), with the English text as its key; `t!("{} of {}", a, b)` fills in. Always whole sentences: put together from pieces they cannot be translated. A number with a word is
+  `format::plural`, a tooltip with keys `words::with_keys`, an error `words::of_error`. Texts in tables and constants stay plain, and are looked up where they are shown (`words::of`).
+- What is compared, or goes to the disk, the settings or the registry, is no text for people and never goes through `t!`: names of new archives and folders are the same in every language.
+- Translations lie in `languages/zh-CN.txt`, two lines for each text. What is missing there stays English: `cargo test -p furl-app missing -- --nocapture` lists it. Whoever changes an English text changes its key there as well.
+- Tests and pictures speak English, whatever Windows speaks. `--shot all OUT --language zh-CN --cut` makes the others.
+- The command line, `Furl.sfx`, the entries in Explorer and the installer are only in English.
 
 **The updater**
 - It looks at the newest release on GitHub at most once a day and sends nothing but Furl's own version. It trusts nothing but the signature of the manifest (`key.rs`), and downloads
@@ -66,4 +86,4 @@ takes the settings of whoever uses this PC.
   Windows other than kernel32, user32 and the like goes into the list there.
 - It is built with the feature `extractor` and the profile `small`. There `EXTRACTOR` is true, a constant, and cuts off every way to the rest of the app where it branches, so
   that the compiler leaves it out. `extractor.rs` starts it, `views/unfurl_view.rs` is its page. The app has that page as well (`App::unpack_itself`), for tests and pictures.
-- Anything new in the app that the extractor can reach makes every such archive larger: look at the size of `Furl.sfx` (1.9 MB).
+- Anything new in the app that the extractor can reach makes every such archive larger: look at the size of `Furl.sfx` (2.1 MB; 1.9 before the decoders of version 5 of the format).

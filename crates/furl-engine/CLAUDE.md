@@ -17,6 +17,8 @@ well. Nothing unwinds across the interface. Whatever can fail behind it returns 
 - The archive must be the same whatever the number of threads (`any_number_of_threads` in `tests/archives.rs`). No decision may depend on timing, thread count, or
   bytes in the slack.
 - Floating point in codecs: only IEEE operations with one possible result, no `mul_add`.
+- Kernels take instructions from `crate::base::simd`, never from `core::arch`. On x86-64 these are the processor's own; elsewhere they are what `base/simd/own` makes of them, the same to the last bit. One that nobody has used before has to be added there, and compared in its
+  `tests`. Threads hand something over with `Release` and `Acquire` or under a lock: x86-64 forgives it if somebody forgets that, ARM64 does not.
 - Files are ordered by the UTF-16 units of their names (`sort_key`), which is not how Rust compares strings.
 
 **Hostile input**
@@ -27,6 +29,7 @@ well. Nothing unwinds across the interface. Whatever can fail behind it returns 
 **Memory that is refused, jobs that are cancelled**
 - The code unwinds then (`NoMemory`, `Stopped`), as after a mistake, and `pool::attempt` makes a `Fault` of that. Tasks of the pool and the public functions go through
   it. A new thread, or a function that a library calls, has to do so itself. `panic = "unwind"` stays in the profiles.
+- On Windows a thread needs a little memory of the C runtime the first time it unwinds, and the program ends if there is none. `attempt` sees to that before anything else (`system::can_unwind`), so whatever may unwind has to go through it.
 - Lists that grow with the number of files or the size of a block use `base/heap.rs` (`add`, `gather`, `filled`, ...) instead of `push`, `collect` and `vec!`. Those end
   the program when there is no memory, and what it was making stays behind half done. For little things there is a reserve: when that is used, `heap::short()`
   ends the job. The fuzzer reports every request of 128 KB or more that nobody is prepared to see refused.
@@ -42,7 +45,9 @@ well. Nothing unwinds across the interface. Whatever can fail behind it returns 
 - What is restored in its final place is never written past its end, because neighbouring pieces are restored by other threads at the same time. Decoders that may
   do that (`exe`, `lzp`) get memory of their own.
 - While a task is in an `Arena` (`enter`), all memory comes from there and has to be back before the next one. What outlives the task, such as a finished payload,
-  is made under `memory::outside()`.
+  is made under `memory::outside()`. A task of several steps that need nothing of each other puts each in a `stage()`: then they use the same memory, and not one after the other.
+- Blocks from `base/memory.rs` that come back wait for whoever asks next. Before the system is asked for a new one, those that have waited longest go back to it (`give_way`), as much as is asked for. Working memory that nobody needs after a step belongs
+  in a `Stock` that ends with this step, or it stays until the end.
 
 **Disks that fail**
 - A disk that fails under a mapped file raises an exception that Rust knows nothing of. `base/disk.rs` catches it within `attempt`, and leaves the code in between without
@@ -51,6 +56,10 @@ well. Nothing unwinds across the interface. Whatever can fail behind it returns 
 **Speed**
 - First-touch page faults and memory bandwidth cost as much as the algorithms. Take working memory from a `Stock`, an `Arena` or a `PerThread`, and big buffers from
   `Buffer` (recycled by `base/memory.rs`), and give them back as soon as possible.
+- A step that needs a good deal of memory takes it from the arena of its task, inside of a `stage()`: the next step gets the same pages, which are there already. What has to
+  last longer is taken before that, or `outside()`.
+- Short steps that wait for each other must not stand behind long tasks. `Pool::each_while` puts them in the queue before the caller hands out anything else, and as long as
+  somebody has a `keep_some_free()` an eighth of the threads does nothing but what is urgent.
 - Nothing big in a plain `thread_local!`: the system destroys those of all threads one after the other.
 - Whatever changes the address space (mapping and unmapping files, big allocations, vectors that grow by megabytes) stops all other threads that need a fresh page. Do it
   once and early, never per block. The trace shows it as stages that are "running" much less than 90 % of their time.
@@ -67,17 +76,24 @@ well. Nothing unwinds across the interface. Whatever can fail behind it returns 
 
 ## Images of drives (`src/image`)
 
-Experimental: no more work goes into it before somebody uses it.
+Experimental, and only in the command line tool.
 
 An image is one large file in an archive that keeps versions: a virtual disk (VHDX), which nobody ever writes to a disk before it is extracted. `Image` makes it up while
 the `Writer` reads it (`io::MadeUp`, `Found::made`), so versions share what they have in common like those of any large file. `table.rs` finds the partitions
 of a disk, or makes a table around a single volume; `ntfs.rs` says which clusters are in use, and takes out `pagefile.sys` and the like; `vhdx.rs` has what stands in
 front of the blocks, and reads virtual disks of others. `volume.rs` and `shadow.rs` are for drives that are in use, on Windows alone: that takes administrator rights.
 
-- A file that is made up (`MadeUp`) has to be the same whenever and in whatever order somebody reads it: the `Writer` reads some parts several times. What is random in
-  it is made once, in `Image::of`.
+**A whole disk that is in use** (`of_disk_in_use`, `furl m ... --disk`) is what a PC needs to start again. All volumes on it are copied at the same moment, and `InUse` reads from the copies what lies in them. The rest comes from the disk itself: the
+tables, the partition for EFI, which Windows cannot copy, and everything it does not know. If a small partition for repairs has no room for a copy, only volumes that people see are copied. Of what belongs to no partition 16 MB are taken at either end, and everything that says where the partitions are, wherever it lies: `table::look` notes all places that it reads, and without one of them the image has other partitions, or none. But if nobody knows the table, or Windows has a volume
+where it shows no partition, all of the disk is in the image: it may be of a kind that Furl does not know. The image has the name of the first drive on the disk, because the numbers of disks change.
+What Windows cannot copy at all, such as drives with FAT32 or those that are spread over several places, is read while others may write to it, and `ImageInfo::in_use` names it. That Windows does not answer is never taken for a no: if it does not
+name the drives, or not say whether it can copy one, there is no image, and if it does not say where one lies, that one is named as well (`on_disk`). An image with such a drive may be damaged there, so `Stats::stale` keeps `--keep` from forgetting earlier versions, and the command line tool says so even with `-q`.
+
+- A file that is made up (`MadeUp`) has to be the same whenever and in whatever order somebody reads it, if it says that it `is_still`: the `Writer` reads some parts several times. What is random in
+  it is made once, in `Image::of`. One that is not still, like a whole disk in use, is read once.
 - No test and no fuzzer opens a real drive or partition. Volumes for tests are files; `crates/furl-tests/tests/images/make.py` makes them on Linux, and says itself which
-  clusters are in use. `tools/image-test.ps1` tries the rest with a virtual disk of its own.
+  clusters are in use. `tools/image-test.ps1` tries the rest with a virtual disk of its own, and `tools/boot-test.ps1` starts virtual PCs from images.
+- Nothing writes to a drive or a disk. What comes out of an archive is a file.
 
 ## The graphics card (`src/card`)
 

@@ -2,11 +2,12 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use furl_engine::{Level, VERSION};
+use furl_engine::{Level, OFFERS_ULTRA, VERSION};
 
 use super::update_sheet::available_text;
 use crate::base::SYSTEM;
 use crate::base::geom::*;
+use crate::base::words::{self, Language};
 use crate::core::app::App;
 use crate::core::settings::ThemeChoice;
 use crate::gfx::canvas::Canvas;
@@ -17,6 +18,7 @@ use crate::gfx::theme::Tok;
 use crate::shell::explorer::{ExplorerWish, default_apps_page};
 use crate::ui::controls::{Button, Look, Segmented, Slider, Switch};
 use crate::ui::dialog::Dialog;
+use crate::ui::menu::{MenuItem, open_menu_under};
 use crate::ui::scroll::ScrollView;
 use crate::ui::text_field::TextField;
 use crate::ui::widget::*;
@@ -25,6 +27,8 @@ use crate::update::Stage;
 // Everything has to fit into the window as it opens for the first time, without scrolling.
 const ROW: f32 = 38.0;
 const TALL_ROW: f32 = 50.0;
+/// Of the switch for Ultra.
+const ULTRA_ROW: f32 = if OFFERS_ULTRA { TALL_ROW } else { 0.0 };
 const FOLDER: f32 = 44.0;
 const ABOUT: f32 = 46.0;
 const GAP: f32 = 12.0;
@@ -36,6 +40,7 @@ const ROLL_GAP: f32 = 12.0;
 const BUTTON_GAP: f32 = 16.0;
 const THEME: &str = "Theme";
 const COMPACT: &str = "Compact UI";
+const ULTRA: &str = "Ultra level (experimental)";
 
 /// A sentence in small print.
 struct SmallPrint {
@@ -100,7 +105,9 @@ struct SettingsBody {
     cores: i32,
     theme: Rc<Segmented>,
     compact: Rc<Switch>,
+    language: Rc<Button>,
     level: Rc<Segmented>,
+    ultra: Rc<Switch>,
     place: Rc<Segmented>,
     folder: Rc<TextField>,
     browse: Rc<Button>,
@@ -119,35 +126,50 @@ struct SettingsBody {
 impl SettingsBody {
     fn new(app: &Rc<App>) -> Rc<Self> {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as i32;
-        let note = "Adds Furl to their menus. The program that opens them stays the same.";
+        let note = t!("Adds Furl to their menus. The program that opens them stays the same.");
         let body = Rc::new_cyclic(|me: &Weak<Self>| Self {
             base: Base::new(me),
             app: Rc::downgrade(app),
             cores,
-            theme: Segmented::new(THEME, &["System", "Light", "Dark"]),
-            compact: Switch::new(COMPACT, ""),
-            level: Segmented::new("Level for new archives", &["Fast", "Balanced", "Maximum"]),
-            place: Segmented::new("New archives go", &["Next to the files", "In a folder"]),
-            folder: TextField::new("Folder for new archives", "Choose a folder"),
-            browse: Button::plain("Browse"),
-            threads: Slider::new("Processor cores to use", 1, cores),
-            open: Switch::new("Open .furl files with Furl", ""),
-            menu: Switch::new("Show Furl in the right-click menu", ""),
-            others: Switch::new("Also for ZIP, 7z, RAR, TAR and others", note),
-            defaults: Button::new("Default apps...", Icon::None, Look::Ghost),
+            theme: Segmented::new(words::of(THEME), &[t!("System"), t!("Light"), t!("Dark")]),
+            compact: Switch::new(words::of(COMPACT), ""),
+            language: Button::new("", Icon::Language, Look::Ghost),
+            level: Segmented::new(t!("Level for new archives"), &[t!("Fast"), t!("Balanced"), t!("Maximum")]),
+            ultra: Switch::new(words::of(ULTRA), t!("Makes text smaller still. Slow, also for whoever unpacks it.")),
+            place: Segmented::new(t!("New archives go"), &[t!("Next to the files"), t!("In a folder")]),
+            folder: TextField::new(t!("Folder for new archives"), t!("Choose a folder")),
+            browse: Button::plain(t!("Browse")),
+            threads: Slider::new(t!("Processor cores to use"), 1, cores),
+            open: Switch::new(t!("Open .furl files with Furl"), ""),
+            menu: Switch::new(t!("Show Furl in the right-click menu"), ""),
+            others: Switch::new(t!("Also for ZIP, 7z, RAR, TAR and others"), note),
+            defaults: Button::new(t!("Default apps..."), Icon::None, Look::Ghost),
             close_after: Segmented::new(
-                "How long the small window of a job stays when it is done",
-                &["0 s", "1 s", "3 s", "5 s", "Never"],
+                t!("How long the small window of a job stays when it is done"),
+                &["0 s", "1 s", "3 s", "5 s", t!("Never")],
             ),
             state: SmallPrint::new("", 0.0),
-            check: Button::plain("Check for updates"),
-            get: Button::new("Update", Icon::None, Look::Accent),
-            look_for: Switch::new("Look for updates when Furl starts", ""),
+            check: Button::plain(t!("Check for updates")),
+            get: Button::new(t!("Update"), Icon::None, Look::Accent),
+            look_for: Switch::new(t!("Look for updates when Furl starts"), ""),
             places: Cell::default(),
         });
         body.set_tag("settings-body");
         body.set_up(app, &Rc::downgrade(&body));
         body
+    }
+    /// Every language under its own name, so that whoever cannot read the others finds it.
+    fn open_languages(&self) {
+        let app = self.app();
+        let now = app.settings.borrow().language;
+        let all = [None].into_iter().chain(Language::ALL.map(Some));
+        let entries = all.clone().map(|language| {
+            let icon = if language == now { Icon::Check } else { Icon::None };
+            let name = language.map_or(t!("System"), Language::name);
+            MenuItem::new(name, icon, when(&self.app, move |app: &App| app.choose_language(language)))
+        });
+        let start = all.clone().position(|language| language == now).unwrap_or(0);
+        open_menu_under(&self.ui(), self.language.rect(), entries.collect(), start);
     }
     fn set_up(&self, app: &App, me: &Weak<Self>) {
         let s = app.settings.borrow().clone();
@@ -168,11 +190,17 @@ impl SettingsBody {
 
         self.add(self.compact.clone()).set_tag("compact");
         self.compact.set_on(s.compact);
-        self.compact.set_tooltip("Everything is a little smaller in all windows, so that more fits into them");
+        self.compact.set_tooltip(t!("Everything is a little smaller in all windows, so that more fits into them"));
         self.compact.on_change.set_with(when_told(&self.app, |app: &App, &on: &bool| {
             let theme = app.settings.borrow().theme;
             app.choose_look(theme, on);
         }));
+
+        self.add(self.language.clone()).set_tag("language");
+        let chosen = s.language.map_or(t!("System"), Language::name);
+        self.language.set_label(format!("{}: {chosen}", t!("Language")));
+        self.language.set_tooltip(t!("Language"));
+        self.language.on_click(when(me, Self::open_languages));
 
         self.add(self.level.clone()).set_tag("default-level");
         self.level.select((s.level as usize).clamp(1, 3) - 1);
@@ -180,6 +208,11 @@ impl SettingsBody {
             app.settings.borrow_mut().level = Level::ALL[i + 1];
             app.save_settings();
         }));
+
+        self.add(self.ultra.clone()).set_tag("offer-ultra");
+        self.ultra.show(OFFERS_ULTRA);
+        self.ultra.set_on(s.ultra);
+        self.ultra.on_change.set_with(when_told(&self.app, |app: &App, &on: &bool| app.offer_ultra(on)));
 
         self.add(self.place.clone()).set_tag("place");
         self.place.select(usize::from(!s.beside));
@@ -199,7 +232,7 @@ impl SettingsBody {
         self.browse.on_click(when(me, |body: &Self| {
             let app = body.app();
             let start = app.settings.borrow().folder.clone();
-            if let Some(picked) = app.host().pick_folder("Put new archives in", &start) {
+            if let Some(picked) = app.host().pick_folder(t!("Put new archives in"), &start) {
                 body.folder.set_text(&picked.display().to_string());
                 app.settings.borrow_mut().folder = picked;
                 app.save_settings();
@@ -220,18 +253,18 @@ impl SettingsBody {
             switch.on_change.set_with(when_told(me, |body: &Self, _: &bool| body.explorer_changed()));
         }
         if app.host().explorer_is_shared() {
-            self.open.set_tooltip("For everybody who uses this PC. Windows asks for permission.");
-            self.menu.set_tooltip("For everybody who uses this PC. Windows asks for permission.");
+            self.open.set_tooltip(t!("For everybody who uses this PC. Windows asks for permission."));
+            self.menu.set_tooltip(t!("For everybody who uses this PC. Windows asks for permission."));
         }
         self.show_explorer(app, false);
         self.add(self.defaults.clone()).set_tag("default-apps");
-        self.defaults.set_tooltip("Windows only lets you say yourself what opens ZIP, 7z, RAR and others");
+        self.defaults.set_tooltip(t!("Windows only lets you say yourself what opens ZIP, 7z, RAR and others"));
         self.defaults.on_click(when(&self.app, |app: &App| {
             app.host().open_page(default_apps_page(app.host().explorer_is_shared()))
         }));
         self.defaults.show(app.host().explorer_is_shared());
         self.add(self.close_after.clone()).set_tag("close-after");
-        self.close_after.set_tooltip("The window for jobs from the right-click menu, when everything went well");
+        self.close_after.set_tooltip(t!("The window for jobs from the right-click menu, when everything went well"));
         let after = |s: &Option<u32>| s.map_or(u32::MAX, |s| s);
         let i = CLOSE_AFTER.iter().rposition(|c| after(c) <= after(&s.close_after)).unwrap_or(0);
         self.close_after.select(i);
@@ -285,7 +318,7 @@ impl SettingsBody {
         let app = self.app();
         let wish = ExplorerWish { open: self.open.on(), menu: self.menu.on(), others: self.others.on() };
         if !app.host().set_explorer(wish) {
-            self.ui().toast(format!("{SYSTEM} did not allow that change."), Icon::Warning);
+            self.ui().toast(t!("{} did not allow that change.", SYSTEM), Icon::Warning);
         }
         self.show_explorer(&app, true);
         // it stays where it was put as long as the other two are off
@@ -304,7 +337,7 @@ impl SettingsBody {
             }
         }
         self.others.enable(now.open || now.menu);
-        self.others.set_tooltip(if self.others.enabled() { "" } else { "Turn on one of the two above first" });
+        self.others.set_tooltip(if self.others.enabled() { "" } else { t!("Turn on one of the two above first") });
     }
 }
 impl Widget for SettingsBody {
@@ -320,8 +353,8 @@ impl Widget for SettingsBody {
         let had = ui.as_ref().is_some_and(|ui| ui.has_focus(hidden.id()));
         self.state.set(match s.stage {
             _ if there => available_text(s.latest),
-            Stage::Checking => "Checking...".into(),
-            Stage::Current => "Furl is up to date".into(),
+            Stage::Checking => t!("Checking...").into(),
+            Stage::Current => t!("Furl is up to date").into(),
             _ => app.update_failure(),
         });
         hidden.show(false);
@@ -333,7 +366,7 @@ impl Widget for SettingsBody {
         }
     }
     fn measure(&self, max_width: f32) -> Size {
-        let fixed = 3.0 * TITLE + 3.0 * GAP + 4.0 * ROW + self.updates_row() + self.explorer_height();
+        let fixed = 3.0 * TITLE + 3.0 * GAP + 4.0 * ROW + ULTRA_ROW + self.updates_row() + self.explorer_height();
         size(max_width, fixed + self.folder_height() + self.about_height(max_width))
     }
     fn layout(&self) {
@@ -355,15 +388,18 @@ impl Widget for SettingsBody {
         p.look = r.cut_top(ROW, GAP);
         let mut look = p.look.inset_by(PAD, 0.0);
         let name = |text: &str| self.ui().text().measure(text, Type::Body).w;
-        self.compact.place(look.cut_right(name(COMPACT) + 12.0 + 20.0 + 40.0, 0.0).inset_by(0.0, 4.0));
-        look.cut_left(name(THEME), 14.0);
-        self.theme.place(look.cut_left(self.theme.measure(0.0).w, 0.0).inset_by(0.0, 3.0));
+        self.compact.place(look.cut_right(name(words::of(COMPACT)) + 12.0 + 20.0 + 40.0, 0.0).inset_by(0.0, 4.0));
+        look.cut_left(name(words::of(THEME)), 14.0);
+        self.theme.place(look.cut_left(self.theme.measure(0.0).w, 10.0).inset_by(0.0, 3.0));
+        self.language.place(look.cut_left(32.0, 0.0).inset_by(0.0, 3.0));
 
         p.titles[0] = r.cut_top(TITLE, 0.0);
         let folder = self.folder_height();
-        p.packing = r.cut_top(3.0 * ROW + folder, GAP);
+        p.packing = r.cut_top(3.0 * ROW + ULTRA_ROW + folder, GAP);
         let mut inner = p.packing;
         control(inner.cut_top(ROW, 0.0), &*self.level, self.level.measure(0.0).w);
+        let row = inner.cut_top(ULTRA_ROW, 0.0).inset_by(PAD, 0.0);
+        self.ultra.place(row.middle(row.w, self.ultra.measure(row.w).h));
         control(inner.cut_top(ROW, 0.0), &*self.place, self.place.measure(0.0).w);
         self.folder.show(folder > 0.0);
         self.browse.show(folder > 0.0);
@@ -411,7 +447,7 @@ impl Widget for SettingsBody {
     }
     fn paint(&self, c: &Canvas) {
         let p = self.places.get();
-        for (r, title) in p.titles.iter().zip(["New archives", MENUS, "About"]) {
+        for (r, title) in p.titles.iter().zip([t!("New archives"), words::of(MENUS), t!("About")]) {
             c.text_top(*r, title, Type::RowStrong, c[Tok::Text2]);
         }
         let card = |r: Rect| {
@@ -422,17 +458,21 @@ impl Widget for SettingsBody {
         let rule = |r: Rect, y: f32| c.hline(r.x + PAD, r.right() - PAD, y, c[Tok::Line]);
 
         card(p.look);
-        name(p.look, THEME);
+        name(p.look, words::of(THEME));
         card(p.packing);
         let mut r = p.packing;
-        name(r.cut_top(ROW, 0.0), "Level");
+        name(r.cut_top(ROW, 0.0), t!("Level"));
         rule(p.packing, r.y);
-        name(r.cut_top(ROW, 0.0), "Save in");
+        if OFFERS_ULTRA {
+            r.cut_top(ULTRA_ROW, 0.0);
+            rule(p.packing, r.y);
+        }
+        name(r.cut_top(ROW, 0.0), t!("Save in"));
         r.cut_top(self.folder_height(), 0.0);
         rule(p.packing, r.y);
         let (used, cores) = (self.threads.get(), self.cores);
-        let w = name(r, "Processor use");
-        let threads = if used >= cores { format!("all {cores} threads") } else { format!("{used} of {cores} threads") };
+        let w = name(r, t!("Processor use"));
+        let threads = if used >= cores { t!("all {} threads", cores) } else { t!("{} of {} threads", used, cores) };
         c.text(rect(r.x + PAD + w + 10.0, r.y, 160.0 * c.room(), r.h), &threads, Type::Row.tabular(), c[Tok::Text2]);
 
         card(p.explorer);
@@ -440,7 +480,7 @@ impl Widget for SettingsBody {
         let e = p.explorer;
         c.hline(e.x + PAD + INDENT, e.right() - PAD, e.y + 2.0 * ROW, c[Tok::Line]);
         rule(e, p.window.y);
-        name(p.window, "Small window closes after");
+        name(p.window, t!("Small window closes after"));
 
         card(p.about);
         if self.can_update() {
@@ -453,12 +493,12 @@ impl Widget for SettingsBody {
 }
 
 pub fn settings_sheet(app: &Rc<App>) -> Rc<Dialog> {
-    let sheet = Dialog::new("Settings", "", 580.0);
+    let sheet = Dialog::new(t!("Settings"), "", 580.0);
     let scroll = sheet.set_body(ScrollView::new());
     scroll.set_bleed(16.0); // the bar lives in the sheet's margin
     scroll.set_content(SettingsBody::new(app));
-    sheet.add_button("Done", Look::Accent, || {}).set_tag("ok");
-    let credit = "Opens RAR, 7z and others with the library of 7-Zip (GNU LGPL, 7-zip.org).";
+    sheet.add_button(t!("Done"), Look::Accent, || {}).set_tag("ok");
+    let credit = t!("Opens RAR, 7z and others with the library of 7-Zip (GNU LGPL, 7-zip.org).");
     sheet.set_corner(SmallPrint::new(credit, 16.0));
     sheet
 }

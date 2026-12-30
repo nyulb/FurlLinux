@@ -440,6 +440,7 @@ impl<'a> ZipWriter<'a> {
         p.count += 1;
         self.status.bytes_packed.store(p.at, Ordering::Relaxed);
         if !f.folder {
+            self.status.bytes_read.fetch_add(job.size, Ordering::Relaxed);
             done();
         }
         Ok(())

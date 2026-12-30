@@ -72,6 +72,11 @@ impl<'a> Member<'a> {
     }
 }
 
+/// Whether a file that begins like this is one. The header has a checksum.
+pub fn begins(head: &[u8]) -> bool {
+    matches!(Member::at(head, 0), Some(Some(_)))
+}
+
 /// Whether there is a member with such a name. None if this is no TAR file, or if it is not certain.
 pub fn has_member(file: &[u8], is_one: impl Fn(&str) -> bool) -> Option<bool> {
     let is_named = |name: &[u8]| is_one(&String::from_utf8_lossy(name));

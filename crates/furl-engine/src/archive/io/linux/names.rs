@@ -7,6 +7,10 @@ use std::ffi::{CString, OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+/// As disks count it.
+pub fn name_length(name: &OsStr) -> usize {
+    name.len()
+}
 /// For functions of the system.
 pub type Name = CString;
 

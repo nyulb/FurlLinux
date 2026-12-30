@@ -10,13 +10,15 @@ publish.workspace = true
 
 [features]
 # Records what every thread does, see base/trace.rs
-trace = []
+trace = ["windows-sys/Win32_System_ProcessStatus"]
 # Writes down what the codecs are given, see base/capture.rs
 capture = []
 # Checks every step of the block sort and makes its rare cases common, for tests
 bwt-checks = []
 # What tests need: memory that can be refused (base/memory.rs), encoders that do whatever they are told (lz, quick)
 testing = []
+# x86-64 does without AVX2 as well, with what other processors use in its place (base/simd), so that all tests can be run with that
+portable = []
 
 [target.'cfg(windows)'.dependencies]
 # What Vulkan's interface looks like. The library itself comes with the driver of the card.
@@ -38,6 +40,7 @@ features = [
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",

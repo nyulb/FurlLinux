@@ -19,7 +19,8 @@ use windows as system;
 
 pub use names::{lower, lower_wide, numbered, wildcard_match};
 pub use scan::{
-    Entered, Found, Lead, Links, Missed, Outward, Places, Scanned, name_of, of_a_link, refresh_size, scan, source_of,
+    Agreed, Entered, Found, Lead, Links, Missed, Outward, Places, Scanned, is_excluded, name_of, of_a_link, refresh,
+    scan, source_of,
 };
 pub use system::*;
 
@@ -28,15 +29,57 @@ use crate::base::heap;
 use crate::base::pool::{lock, wait};
 use crate::{Errc, Error, Result, numbered_archive};
 
+/// What can be read at any place: a file, or several that have been cut from one.
+pub trait Readable {
+    fn size(&self) -> Result<u64>;
+    /// Returns fewer bytes only at the end.
+    fn read_at(&self, offset: u64, to: &mut [u8]) -> Result<usize>;
+}
+impl Readable for File {
+    fn size(&self) -> Result<u64> {
+        self.size()
+    }
+    fn read_at(&self, offset: u64, to: &mut [u8]) -> Result<usize> {
+        self.read_at(offset, to)
+    }
+}
+
 /// `os_code`: as the system counts them.
 pub fn error_of(os_code: u32, path: &Path) -> Error {
     Error { code: classify(os_code), path: path.to_path_buf(), os_code, ..Default::default() }
 }
 
+/// The system says that something was not found if the disk does not take its name, or that of a folder on the way there.
+pub fn about_the_name(e: Error) -> Error {
+    let is_too_long = |part: std::path::Component| name_length(part.as_os_str()) > LONGEST_NAME;
+    let detail = match e.os_code {
+        NAME_TOO_LONG => TOO_LONG,
+        _ if e.code == Errc::NotFound && e.path.components().any(is_too_long) => TOO_LONG,
+        NO_SUCH_NAME => NOT_A_NAME,
+        _ => return e,
+    };
+    Error { code: Errc::InvalidArgument, detail: detail.into(), ..e }
+}
+const TOO_LONG: &str = "This name is too long for the disk.";
+/// Of a file or folder, as every disk has it that people use.
+const LONGEST_NAME: usize = 255;
+
+/// Only on Linux, of what is in no disk. See `is_made_up` there.
+pub const MADE_UP: &str = "The system makes this up when somebody reads it and does not say how much it is, so nobody can tell whether all of it was read. It is not in the archive.";
+
 /// Whether two paths lead to the same file or folder. False if one of them leads nowhere.
 pub fn same_file(a: &Path, b: &Path) -> bool {
     let a = identity(a);
     a.is_some() && a == identity(b)
+}
+
+/// What stands where a new file is wanted: enough to notice when it is another one, or has other contents.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Occupant {
+    /// None if nobody may look at it.
+    pub which: Option<Identity>,
+    pub size: u64,
+    pub modified: u64,
 }
 
 /// Something that is read like a file, although nobody has written one.
@@ -234,6 +277,9 @@ pub fn local_path(folder: &Path, name: &str) -> PathBuf {
     p
 }
 
+#[cfg(test)]
+thread_local!(static FLUSHED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) });
+
 /// What stands where an archive is going to be made or changed. Two jobs that change the same one at the same time both begin with what is there, and what one of them has added would be gone with the other.
 #[derive(Default)]
 pub struct Original {
@@ -268,6 +314,8 @@ impl Original {
         let detail = "Somebody else has made or changed this archive in the meantime. It stays as it is now, without what was to go into it here. Try again.";
         let changed = || Error::new(Errc::InvalidArgument, detail, path);
         let Self { mut held, facts } = self;
+        // it stays while the file is closed for a moment
+        let _claim = held.as_ref().map(|file| file.claim());
         if facts.is_none() {
             return rename(from, to, false).map_err(|e| match classify(e) {
                 Errc::AlreadyExists => changed(),
@@ -330,25 +378,39 @@ pub struct NewFile {
 impl NewFile {
     pub fn new(target: &Path) -> Result<Self> {
         static COUNT: AtomicU32 = AtomicU32::new(0);
+        let (process, time) = (std::process::id(), now() / 10_000 % 100_000);
+        Self::called(target, || format!(".{process}-{time}-{}.tmp", COUNT.fetch_add(1, Ordering::Relaxed) + 1))
+    }
+    /// `end`: another one each time.
+    fn called(target: &Path, mut end: impl FnMut() -> String) -> Result<Self> {
         let refuse = |os_code| Error {
             code: Errc::InvalidArgument,
-            detail: NOT_A_NAME.into(),
+            detail: if os_code == NAME_TOO_LONG { TOO_LONG } else { NOT_A_NAME }.into(),
             path: target.to_path_buf(),
             os_code,
         };
-        let (process, time) = (std::process::id(), now() / 10_000 % 100_000);
-        let end = format!(".{process}-{time}-{}.tmp", COUNT.fetch_add(1, Ordering::Relaxed) + 1);
-        // not after all the work
-        let leaf = temporary_name(target.file_name().unwrap_or_default(), &end).ok_or_else(|| refuse(NAME_TOO_LONG))?;
         let folder = target.parent().unwrap_or(Path::new(""));
-        let temporary = folder.join(leaf);
-        let (from, to) = (name_for(&temporary), name_for(target));
-        let file = File::create(&temporary, true).map_err(|e| match e.os_code {
-            NO_SUCH_NAME => refuse(e.os_code),
-            // it is not the new file that is missing
-            NO_SUCH_FOLDER => Error { path: folder.to_path_buf(), ..e },
-            _ => Error { path: target.to_path_buf(), ..e },
-        })?;
+        let to = name_for(target);
+        let mut tries = 0;
+        let (temporary, from, file) = loop {
+            // not after all the work
+            let leaf = temporary_name(target.file_name().unwrap_or_default(), &end());
+            let temporary = folder.join(leaf.ok_or_else(|| refuse(NAME_TOO_LONG))?);
+            let from = name_for(&temporary);
+            match File::create(&temporary, false) {
+                Ok(file) => break (temporary, from, file),
+                // It belongs to somebody else: another PC can have a process with the same number, and work in the same folder.
+                Err(e) if e.code == Errc::AlreadyExists && tries < 1000 => tries += 1,
+                Err(e) => {
+                    return Err(match e.os_code {
+                        NO_SUCH_NAME => refuse(e.os_code),
+                        // it is not the new file that is missing
+                        NO_SUCH_FOLDER => Error { path: folder.to_path_buf(), ..e },
+                        _ => Error { path: target.to_path_buf(), ..e },
+                    });
+                }
+            }
+        };
         Ok(Self {
             target: target.to_path_buf(),
             placed: None,
@@ -374,6 +436,11 @@ impl NewFile {
     }
     /// Gives the file its name, in one step that nothing can come between. Returns the path that it has in the end.
     pub fn put_in_place(mut self, web_mark: &[u8], there: There) -> Result<PathBuf> {
+        // Windows and Linux write names to the disk before contents. If the power fails in between, the old archive is gone and the new one full of zeros,
+        // and what was in there may be nowhere else any more.
+        if let (There::IsStill(Original { facts: Some(_), .. }), Some(file)) = (&there, &self.file) {
+            file.flush()?;
+        }
         self.close();
         set_web_mark(&self.temporary, web_mark);
         let keep_existing = match there {
@@ -398,6 +465,22 @@ impl NewFile {
         }
         self.there = false;
         Ok(self.placed.take().unwrap_or_else(|| core::mem::take(&mut self.target)))
+    }
+    /// The same under a name that nobody has: the first of these that is free.
+    pub fn put_beside(mut self, web_mark: &[u8], mut name: impl FnMut() -> PathBuf) -> Result<PathBuf> {
+        self.close();
+        set_web_mark(&self.temporary, web_mark);
+        loop {
+            let path = name();
+            match rename(&self.from, &name_for(&path), false) {
+                Ok(()) => {
+                    self.there = false;
+                    return Ok(path);
+                }
+                Err(e) if classify(e) == Errc::AlreadyExists => {}
+                Err(e) => return Err(error_of(e, &path)),
+            }
+        }
     }
     /// The same if somebody has said that the old file may go, whatever it is. If this fails it is still there.
     pub fn replace(mut self, web_mark: &[u8]) -> Result {
@@ -444,6 +527,24 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Who changes an archive only has the old one until the new one is on the disk, and not only in the memory of the system.
+    #[test]
+    fn a_changed_archive_is_on_the_disk() {
+        let folder = Folder::new("flushed");
+        let path = folder.0.join("a.furl");
+        let flushed = || FLUSHED.with(core::cell::Cell::get);
+        let mut before = flushed();
+        for (there, flushes) in [(false, 0), (true, 1)] {
+            let original = if there { Original::hold(&path).unwrap() } else { Original::default() };
+            let new = NewFile::new(&path).unwrap();
+            new.file().write_at(0, if there { b"two" } else { b"one" }).unwrap();
+            new.put_in_place(b"", There::IsStill(original)).unwrap();
+            assert_eq!(flushed(), before + flushes, "an old one: {there}");
+            before = flushed();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
     }
 
     #[test]
@@ -507,6 +608,34 @@ mod tests {
         }
         let e = NewFile::new(&folder.0.join("a".repeat(256))).err().unwrap();
         assert_eq!((e.code, e.os_code), (Errc::InvalidArgument, NAME_TOO_LONG));
+    }
+
+    /// Names for the time being are never taken from somebody else, neither from another job nor from a file that is just called like that.
+    #[test]
+    fn names_that_are_taken() {
+        let folder = Folder::new("taken");
+        let target = folder.0.join("a.furl");
+        let theirs = folder.0.join(temporary_name(target.file_name().unwrap(), "-1.tmp").unwrap());
+        std::fs::write(&theirs, b"somebody else's").unwrap();
+        let made = |ends: &[&str]| {
+            let mut ends = ends.iter();
+            NewFile::called(&target, || ends.next().expect("it tries once more than it has to").to_string()).unwrap()
+        };
+        let first = made(&["-1.tmp", "-1.tmp", "-2.tmp"]);
+        first.file().write_at(0, b"first").unwrap();
+        // another job that comes to the same names while the first one works
+        let second = made(&["-1.tmp", "-2.tmp", "-3.tmp"]);
+        second.file().write_at(0, b"second").unwrap();
+        assert!(first.temporary() != theirs && second.temporary() != theirs && first.temporary() != second.temporary());
+        let place = first.temporary().to_path_buf();
+        drop(second); // it gives up, and only takes away what is its own
+        assert_eq!(std::fs::read(&place).unwrap(), b"first");
+        first.put_in_place(b"", There::Goes).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"somebody else's");
+        assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 2);
+        // no name is free: an error, and not for ever
+        assert_eq!(NewFile::called(&target, || "-1.tmp".into()).err().unwrap().code, Errc::AlreadyExists);
     }
 
     #[test]

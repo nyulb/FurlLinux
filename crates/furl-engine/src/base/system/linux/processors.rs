@@ -1,10 +1,8 @@
 //! Processors as Linux sees them.
-use core::arch::naked_asm;
-
-use libc::{SYS_exit_group, SYS_write, cpu_set_t, sched_getaffinity, sched_getcpu, sched_setaffinity};
+use libc::{cpu_set_t, sched_getaffinity, sched_getcpu, sched_setaffinity};
 
 use super::told_by;
-use crate::base::processor::{FACTS_1, FACTS_7, FACTS_8, TOO_OLD};
+use crate::base::processor::TOO_OLD;
 use crate::base::topology::CacheGroup;
 
 /// Some logical processors, a bit for each.
@@ -111,14 +109,28 @@ fn set(p: &Processors) -> bool {
 
 // ---- whether this one is new enough
 
+/// For `checks_processor!`. Does not come back if the processor is too old.
+#[cfg(target_arch = "aarch64")]
+pub unsafe extern "C" fn look_at_processor() -> i32 {
+    if libc::getauxval(libc::AT_HWCAP) & libc::HWCAP_CRC32 == 0 {
+        libc::write(2, TOO_OLD.as_ptr().cast(), TOO_OLD.len());
+        libc::_exit(2);
+    }
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
 static TEXT: [u8; TOO_OLD.len()] = *TOO_OLD.as_bytes().first_chunk().unwrap();
 /// Leaf 1, ecx: the system saves more than the first registers, and tells what.
+#[cfg(target_arch = "x86_64")]
 const TELLS: u32 = 1 << 27;
 
 /// For `checks_processor!`. Does not come back if the processor is too old.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 pub unsafe extern "C" fn look_at_processor() -> i32 {
-    naked_asm!(
+    use crate::base::processor::{FACTS_1, FACTS_7, FACTS_8};
+    core::arch::naked_asm!(
         "push rbx",
         "xor eax, eax",
         "xor ecx, ecx",
@@ -166,8 +178,8 @@ pub unsafe extern "C" fn look_at_processor() -> i32 {
         facts_7 = const FACTS_7,
         facts_8 = const FACTS_8,
         size = const TOO_OLD.len(),
-        write = const SYS_write,
-        exit = const SYS_exit_group,
+        write = const libc::SYS_write,
+        exit = const libc::SYS_exit_group,
         text = sym TEXT,
     )
 }

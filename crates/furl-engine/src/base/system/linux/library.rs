@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 use libc::{CODESET, LC_CTYPE, RTLD_LOCAL, RTLD_NOW, dlopen, dlsym, free, malloc, nl_langinfo, setlocale};
 
+/// Linux never looks there.
+pub fn load_nothing_from_current_folder() {}
+
 /// A library that stays loaded.
 #[derive(Clone, Copy)]
 pub struct Library(*mut c_void);
@@ -48,6 +51,10 @@ pub fn libarchive() -> Option<Library> {
     Library::of_system("libarchive.so.13")
 }
 pub const NO_LIBARCHIVE: &str = "Archives of this kind need the library libarchive.so.13, which is not installed.";
+// What to say about kinds that it can only open.
+pub const NEEDS_7ZIP: &str =
+    "The library libarchive.so.13 of this system cannot make archives of this kind, and 7z.so is not there.";
+pub const NEEDS_ZSTD: &str = "The library libarchive.so.13 of this system cannot make TAR.ZST archives.";
 /// The library of 7-Zip, where distributions put it. Up to version 22 its objects have two functions more than those for Windows (destructors), and
 /// it does not say so: these versions are left alone.
 pub fn library_of_7zip() -> Option<Library> {

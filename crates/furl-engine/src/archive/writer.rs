@@ -8,13 +8,13 @@ use std::thread::JoinHandle;
 
 use super::classify::{Survey, count_words};
 use super::container::{
-    Container, HEADER_SIZE, Header, INDEX_CONTEXT, cipher_context, corrupt, read_index, stored_size,
+    Container, HEADER_SIZE, Header, block_context, corrupt, index_context, join_halves, read_index, stored_size,
 };
 use super::crypto::{Cipher, random};
 use super::earlier::{Earlier, Knife, Piece};
 use super::encode::encode_group;
 use super::group::{FilePart, GROUP_SIZES, Job, Owner, PATIENCE, RawBytes, RawGroup, pack_in_parts};
-use super::index::{Group, Index, Item, LATEST_VERSION, MOST_RAW, Remake, Repeat};
+use super::index::{Group, Index, Item, LATEST_VERSION, MOST_RAW, Remake, Repeat, Vintage};
 use super::io::{self, File, Found, FrontToBack, Mapping, NewFile, There, View};
 use super::ledger::FIRST_DATA;
 use super::older::{Compared, Hands as Comparing, NewPart, NewPrint, Older, Print, SHORTEST};
@@ -547,10 +547,17 @@ impl<'a> Writer<'a> {
         // Folder listings can be behind, for example when a file was written through another of its names. Nothing would read a
         // file that seems to be empty, so ask again.
         let mut empty: Vec<&mut Source> = heap::gather(sources.iter_mut().filter(|s| s.found.size == 0));
-        works.pool.each_of(&mut empty, Priority::Normal, |_, s| {
-            io::refresh_size(&mut s.found);
+        let mut parts: Vec<&mut [&mut Source]> = heap::gather(empty.chunks_mut(128));
+        works.pool.each_of(&mut parts, Priority::Normal, |_, part| {
+            io::refresh(part.iter_mut().map(|s| &mut s.found));
             Ok(())
         })?;
+        // One that has gone since then, for example with its drive, would pass for empty, as nobody reads it. Then its last backup could be deleted.
+        for (i, s) in sources.iter().enumerate().filter(|(_, s)| s.found.size == 0 && s.found.unsure) {
+            if let Err(e) = s.found.open() {
+                works.fail(s, i, e);
+            }
+        }
 
         let bytes: u64 = sources.iter().map(|s| s.found.size).sum();
         let level = works.options.level;
@@ -559,7 +566,7 @@ impl<'a> Writer<'a> {
         let small = no_larger_than(&PATIENCE.file);
         let much =
             level == Level::Balanced && !small && bytes > most_in_one(bytes, false) && no_larger_than(&PATIENCE.folder);
-        let thorough = level == Level::Maximum || much || (level == Level::Balanced && small);
+        let thorough = level >= Level::Maximum || much || (level == Level::Balanced && small);
 
         let mut order: Vec<(Vec<u16>, usize)> =
             heap::gather(sources.iter().enumerate().map(|(i, s)| (sort_key(&s.found), i)));
@@ -577,7 +584,7 @@ impl<'a> Writer<'a> {
         let room = if thorough { GROUP_SIZES.thorough.load(Ordering::Relaxed) } else { most_together() };
         let several = works.older.is_some()
             || bytes > most_in_one(bytes, thorough)
-            || (level == Level::Maximum && bytes + works.packed_contents(&sources)? > room);
+            || (level >= Level::Maximum && bytes + works.packed_contents(&sources)? > room);
         if several && (level != Level::Store || works.older.is_some()) && lock(&works.earlier).is_none() {
             let mut earlier = Earlier::new(bytes)?;
             earlier.has_begun(works.older.iter().flat_map(|x| x.groups()).map(|g| g.held));
@@ -760,26 +767,24 @@ impl<'a> Writer<'a> {
         let Self { works, mut header, updates, index, position, .. } = self;
         let Works { status, stop, out, cipher, pool, .. } = works;
         status.phase(Phase::Finishing);
-        let mut packed = Vec::new();
+        let mut packed;
         {
             let _span = trace::span("(pack index)");
             let mut plain = ByteWriter::new();
-            header.version = LATEST_VERSION;
+            (header.version, header.program) = (LATEST_VERSION, VERSION_NUMBER);
             #[cfg(test)]
             let index = tests::perhaps_wrong(index);
             index.serialize_groups(&mut plain, header.version);
-            let groups = pack_in_parts(plain.data(), pool)?;
-            packed.add_all(&(groups.len() as u32).to_le_bytes());
-            packed.add_all(&groups);
-            packed.add_all(&items);
-        }
-        if let Some(cipher) = &cipher {
-            let mut sealed = heap::filled(0, packed.len() + Cipher::OVERHEAD);
-            cipher.seal(&packed, INDEX_CONTEXT, &mut sealed)?;
-            packed = sealed;
+            packed = join_halves(&pack_in_parts(plain.data(), pool)?, &items, header.version);
         }
         header.index_at = position - out.start;
         header.index_size = packed.len() as u64;
+        if let Some(cipher) = &cipher {
+            header.index_size += Cipher::OVERHEAD as u64;
+            let mut sealed = heap::filled(0, packed.len() + Cipher::OVERHEAD);
+            cipher.seal(&packed, &index_context(&header), &mut sealed)?;
+            packed = sealed;
+        }
         header.index_check = hash_leaf(&packed, 0);
         out.put_early(position, &packed)?;
         out.put_early(out.start, &header.pack())?;
@@ -845,7 +850,9 @@ enum Looked {
 enum Packed {
     Zip,
     Gzip,
-    /// Pictures and documents.
+    /// Pictures packed with LZW: 24 times as many dots, if they move.
+    Gif,
+    /// Other pictures, and documents.
     Other,
 }
 impl Packed {
@@ -855,6 +862,7 @@ impl Packed {
             "zip" | "jar" | "apk" | "aar" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "epub" | "nupkg" | "vsix"
             | "whl" | "xpi" | "crx" | "msix" => Packed::Zip,
             "gz" | "tgz" | "crate" | "svgz" => Packed::Gzip,
+            "gif" => Packed::Gif,
             "png" | "pdf" => Packed::Other,
             _ => return None,
         })
@@ -862,7 +870,7 @@ impl Packed {
 }
 /// The quick levels leave what is packed as it is.
 fn opens_files(level: Level) -> bool {
-    matches!(level, Level::Balanced | Level::Maximum)
+    level >= Level::Balanced
 }
 /// How much of the files that are left comes into one group. The direct way takes a little that would be left over along, because that would take
 /// as long as much of it; the thorough one would need too much memory.
@@ -1129,7 +1137,7 @@ impl Reading<'_> {
             let bytes = RawBytes::new(raw.ptr(), size);
             let unfinished = lock(&works.unfinished).take();
             let lead = self.go_on(&parts[0], &there, unfinished.as_ref());
-            let found = opened::find(bytes, &there, lead, room, thrift, &hands)?;
+            let found = opened::find(bytes, &there, lead, room, thrift, &[], &hands)?;
             if !found.enough
                 && let Some(earlier) = &mut earlier
             {
@@ -1227,12 +1235,12 @@ impl Reading<'_> {
                 || Packed::by_name(&found.name).is_some())
     }
     /// How much of what is packed in so many bytes of files the usual level opens. `begins`: they are the first ones of the group. No limits for
-    /// the highest level.
+    /// the highest levels.
     fn thrift(&self, bytes: u64, begins: bool) -> Option<Thrift> {
         let of = |limit: &AtomicU64| limit.load(Ordering::Relaxed);
         let more = if begins && self.is_first { of(&PATIENCE.content) } else { 0 };
         let thrift = Thrift { content: more + bytes / of(&PATIENCE.share).max(1), ratio: of(&PATIENCE.ratio) };
-        (self.works.options.level != Level::Maximum).then_some(thrift)
+        (self.works.options.level < Level::Maximum).then_some(thrift)
     }
     fn hands<'x>(&'x self, check: &'x (dyn Fn() -> Res + Sync)) -> Hands<'x> {
         Hands { pool: self.works.pool, priority: self.priority, check }
@@ -1263,7 +1271,7 @@ impl Reading<'_> {
                         other => _ = other?,
                     }
                 }
-                match opened::find(bytes, &planned(parts), None, room, thrift, &hands) {
+                match opened::find(bytes, &planned(parts), None, room, thrift, &[], &hands) {
                     Err(Fault::DiskFailed) => return Ok(Looked::Nothing(None)),
                     Ok(found) if found.is_empty() => return Ok(Looked::Nothing(still)),
                     other => found = Some(other?),
@@ -1279,7 +1287,7 @@ impl Reading<'_> {
         let bytes = RawBytes::new(raw.ptr(), size);
         let found = match found {
             Some(x) if there == planned(parts) => x,
-            _ => opened::find(bytes, &there, None, room, thrift, &hands)?,
+            _ => opened::find(bytes, &there, None, room, thrift, &[], &hands)?,
         };
         let mut opened = Opened::default();
         opened.add(found.open(bytes, &there, behind_files(&mut raw, behind), &hands)?);
@@ -1443,6 +1451,7 @@ impl Reading<'_> {
                 gone = self.leave_out_known(raw, &parts, [&mut good, &mut expected], &mut pieces)?;
             }
             let Compared { mut copies, new, .. } = self.compare(raw, &parts, &good, &pieces, earlier)?;
+            copies.sort_unstable_by_key(|c| c.to);
             let most_here = if is_limited { most_coded } else { most_of_all };
             let left = most_here.saturating_sub(end + opened.size());
             let lead = self.go_on(&parts[0], &good, unfinished.as_ref());
@@ -1450,7 +1459,7 @@ impl Reading<'_> {
             let opens = opens_files(works.options.level)
                 && (works.older.is_none() || parts.iter().any(|p| self.is_worth_opening(p.source)));
             let found = match opens {
-                true => opened::find(raw, &good, lead, left, self.thrift(end - fill, fill == 0), &hands)?,
+                true => opened::find(raw, &good, lead, left, self.thrift(end - fill, fill == 0), &copies, &hands)?,
                 false => opened::Found::nothing(),
             };
             // what there is to code if all goes well
@@ -1632,10 +1641,13 @@ impl Reading<'_> {
             Files(core::ops::Range<usize>),
         }
         let mut tasks = Vec::new();
+        // The smaller they are, the sooner all threads come to an end together. But the knife begins anew with every slice.
+        let step = if knife.is_some() { SLICE } else { HASH_LEAF };
         let mut i = 0;
         while i < parts.len() {
             if parts[i].size > SLICE as u64 {
-                tasks.add_each(slices_of(&parts[i]).map(|(at, size)| Task::Slice { part: i, at, size }));
+                let slices = slices(parts[i].file_offset, parts[i].size, step);
+                tasks.add_each(slices.map(|(at, size)| Task::Slice { part: i, at, size }));
                 i += 1;
                 continue;
             }
@@ -1702,7 +1714,7 @@ impl Reading<'_> {
                 arrived(rest, place + got as u64);
             }
             if let Some(knife) = knife {
-                for (skip, n) in slices(p.file_offset + at, got as u64) {
+                for (skip, n) in slices(p.file_offset + at, got as u64, SLICE) {
                     knife.cut(unsafe { bytes.part((place + skip) as usize, n) }, place + skip, pieces);
                 }
             }
@@ -1753,12 +1765,12 @@ impl Reading<'_> {
 }
 /// Cuts a part of a big file, always at the same places in the file, wherever the group begins. Position and size.
 fn slices_of(p: &PartRef) -> impl Iterator<Item = (u64, usize)> + use<> {
-    slices(p.file_offset, p.size)
+    slices(p.file_offset, p.size, SLICE)
 }
-fn slices(first: u64, size: u64) -> impl Iterator<Item = (u64, usize)> {
+fn slices(first: u64, size: u64, step: usize) -> impl Iterator<Item = (u64, usize)> {
     let mut at = 0;
     core::iter::from_fn(move || {
-        let n = (SLICE as u64 - (first + at) % SLICE as u64).min(size - at);
+        let n = (step as u64 - (first + at) % step as u64).min(size - at);
         at += n;
         (n != 0).then_some((at - n, n as usize))
     })
@@ -1822,7 +1834,7 @@ impl Works<'_> {
         self.pool.each(packed.len(), Priority::Normal, |i| {
             let (s, kind) = packed[i];
             let size = s.found.size;
-            let mut content = size.saturating_mul(4);
+            let mut content = size.saturating_mul(if matches!(kind, Packed::Gif) { 24 } else { 4 });
             if size > 1 << 20
                 && let Ok(file) = s.found.open()
             {
@@ -1922,7 +1934,7 @@ impl Works<'_> {
         let mut sealed = None;
         if let Some(cipher) = &self.cipher {
             let mut out = Buffer::<u8>::with_size(payload.len() + Cipher::OVERHEAD);
-            cipher.seal(payload, cipher_context(f.start, block), &mut out)?;
+            cipher.seal(payload, &block_context(Vintage::Latest, f.start, block), &mut out)?;
             sealed = Some(out);
             at += (block * Cipher::OVERHEAD) as u64;
         }

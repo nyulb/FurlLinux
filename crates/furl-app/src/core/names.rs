@@ -72,25 +72,34 @@ pub fn compare_names(a: &str, b: &str) -> Ordering {
     // the same but for case or accents: any fixed order will do
     x.is_empty().cmp(&y.is_empty()).reverse().then_with(|| a.cmp(b))
 }
-/// Leading characters packed into one integer, so most comparisons in a big sort never touch the strings. Equal keys say
-/// nothing; different keys order the same way `compare_names()` does.
-pub fn name_key(name: &str) -> u64 {
-    let (mut key, mut left) = (0u64, 4);
-    for c in name.chars() {
-        if left == 0 {
-            break;
-        }
-        let folded = u32::from(fold(c));
-        // What follows a digit compares as a number, which a prefix cannot express, and some letters are too large. All of
-        // these sort alike here.
-        let vague = c.is_ascii_digit() || folded >= 0xffff;
-        key = key << 16 | u64::from(if c.is_ascii_digit() { u32::from('0') } else { folded.min(0xffff) });
-        left -= 1;
-        if vague {
+/// The beginning of a name in 16 bytes, so that hardly any comparison in a big sort touches the strings. Equal keys say nothing; different ones have the same order as `compare_names()`. Letters are
+/// there as in UTF-8, whose bytes sort like the characters. A number begins with a digit, as it sorts like one among letters; then come how many digits it has without zeros in front, and these.
+pub fn name_key(name: &str) -> u128 {
+    let (mut key, mut at) = ([0; 16], 0);
+    let mut has_room_after = |bytes: &[u8]| {
+        let n = bytes.len().min(key.len() - at);
+        key[at..at + n].copy_from_slice(&bytes[..n]);
+        at += n;
+        at < key.len()
+    };
+    let mut rest = name;
+    while let Some(c) = rest.chars().next() {
+        let goes_on = if c.is_ascii_digit() {
+            let digits;
+            (digits, rest) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len()));
+            let digits = digits.trim_start_matches('0').as_bytes();
+            let count = u8::try_from(digits.len()).unwrap_or(u8::MAX);
+            // so long ones are all alike here
+            has_room_after(&[b'0', count]) && count != u8::MAX && has_room_after(digits)
+        } else {
+            rest = &rest[c.len_utf8()..];
+            has_room_after(fold(c).encode_utf8(&mut [0; 4]).as_bytes())
+        };
+        if !goes_on {
             break;
         }
     }
-    if left == 4 { 0 } else { key << (16 * left) }
+    u128::from_be_bytes(key)
 }
 
 /// The name as it is safe to show. Invisible characters that turn the writing direction around can make "gpj.exe" read as
@@ -114,6 +123,7 @@ pub fn bare_name(file: &str) -> &str {
 pub fn folder_name(file: &str) -> String {
     // Windows takes dots and spaces off the end of a name without saying so.
     match bare_name(file).trim_end_matches(['.', ' ']) {
+        // Names on the disk are the same in every language.
         "" => "Archive".into(),
         name if name == file => format!("{name} files"),
         name => name.into(),
@@ -240,9 +250,18 @@ mod tests {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 8) as usize % n
         };
-        const LETTERS: [char; 12] = ['a', 'A', 'b', '0', '1', '2', '9', '_', 'é', '.', 'Z', 'z'];
-        let names: Vec<String> =
+        const LETTERS: [char; 14] = ['a', 'A', 'b', '0', '1', '2', '9', '_', 'é', '.', 'Z', 'z', '日', '\u{1F600}'];
+        let mut names: Vec<String> =
             (0..300).map(|_| (0..random(7)).map(|_| LETTERS[random(LETTERS.len())]).collect()).collect();
+        // the keys end somewhere in these, in a number or in a letter as well
+        for i in 0..200 {
+            let same = ["", "frame_", "ab日本語", "0000000000001", "a1b2c3", "éééééééz"][i % 6];
+            names.push(same.to_string() + &(0..random(14)).map(|_| LETTERS[random(8)]).collect::<String>());
+        }
+        names.extend([254, 255, 256, 300].map(|n| "7".repeat(n) + "x"));
+        names.extend([255, 300].map(|n| format!("x{}", "8".repeat(n))));
+        names.sort();
+        names.dedup();
         for a in &names {
             for b in &names {
                 let order = compare_names(a, b);

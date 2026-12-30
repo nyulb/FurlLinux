@@ -41,6 +41,9 @@ fn fault_of(why: Box<dyn Any + Send>) -> Fault {
 pub fn attempt<R>(f: impl FnOnce() -> Res<R>) -> Res<R> {
     #[cfg(feature = "testing")]
     let _inside = heap::testing::inside();
+    if !system::can_unwind() {
+        return Err(Fault::NoMemory);
+    }
     let before = STOP.get();
     let r = catch_unwind(AssertUnwindSafe(|| with_disk(f)));
     STOP.set(before);
@@ -176,6 +179,11 @@ enum Task {
 #[derive(Default)]
 struct Queues {
     tasks: [VecDeque<Task>; 4],
+    /// Threads that wait for a task.
+    idle: usize,
+    /// How many of them have to stay free for what is urgent, and who wants that.
+    kept: usize,
+    keepers: usize,
     stopping: bool,
 }
 #[derive(Default)]
@@ -190,11 +198,15 @@ impl Inner {
         POOL.set(Arc::as_ptr(&self));
         let mut queues = lock(&self.queues);
         loop {
-            let Some(task) = queues.tasks.iter_mut().rev().find_map(VecDeque::pop_front) else {
+            let least =
+                if queues.keepers != 0 && queues.idle < queues.kept { Priority::Urgent } else { Priority::Background };
+            let Some(task) = queues.tasks[least as usize..].iter_mut().rev().find_map(VecDeque::pop_front) else {
                 if queues.stopping {
                     break;
                 }
+                queues.idle += 1;
                 queues = wait(&self.wake, queues);
+                queues.idle -= 1;
                 continue;
             };
             drop(queues);
@@ -217,6 +229,15 @@ impl Inner {
     }
 }
 
+/// As long as this lives, an eighth of the threads does nothing but urgent tasks.
+pub struct SomeFree<'a>(&'a Inner);
+impl Drop for SomeFree<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.queues).keepers -= 1;
+        self.0.wake.notify_all();
+    }
+}
+
 pub struct Pool {
     inner: Arc<Inner>,
     workers: Vec<JoinHandle<()>>,
@@ -231,7 +252,14 @@ impl Pool {
             // that is what comes when there is no memory for a thread
             pool.workers.push(worker.map_err(|_| Fault::NoMemory)?);
         }
+        lock(&pool.inner.queues).kept = pool.size() / 8;
         Ok(pool)
+    }
+    /// For short steps that wait for each other while there are many long tasks: if these took all threads, every step would have to wait until one of them has
+    /// come to its end.
+    pub fn keep_some_free(&self) -> SomeFree<'_> {
+        lock(&self.inner.queues).keepers += 1;
+        SomeFree(&self.inner)
     }
     pub fn size(&self) -> usize {
         self.workers.len()
@@ -267,6 +295,18 @@ impl Pool {
             shared.run();
         }
         shared.finish()
+    }
+    /// The same, but the caller does something else first. These calls are in the queue before that begins.
+    pub fn each_while(
+        &self, n: usize, priority: Priority, body: impl Fn(usize) -> Res + Sync, meanwhile: impl FnOnce() -> Res,
+    ) -> Res {
+        let shared = Loop::new(n, &body);
+        self.submit_all(priority, n.min(self.size()), || Task::Loop(shared.clone()));
+        let other = attempt(meanwhile);
+        if self.on_worker() {
+            shared.run();
+        }
+        shared.finish().and(other)
     }
     /// The same for the elements of a slice.
     pub fn each_of<T: Send>(
@@ -347,6 +387,80 @@ mod tests {
         })
         .unwrap();
         assert_eq!(sum.into_inner(), 190 * 190);
+    }
+
+    /// The caller is not kept waiting, all calls are done in the end, and whatever goes wrong comes back, from here and from there.
+    #[test]
+    fn something_else_meanwhile() {
+        let pool = Pool::new(3).unwrap();
+        for inside in [false, true] {
+            let (count, seen) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let one = |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            };
+            let all = |_| {
+                pool.each_while(100, Priority::Normal, one, || {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    pool.each(10, Priority::Urgent, one)
+                })
+            };
+            if inside {
+                pool.each(5, Priority::Normal, all).unwrap()
+            } else {
+                all(0).unwrap()
+            }
+            let times = if inside { 5 } else { 1 };
+            assert_eq!((count.into_inner(), seen.into_inner()), (110 * times, times));
+        }
+        let fails = |_| Err(Fault::Damaged);
+        assert!(matches!(pool.each_while(9, Priority::High, fails, || Ok(())), Err(Fault::Damaged)));
+        assert!(matches!(pool.each_while(9, Priority::High, |_| Ok(()), || Err(Fault::Damaged)), Err(Fault::Damaged)));
+        assert!(matches!(pool.each_while(0, Priority::High, fails, || memory::no_memory()), Err(Fault::NoMemory)));
+        assert!(pool.each_while(0, Priority::High, fails, || Ok(())).is_ok());
+    }
+
+    /// Long tasks leave some threads to what is urgent, as long as somebody wants that, and get them all afterwards.
+    #[test]
+    fn some_stay_free() {
+        const THREADS: usize = 16;
+        let pool = Pool::new(THREADS as u32).unwrap();
+        let (at_once, most, go) =
+            (AtomicUsize::new(0), AtomicUsize::new(0), core::sync::atomic::AtomicBool::new(false));
+        let long = |_| {
+            most.fetch_max(at_once.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            while !go.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            at_once.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let begun = |n: usize| {
+            let since = std::time::Instant::now();
+            while at_once.load(Ordering::SeqCst) < n {
+                assert!(since.elapsed().as_secs() < 60, "only {} of {n} have begun", at_once.load(Ordering::SeqCst));
+                std::thread::yield_now();
+            }
+        };
+        for keepers in 0..3 {
+            most.store(0, Ordering::SeqCst);
+            go.store(false, Ordering::SeqCst);
+            let mut free: Vec<SomeFree> = (0..keepers).map(|_| pool.keep_some_free()).collect();
+            let some = THREADS - THREADS / 8;
+            pool.each_while(3 * THREADS, Priority::High, long, || {
+                if keepers != 0 {
+                    begun(some);
+                    // this would never come to its end if long tasks had taken all threads
+                    pool.each(40, Priority::Urgent, |_| Ok(()))?;
+                    assert_eq!(most.load(Ordering::SeqCst), some, "{keepers} keepers");
+                    free.clear();
+                }
+                begun(THREADS);
+                go.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 
     #[test]

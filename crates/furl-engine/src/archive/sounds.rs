@@ -3,21 +3,21 @@
 use core::ops::Range;
 
 use super::group::{FilePart, Job, RawBytes};
-use super::index::LiveMap;
+use super::index::{LiveMap, Remake};
 use super::photos::{Photo, candidates};
 use crate::base::heap::{self, Roomy};
 use crate::base::pool::Priority;
 use crate::base::{Res, trace};
 use crate::codec::samples::{MAX_CHANNELS, Shape};
 
-/// Samples that lie in one piece in the group, in live bytes.
+/// Samples that lie in one piece in the group, in live bytes: sounds, or the dots of pictures.
 #[derive(Clone, Copy, Debug)]
-pub struct Sound {
+pub struct Known {
     pub offset: u64,
     pub size: u64,
     shape: Shape,
 }
-impl Sound {
+impl Known {
     pub fn end(&self) -> u64 {
         self.offset + self.size
     }
@@ -102,9 +102,41 @@ fn of(b: &[u8]) -> Option<(Shape, Range<usize>)> {
     (good && data.len() >= LEAST).then_some((shape, data))
 }
 
+/// Adds what is left of some samples when copies have been taken out of them.
+fn add(shape: Shape, all: Range<u64>, least: u64, live: &LiveMap, out: &mut Vec<Known>) {
+    let mut at = all.start;
+    while let Some((offset, from, size)) = live.stretch_from(at).filter(|x| x.1 < all.end) {
+        let size = size.min(all.end - from);
+        if size >= least {
+            out.add(Known { offset, size, shape: shape.moved((from - all.start) as usize) });
+        }
+        at = from + size;
+    }
+}
+/// Pictures with less share pieces with others.
+pub const LEAST_DOTS: u64 = 8 << 10;
+/// The dots of all pictures whose lines have been undone, unless they are small.
+pub fn dots(remakes: &[Remake], live: &LiveMap) -> Vec<Known> {
+    let mut out = Vec::new();
+    let mut last = 0;
+    for p in remakes.iter().filter_map(|x| x.picture).filter(|p| p.lines.shape().valid()) {
+        if core::mem::replace(&mut last, p.at) != p.at {
+            add(p.lines.shape(), p.at + p.lines.count as u64..p.end(), LEAST_DOTS, live, &mut out);
+        }
+    }
+    out
+}
+
+/// What looks like a sound within a picture is none.
+pub fn leave_to_pictures(sounds: &mut Vec<Known>, pictures: &[Known]) {
+    sounds.retain(|s| {
+        pictures.get(pictures.partition_point(|p| p.end() <= s.offset)).is_none_or(|p| p.offset >= s.end())
+    });
+}
+
 /// Whoever records without knowing how long it is going to take writes a head that says for ever. Such a sound ends where the first photo begins: that has a lane of its own, and
 /// nothing can be in two of them.
-pub fn end_at_photos(sounds: &mut Vec<Sound>, photos: &[Photo], live: &LiveMap) {
+pub fn end_at_photos(sounds: &mut Vec<Known>, photos: &[Photo], live: &LiveMap) {
     for s in sounds.iter_mut() {
         let next = photos.partition_point(|x| live.live_at(x.at) + x.size <= s.offset);
         if let Some(x) = photos.get(next) {
@@ -118,7 +150,7 @@ pub fn end_at_photos(sounds: &mut Vec<Sound>, photos: &[Photo], live: &LiveMap) 
 /// have inside. `everywhere`: not only at the beginning of all these.
 pub fn find(
     raw: RawBytes, files: &[FilePart], members: &[Range<u64>], live: &LiveMap, everywhere: bool, job: &Job,
-) -> Res<Vec<Sound>> {
+) -> Res<Vec<Known>> {
     let _span = trace::span("(find sounds)");
     // everybody who calls this holds the owner of the group
     let file = |f: &FilePart| unsafe { raw.part(f.offset as usize, f.size as usize) };
@@ -149,26 +181,18 @@ pub fn find(
             places.add_each(own.map(|m| (i, (m.start - f.offset) as usize)));
         }
     }
-    let mut out: Vec<Sound> = Vec::new();
+    let mut out: Vec<Known> = Vec::new();
     let mut done = 0;
     for (i, at) in places {
         let Some((shape, data)) = of(&file(&files[i])[at..]) else { continue };
-        let mut raw = files[i].offset + (at + data.start) as u64;
+        let raw = files[i].offset + (at + data.start) as u64;
         let end = files[i].offset + (at + data.end) as u64;
         // what a sound has inside is no sound
         if raw < done {
             continue;
         }
         done = end;
-        let first = raw;
-        // copies may have been taken out of it
-        while let Some((offset, from, size)) = live.stretch_from(raw).filter(|x| x.1 < end) {
-            let size = size.min(end - from);
-            if size >= LEAST as u64 {
-                out.add(Sound { offset, size, shape: shape.moved((from - first) as usize) });
-            }
-            raw = from + size;
-        }
+        add(shape, raw..end, LEAST as u64, live, &mut out);
     }
     Ok(out)
 }
@@ -193,6 +217,17 @@ mod tests {
         let own =
             [b"WAVE".to_vec(), chunk(b"fmt ", &[&head, more].concat(), false), chunk(b"data", &vec![7; data], false)];
         chunk(b"RIFF", &own.concat(), false)
+    }
+    #[test]
+    fn what_a_picture_has_inside() {
+        let some = |places: &[(u64, u64)]| -> Vec<Known> {
+            places.iter().map(|&(offset, size)| Known { offset, size, shape: Shape::default() }).collect()
+        };
+        let mut sounds = some(&[(0, 100), (100, 50), (150, 50), (250, 50), (380, 30), (500, 9)]);
+        leave_to_pictures(&mut sounds, &some(&[(100, 100), (200, 50), (400, 100)]));
+        assert_eq!(sounds.iter().map(|x| x.offset).collect::<Vec<_>>(), [0, 250, 500]);
+        leave_to_pictures(&mut sounds, &[]);
+        assert_eq!(sounds.len(), 3);
     }
     #[test]
     fn heads() {

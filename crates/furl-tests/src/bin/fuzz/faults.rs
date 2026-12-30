@@ -10,6 +10,8 @@ use crate::system;
 /// Calls into the system since `begin()`, and the one that fails.
 static COUNT: AtomicI64 = AtomicI64::new(0);
 static FAILS_AT: AtomicI64 = AtomicI64::new(-1);
+/// Whether the next one fails as well.
+static TWICE: AtomicBool = AtomicBool::new(false);
 static FAILED: Mutex<&str> = Mutex::new("");
 /// Pages of the mappings since then, one behind the other, and the bad one.
 static PAGES: AtomicI64 = AtomicI64::new(0);
@@ -21,12 +23,15 @@ static ACCESS: AtomicU32 = AtomicU32::new(system::READ);
 pub enum Fault {
     None,
     Call(i64),
+    /// This one and the next: what is tried again fails again.
+    Twice(i64),
     Page(i64),
 }
 pub fn begin(access: u32, fault: Fault) {
+    TWICE.store(matches!(fault, Fault::Twice(_)), Relaxed);
     let (call, page) = match fault {
         Fault::None => (-1, -1),
-        Fault::Call(n) => (n, -1),
+        Fault::Call(n) | Fault::Twice(n) => (n, -1),
         Fault::Page(n) => (-1, n),
     };
     *FAILED.lock().unwrap() = "";
@@ -53,12 +58,84 @@ pub fn end() -> Seen {
         failed: *FAILED.lock().unwrap(),
     }
 }
+/// Every call of this function fails, until somebody says "".
+static NEVER_WORKS: Mutex<&str> = Mutex::new("");
+pub fn never_works(name: &'static str) {
+    *NEVER_WORKS.lock().unwrap() = name;
+}
 pub fn hit(name: &'static str) -> bool {
-    if COUNT.fetch_add(1, Relaxed) != FAILS_AT.load(Relaxed) {
+    let (n, at) = (COUNT.fetch_add(1, Relaxed), FAILS_AT.load(Relaxed));
+    let fails = n == at || (at >= 0 && n == at + 1 && TWICE.load(Relaxed));
+    if !fails && *NEVER_WORKS.lock().unwrap() != name {
         return false;
     }
     *FAILED.lock().unwrap() = name;
     true
+}
+
+/// Calls that need room on the disk since `fill()`, and the one from which on there is none.
+static GROWN: AtomicI64 = AtomicI64::new(0);
+static FULL_FROM: AtomicI64 = AtomicI64::new(i64::MAX);
+pub fn fill(from: Option<i64>) {
+    GROWN.store(0, Relaxed);
+    FULL_FROM.store(from.unwrap_or(i64::MAX), Relaxed);
+}
+pub fn grown() -> i64 {
+    GROWN.load(Relaxed)
+}
+/// For whoever needs room.
+pub fn is_full() -> bool {
+    GROWN.fetch_add(1, Relaxed) >= FULL_FROM.load(Relaxed)
+}
+
+/// Whether calls do only a part of what they are asked to, and the one that writes nothing at all.
+static HALVES: AtomicBool = AtomicBool::new(false);
+static NOTHING_AT: AtomicI64 = AtomicI64::new(-1);
+static TURN: AtomicU32 = AtomicU32::new(0);
+static SHORTER: AtomicI64 = AtomicI64::new(0);
+static WRITTEN: AtomicI64 = AtomicI64::new(0);
+pub struct Halves {
+    pub shorter: i64,
+    /// How many calls there were that write.
+    pub written: i64,
+}
+/// Returns what has been since the last time.
+pub fn by_halves(on: bool, nothing_at: Option<i64>) -> Halves {
+    HALVES.store(on, Relaxed);
+    NOTHING_AT.store(nothing_at.unwrap_or(-1), Relaxed);
+    Halves { shorter: SHORTER.swap(0, Relaxed), written: WRITTEN.swap(0, Relaxed) }
+}
+/// Any number, another one each time.
+fn turn() -> usize {
+    (TURN.fetch_add(1, Relaxed).wrapping_mul(0x9e37_79b1) >> 16) as usize
+}
+/// How many of so many bytes a call is to read or write.
+pub fn part_of(n: usize, writes: bool) -> usize {
+    if writes && WRITTEN.fetch_add(1, Relaxed) == NOTHING_AT.load(Relaxed) {
+        return 0;
+    }
+    if !HALVES.load(Relaxed) || n < 2 {
+        return n;
+    }
+    let part = [n, 1, n / 2, n - 1, n.min(4097)][turn() % 5];
+    SHORTER.fetch_add(i64::from(part != n), Relaxed);
+    part
+}
+/// Whether a signal comes in between.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn is_interrupted() -> bool {
+    HALVES.load(Relaxed) && turn() % 4 == 0
+}
+/// The argument with number k, which says how many bytes, if that is another number now.
+pub unsafe fn as_many<T: Copy>(k: usize, x: T, n: Option<usize>) -> T {
+    match n {
+        Some(n) if k == 2 && size_of::<T>() == 4 => std::mem::transmute_copy(&(n as u32)),
+        Some(n) if k == 2 => {
+            assert!(size_of::<T>() == 8);
+            std::mem::transmute_copy(&(n as u64))
+        }
+        _ => x,
+    }
 }
 
 /// What has been done to a file, in this order. Before a flush the system does it in any order, or not at all if the power fails.

@@ -26,7 +26,7 @@ impl Answer {
         if !self.error.is_empty() {
             return Some(self.error.clone());
         }
-        (!self.good()).then(|| format!("GitHub does not answer (error {}).", self.status))
+        (!self.good()).then(|| t!("GitHub does not answer (error {}).", self.status))
     }
 }
 
@@ -49,7 +49,7 @@ pub fn get(web: &dyn Web, url: &str, most: usize) -> Answer {
         !too_much
     });
     if too_much {
-        answer.error = "The server sent something unexpected.".into();
+        answer.error = t!("The server sent something unexpected.").into();
     }
     answer.body = body;
     answer
@@ -66,13 +66,13 @@ impl Drop for Handle {
 fn describe(e: &Error) -> String {
     // the lower half of what Windows makes of an error of its own
     match e.code().0 as u32 & 0xffff {
-        ERROR_WINHTTP_TIMEOUT => "The server did not answer in time.".into(),
+        ERROR_WINHTTP_TIMEOUT => t!("The server did not answer in time.").into(),
         ERROR_WINHTTP_NAME_NOT_RESOLVED | ERROR_WINHTTP_CANNOT_CONNECT => {
-            "GitHub cannot be reached. Check the internet connection.".into()
+            t!("GitHub cannot be reached. Check the internet connection.").into()
         }
-        ERROR_WINHTTP_CONNECTION_ERROR => "The connection was interrupted.".into(),
-        ERROR_WINHTTP_SECURE_FAILURE => "There is no secure connection to the server.".into(),
-        code => format!("The network does not work (error {code})."),
+        ERROR_WINHTTP_CONNECTION_ERROR => t!("The connection was interrupted.").into(),
+        ERROR_WINHTTP_SECURE_FAILURE => t!("There is no secure connection to the server.").into(),
+        code => t!("The network does not work (error {}).", code),
     }
 }
 const STOPPED: &str = "The download was stopped.";

@@ -1,9 +1,9 @@
-# Builds Furl and puts what people get into dist\: the folder Furl-<version>, the same as Furl-<version>.zip, the installer
-# Furl-Setup.exe (that needs Inno Setup 6), and the command line tool for Linux, furl-<version>-linux-x64.tar.gz (that needs the Bash of
+# Builds Furl and puts what people get into dist\: the folder Furl-<version>, the same as Furl-<version>.zip (but for what only the installer can use), the installer
+# Furl-Setup.exe (that needs Inno Setup 6), and the command line tool for Linux, furl-<version>-linux-x64.tar.gz and -arm64.tar.gz (that needs the Bash of
 # Git for Windows, see build-linux.sh). Run from PowerShell 7. release.ps1 calls this, signs the result and publishes it.
 #
 #   .\build.ps1                 everything
-#   .\build.ps1 -ProgramsOnly   only target\release\FurlApp.exe, furl.exe and Furl.sfx
+#   .\build.ps1 -ProgramsOnly   only target\release\FurlApp.exe, furl.exe, Furl.sfx and FurlMenu.dll
 #
 # The version stands in Cargo.toml, under [workspace.package].
 param([switch]$ProgramsOnly)
@@ -26,10 +26,10 @@ $version = $matches[1]
 # nobody's business.
 $hide = "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$HOME=~', '--remap-path-prefix=$root=.']"
 # Furl.sfx, which self-extracting archives begin with, is the app once more, with next to nothing in it: see crates\furl-app\src\extractor.rs.
-# It is made at the same time, in a folder of its own.
+# It is made at the same time, in a folder of its own, and so is FurlMenu.dll for the right-click menu of Windows 11, which has to be small as well.
 $builds = @(
     , @('build', '--release', '--locked', '--config', $hide, '-p', 'furl-app', '-p', 'furl-cli')
-    , @('build', '--profile', 'small', '--locked', '--config', $hide, '-p', 'furl-app', '--features', 'extractor', '--target-dir', 'target\extractor')
+    , @('build', '--profile', 'small', '--locked', '--config', $hide, '-p', 'furl-app', '--features', 'furl-app/extractor', '-p', 'furl-menu', '--target-dir', 'target\extractor')
 )
 $codes = $builds | ForEach-Object -Parallel {
     Set-Location $using:root
@@ -39,8 +39,10 @@ $codes = $builds | ForEach-Object -Parallel {
 }
 if (@($codes | Where-Object { $_ -ne 0 }).Count -or @($codes).Count -ne 2) { throw 'The programs do not compile.' }
 Copy-Item "$root\target\extractor\small\FurlApp.exe" "$root\target\release\Furl.sfx" -Force
+Copy-Item "$root\target\extractor\small\FurlMenu.dll" "$root\target\release" -Force
 $programs = 'FurlApp.exe', 'furl.exe', 'Furl.sfx' | ForEach-Object { Join-Path $root "target\release\$_" }
-foreach ($program in $programs) {
+$library = Join-Path $root 'target\release\FurlMenu.dll'
+foreach ($program in $programs + $library) {
     $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($program))
     # They must start on a clean Windows, where there is no runtime of Visual C++.
     if ($text -match '(?i)vcruntime\d+\.dll|api-ms-win-crt-') {
@@ -98,6 +100,9 @@ archives. See "7-Zip License.txt".
 "@
 [IO.File]::WriteAllText("$folder\Read me.txt", ($readme -replace "`r?`n", "`r`n") + "`r`n")
 [IO.Compression.ZipFile]::CreateFromDirectory($folder, $archive, [IO.Compression.CompressionLevel]::SmallestSize, $true)
+# Only an administrator can add these to Windows, for everybody. A copy that somebody has unpacked is for that person alone.
+Copy-Item $library $folder
+& "$root\installer\package\pack.ps1" "$folder\Furl.msix"
 
 $iscc = Get-ChildItem "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" -ErrorAction SilentlyContinue |
     Select-Object -First 1
@@ -110,8 +115,9 @@ $bash = Get-ChildItem "$env:ProgramFiles\Git\bin\bash.exe", "$env:LOCALAPPDATA\P
     Select-Object -First 1
 if ($bash) {
     Run $bash.FullName "$($root -replace '\\', '/')/build-linux.sh"
+    Run $bash.FullName "$($root -replace '\\', '/')/build-linux.sh" --arm64
 } else {
     Write-Warning 'Git for Windows is not there, so there is no package for Linux.'
 }
-Get-Item $archive, $setup, "$dist\furl-$version-linux-x64.tar.gz" -ErrorAction SilentlyContinue | ForEach-Object { '{0,12:N0}  {1}' -f $_.Length, $_.Name }
+Get-Item $archive, $setup, "$dist\furl-$version-linux-x64.tar.gz", "$dist\furl-$version-linux-arm64.tar.gz" -ErrorAction SilentlyContinue | ForEach-Object { '{0,12:N0}  {1}' -f $_.Length, $_.Name }
 Get-ChildItem $folder | ForEach-Object { '{0,12:N0}    {1}' -f $_.Length, $_.Name }

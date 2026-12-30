@@ -2,7 +2,7 @@
 
     python bench/when_quiet.py UNTIL FURL.exe [SET...]        UNTIL: 18:30, after that it no longer waits; without sets: those of the chart and docs/BENCHMARKS.md
 
-Numbers go to docs/benchmarks.json; python bench/chart.py makes the chart and the tables of them. Every set holds the lock of tools/benchlock.py for itself, so that others get
+Numbers go to docs/benchmarks.json; python bench/evidence.py makes graphs and tables of them. Every set holds the lock of tools/benchlock.py for itself, so that others get
 their turn in between.
 """
 import ctypes, datetime, os, subprocess, sys, time

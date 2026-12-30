@@ -4,8 +4,11 @@
 
 .DESCRIPTION
     For test.ps1. The key takes the place of HKEY_CLASSES_ROOT, but only within this process, so nobody else gets to see it.
+
+    With -Library, that is FurlMenu.dll, also what it has for the menu of Windows 11, after a line "Windows 11". It is asked as Explorer does it, but nothing has to be
+    registered for that.
 #>
-param([string]$Key, [string[]]$Files)
+param([string]$Key, [string[]]$Files, [string]$Library)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -25,7 +28,25 @@ public interface IContextMenu2 {
     void InvokeCommand(); void GetCommandString();
     void HandleMenuMsg(uint message, IntPtr w, IntPtr l);
 }
+[ComImport, Guid("00000001-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IClassFactory { void CreateInstance(IntPtr outer, ref Guid id, [MarshalAs(UnmanagedType.IUnknown)] out object made); }
+[ComImport, Guid("B63EA76D-1F85-456F-A19C-48159EFA858B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IShellItemArray { }
+[ComImport, Guid("A08CE4D0-FA25-44AB-B57C-C7B1C323E0B9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IExplorerCommand {
+    void GetTitle(IShellItemArray items, [MarshalAs(UnmanagedType.LPWStr)] out string title);
+    void GetIcon(); void GetToolTip(); void GetCanonicalName();
+    void GetState(IShellItemArray items, [MarshalAs(UnmanagedType.Bool)] bool mayTakeLong, out uint state);
+    void Invoke(); void GetFlags();
+    void EnumSubCommands(out IEnumExplorerCommand commands);
+}
+[ComImport, Guid("A88826F8-186F-4987-AADE-EA0CEF8FBFE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IEnumExplorerCommand { [PreserveSig] int Next(uint count, out IExplorerCommand command, out uint got); }
 public static class Explorer {
+    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibraryW(string file);
+    [DllImport("kernel32", CharSet = CharSet.Ansi, SetLastError = true)] static extern IntPtr GetProcAddress(IntPtr library, string name);
+    delegate int GetClassObject(ref Guid type, ref Guid id, [MarshalAs(UnmanagedType.IUnknown)] out object factory);
+    [DllImport("shell32", PreserveSig = false)] static extern void SHCreateShellItemArrayFromIDLists(uint count, IntPtr[] items, out IShellItemArray array);
     [DllImport("advapi32")] static extern int RegOverridePredefKey(IntPtr key, IntPtr by);
     [DllImport("shell32", CharSet = CharSet.Unicode, PreserveSig = false)] static extern void SHParseDisplayName(string name, IntPtr context, out IntPtr item, uint ask, out uint told);
     [DllImport("shell32", PreserveSig = false)] static extern void SHBindToParent(IntPtr item, ref Guid id, out IShellFolder folder, out IntPtr last);
@@ -45,16 +66,41 @@ public static class Explorer {
             List(from, below, margin + "    ", lines);
         }
     }
-    public static List<string> Menu(IntPtr classes, string[] files) {
+    static void ListNew(string library, IShellItemArray items, List<string> lines) {
+        IntPtr loaded = LoadLibraryW(library);
+        if (loaded == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        var ask = Marshal.GetDelegateForFunctionPointer<GetClassObject>(GetProcAddress(loaded, "DllGetClassObject"));
+        Guid type = Guid.Empty, factoryId = typeof(IClassFactory).GUID, commandId = typeof(IExplorerCommand).GUID;
+        object factory, made;
+        Marshal.ThrowExceptionForHR(ask(ref type, ref factoryId, out factory));
+        ((IClassFactory)factory).CreateInstance(IntPtr.Zero, ref commandId, out made);
+        var menu = (IExplorerCommand)made;
+        uint state, got;
+        menu.GetState(items, true, out state);
+        if ((state & 2) != 0) return; // ECS_HIDDEN
+        string title;
+        menu.GetTitle(items, out title);
+        lines.Add(title);
+        IEnumExplorerCommand below;
+        menu.EnumSubCommands(out below);
+        for (IExplorerCommand command; below.Next(1, out command, out got) == 0 && got == 1;) {
+            command.GetTitle(items, out title);
+            lines.Add("    " + title);
+        }
+    }
+    public static List<string> Menu(IntPtr classes, string[] files, string library) {
         Guid folderId = typeof(IShellFolder).GUID, menuId = new Guid("000214E4-0000-0000-C000-000000000046");
         IShellFolder folder = null;
-        var items = new List<IntPtr>();
+        List<IntPtr> items = new List<IntPtr>(), whole = new List<IntPtr>();
         foreach (string file in files) {
             IntPtr item, last; uint told;
             SHParseDisplayName(file, IntPtr.Zero, out item, 0, out told);
             SHBindToParent(item, ref folderId, out folder, out last);
             items.Add(last);
+            whole.Add(item);
         }
+        IShellItemArray array;
+        SHCreateShellItemArrayFromIDLists((uint)whole.Count, whole.ToArray(), out array);
         int error = RegOverridePredefKey((IntPtr)unchecked((int)0x80000000), classes);
         if (error != 0) throw new System.ComponentModel.Win32Exception(error);
         object made;
@@ -63,9 +109,13 @@ public static class Explorer {
         ((IContextMenu2)made).QueryContextMenu(menu, 0, 1, 0x7fff, 0);
         var lines = new List<string>();
         List((IContextMenu2)made, menu, "", lines);
+        if (!string.IsNullOrEmpty(library)) {
+            lines.Add("Windows 11");
+            ListNew(library, array, lines);
+        }
         return lines;
     }
 }
 '@
 $classes = (Get-Item -LiteralPath $Key).Handle
-[Explorer]::Menu($classes.DangerousGetHandle(), $Files)
+[Explorer]::Menu($classes.DangerousGetHandle(), $Files, $Library)

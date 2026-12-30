@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::Receiver;
-use super::catalog::{Belongs, Catalog, Handover, Outcome, Parcel, SMALL, name_without_ending, share_out};
+use super::catalog::{Belongs, Catalog, Handover, Outcome, Parcel, SMALL, may_lack, name_without_ending, share_out};
+use super::pack::can_make;
 use super::reader::{Manner, Reader, tidy_name};
 use super::volumes::Volumes;
 use crate::archive::contents::{Contents, Kind, Listing, Request};
@@ -45,9 +46,11 @@ fn link_error() -> Error {
     Error::new(Errc::Unsupported, "Links and devices are not extracted.", "")
 }
 
-/// `no_directory`: it may be a ZIP file whose directory cannot be used.
-pub fn open(path: &Path, password: &str, stop: &StopToken, no_directory: bool) -> Res<Contents<LibraryArchive>> {
-    let mut manner = Manner::default();
+/// `no_directory`: it may be a ZIP file whose directory cannot be used. `another`: the one that is there belongs to something inside of it.
+pub fn open(
+    path: &Path, password: &str, stop: &StopToken, no_directory: bool, another: bool,
+) -> Res<Contents<LibraryArchive>> {
+    let mut manner = Manner { no_directory: another, ..Default::default() };
     let held = File::open(path).ok();
     loop {
         match read_list(path, password, stop, no_directory, manner)? {
@@ -168,11 +171,24 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
     }
     a.begins.add(r.begin());
     let corrupt = || Some(Error::new(Errc::Corrupt, "", path));
+    // Some leave out the zeros at the end of a TAR archive. But if this is the first of several parts, and it ends with a whole file, the others are missing.
+    if is_tar(r.format()) && !r.is_packed() && a.damage.is_none() {
+        let file = Volumes::open(path)?;
+        if file.is_alone(path) && r.begin() >= file.size() {
+            a.damage = corrupt();
+        }
+    }
     if r.is_damaged() && a.damage.is_none() {
         a.damage = corrupt();
     }
-    // Something packed that is empty or full of zeros looks like a TAR archive with nothing in it.
-    if a.catalog.belongs.is_empty() && r.is_packed() && !format_of(path).is_some_and(is_tar) {
+    // Zeros look like a TAR archive with nothing in it.
+    let is_called_tar = format_of(path).is_some_and(is_tar);
+    if a.catalog.belongs.is_empty() && !r.is_packed() && is_tar(r.format()) && !is_called_tar {
+        // Something else has lost its beginning. Nobody may hear that all of it is in order.
+        return Err(Error::new(Errc::NotAnArchive, "", path).into());
+    }
+    // So does something packed that is empty or full of them.
+    if a.catalog.belongs.is_empty() && r.is_packed() && !is_called_tar {
         if !manner.one_file {
             return Ok(Err(Manner { one_file: true, ..manner }));
         }
@@ -184,8 +200,8 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
     info.has_checksums = r.has_checksums();
     // TAR archives are copied as they are. Of 7z only files and folders are. A ZIP file that comes here has peculiarities,
     // see `ZipDirectory::read()`.
-    info.can_change =
-        is_tar(info.format) || (info.format == Format::SevenZip && a.links.is_empty() && a.twins.is_empty());
+    info.can_change = is_tar(info.format) && can_make(info.format).is_ok()
+        || (info.format == Format::SevenZip && a.links.is_empty() && a.twins.is_empty());
     if no_directory && info.format == Format::Zip && !r.is_packed() && a.damage.is_none() {
         a.damage = corrupt();
     }
@@ -462,6 +478,9 @@ fn tar_size(field: [u8; 12]) -> u64 {
 }
 
 impl Kind for LibraryArchive {
+    fn may_lack(&self) -> Option<Error> {
+        may_lack(&self.damage)
+    }
     fn sizes_are_certain(&self) -> bool {
         false
     }

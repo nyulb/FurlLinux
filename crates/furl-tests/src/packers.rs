@@ -3,8 +3,8 @@ use furl_engine::archive::other::crc32;
 use furl_engine::codec::replay::codes::*;
 use furl_engine::codec::replay::foresight::*;
 
-use crate::Rng;
 use crate::handmade::{join, number};
+use crate::{Content, Kind, Rng};
 
 #[derive(Clone, Debug)]
 pub struct Packer {
@@ -18,11 +18,13 @@ pub struct Packer {
     pub surprise: Option<usize>,
     /// Makes codes in its own way.
     pub odd_codes: bool,
+    /// One of so many matches ends before it has to, as with those who look for the shortest way.
+    pub cuts: Option<usize>,
 }
 impl Packer {
     /// Everything as foretold.
     pub fn usual(manner: usize) -> Self {
-        Self { manner, block: 16_383, kinds: &[2], surprise: None, odd_codes: false }
+        Self { manner, block: 16_383, kinds: &[2], surprise: None, odd_codes: false, cuts: None }
     }
     pub fn any(rng: &mut Rng) -> Self {
         let mut p = Self::usual(rng.below(MANNERS.len()));
@@ -61,9 +63,13 @@ impl Packer {
                 let (mut list, mut often) = (Vec::new(), Often::default());
                 while at < stop && list.len() < self.block {
                     let mut token = foresight.guess(at);
-                    let is_odd = self.surprise.is_some_and(|n| rng.one_in(n));
+                    let mut is_odd = self.surprise.is_some_and(|n| rng.one_in(n));
                     if is_odd {
                         token = surprise(&bytes[..stop], at, rng);
+                    }
+                    if token.length > 3 && self.cuts.is_some_and(|n| rng.one_in(n)) {
+                        token.length = 3 + rng.below(usize::from(token.length) - 3) as u16;
+                        is_odd = true;
                     }
                     foresight.settle(at, token, !is_odd);
                     often.count(token, bytes[at]);
@@ -148,29 +154,120 @@ impl Wrap {
             }
             Wrap::Gzip => join(&[b"\x1f\x8b\x08\x08\0\0\0\0\0\x0bname\0", stream, &sum, &size]),
             Wrap::Zlib => join(&[b"\x78\x9c", stream, &sum]),
-            Wrap::Png => {
-                let all = join(&[b"\x78\x5e", stream, &sum]);
-                // as they are usually cut, and small ones into very small slices now and then
-                let slice = match rng.below(4) {
-                    0 if all.len() < 20_000 => 1 + rng.size(2000),
-                    0 | 1 => all.len(),
-                    2 => 8192,
-                    _ => 65536,
-                };
-                let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-                // a single line of grey dots
-                let mut head = (bytes.len().max(1) as u32 - 1).to_be_bytes().to_vec();
-                head.extend([0, 0, 0, 1, 8, 0, 0, 0, 0]);
-                for (name, data) in core::iter::once((b"IHDR", &head[..]))
-                    .chain(all.chunks(slice).map(|x| (b"IDAT", x)))
-                    .chain([(b"IEND", &[][..])])
-                {
-                    out.extend((data.len() as u32).to_be_bytes());
-                    out.extend(join(&[name, data]));
-                    out.extend(crc32(crc32(0, name), data).to_be_bytes());
-                }
-                out
-            }
+            // a single line of grey dots
+            Wrap::Png => Self::png((bytes.len().max(1) as u32 - 1, 1, 8, 0), stream, bytes, rng),
         }
+    }
+    /// `size`: width and height, bits of a value, and what kind of colours it has.
+    fn png((width, height, depth, colours): (u32, u32, u8, u8), stream: &[u8], bytes: &[u8], rng: &mut Rng) -> Vec<u8> {
+        let all = join(&[b"\x78\x5e", stream, &number(crc32(0, bytes).into(), 4)]);
+        // as they are usually cut, and small ones into very small slices now and then
+        let slice = match rng.below(4) {
+            0 if all.len() < 20_000 => 1 + rng.size(2000),
+            0 | 1 => all.len(),
+            2 => 8192,
+            _ => 65536,
+        };
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let head = join(&[&width.to_be_bytes(), &height.to_be_bytes(), &[depth, colours, 0, 0, 0]]);
+        for (name, data) in core::iter::once((b"IHDR", &head[..]))
+            .chain(all.chunks(slice).map(|x| (b"IDAT", x)))
+            .chain([(b"IEND", &[][..])])
+        {
+            out.extend((data.len() as u32).to_be_bytes());
+            out.extend(join(&[name, data]));
+            out.extend(crc32(crc32(0, name), data).to_be_bytes());
+        }
+        out
+    }
+}
+
+/// A picture as it is before a PNG file is packed: in front of every line a byte that says what was taken away from each byte of it.
+#[derive(Clone)]
+pub struct Drawing {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u8,
+    /// 0 grey, 2 red, green and blue, 3 numbers of colours, 4 grey and how much one sees of it, 6 colours with that.
+    pub colours: u8,
+    pub content: Vec<u8>,
+}
+impl Drawing {
+    /// `dots(line, byte)`: of the picture itself, the high byte first if a value has two. `filter(line)`: 0 to 4.
+    pub fn new(
+        (width, height, depth, colours): (u32, u32, u8, u8), dots: &mut dyn FnMut(usize, usize) -> u8,
+        filter: &mut dyn FnMut(usize) -> u8,
+    ) -> Self {
+        let values = [1, 0, 3, 1, 2, 0, 4][usize::from(colours)];
+        let size = (width as usize * values * usize::from(depth)).div_ceil(8);
+        let step = (values * usize::from(depth)).div_ceil(8);
+        let (mut content, mut above) = (Vec::new(), vec![0u8; size]);
+        for y in 0..height as usize {
+            let line: Vec<u8> = (0..size).map(|x| dots(y, x)).collect();
+            let kind = filter(y);
+            content.push(kind);
+            for x in 0..size {
+                // the words of the standard: a is to the left, b above, c above and to the left
+                let before = |line: &[u8]| if x >= step { i32::from(line[x - step]) } else { 0 };
+                let (a, b, c) = (before(&line), i32::from(above[x]), before(&above));
+                let guess = match kind {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => (a + b) / 2,
+                    _ => {
+                        let p = a + b - c;
+                        let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
+                        if pa <= pb && pa <= pc {
+                            a
+                        } else if pb <= pc {
+                            b
+                        } else {
+                            c
+                        }
+                    }
+                };
+                content.push(line[x].wrapping_sub(guess as u8));
+            }
+            above = line;
+        }
+        Self { width, height, depth, colours, content }
+    }
+    /// Smooth with a little noise, or made of `kind`, and about so many bytes of it.
+    pub fn any(content: &mut Content, size: usize) -> Self {
+        let (depth, colours) = *content.rng.pick(&[
+            (8, 6),
+            (8, 2),
+            (8, 3),
+            (8, 0),
+            (8, 4),
+            (16, 2),
+            (16, 6),
+            (16, 0),
+            (4, 3),
+            (1, 0),
+            (8, 6),
+        ]);
+        let width = 1 + content.rng.size(if size > 50_000 { 1500 } else { 200 });
+        let values = [1, 0, 3, 1, 2, 0, 4][usize::from(colours)];
+        let line = (width * values * usize::from(depth)).div_ceil(8);
+        let height = (size / (line + 1)).max(1);
+        let smooth = content.rng.one_in(2);
+        let kind = *content.rng.pick(&[Kind::Zeros, Kind::Random, Kind::Repeats, Kind::Picture, Kind::Text]);
+        let other = if smooth { Vec::new() } else { content.make(kind, line * height) };
+        let rng = &mut content.rng;
+        let noise = 1 + rng.below(6);
+        let same = (rng.one_in(3)).then(|| rng.below(5) as u8);
+        let mut noises = Rng::from(rng.number());
+        let mut dots = |y: usize, x: usize| match other.get(y * line + x) {
+            Some(b) => *b,
+            None => (x / 3 + y * 2 + noises.below(noise)) as u8,
+        };
+        let head = (width as u32, height as u32, depth, colours);
+        Self::new(head, &mut dots, &mut |_| same.unwrap_or_else(|| rng.below(5) as u8))
+    }
+    /// The file with it, for a stream that somebody has made of the content.
+    pub fn file(&self, stream: &[u8], rng: &mut Rng) -> Vec<u8> {
+        Wrap::png((self.width, self.height, self.depth, self.colours), stream, &self.content, rng)
     }
 }

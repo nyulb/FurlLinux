@@ -9,6 +9,7 @@ use super::pretend_updates::PretendUpdates;
 use super::say;
 use crate::base::geom::*;
 use crate::base::paths::native;
+use crate::base::words::Language;
 use crate::core::app::App;
 use crate::core::settings::{Settings, ThemeChoice};
 use crate::core::worker::Inbox;
@@ -17,7 +18,8 @@ use crate::gfx::device::{Gfx, Image, draw_offscreen, render_offscreen};
 use crate::gfx::text::TextEngine;
 use crate::gfx::theme::{Color, SystemColors, Tok, high_contrast};
 use crate::shell::explorer::{self, ExplorerWish, RegistryStore};
-use crate::ui::host::{DragOut, Host, Load, Post, TaskbarState};
+use crate::shell::selection::Selection;
+use crate::ui::host::{AskExplorer, DragOut, Host, Load, Post, TaskbarState};
 use crate::ui::widget::*;
 
 type Work = Box<dyn FnOnce() + Send>;
@@ -38,6 +40,8 @@ pub struct StageHost {
     /// The Explorer switches only work with one.
     pub registry: RefCell<Option<Box<dyn RegistryStore>>>,
     pub shared_registry: Cell<bool>,
+    /// What Explorer says when it is asked for that.
+    pub selected: RefCell<Option<Selection>>,
     /// Whether somebody chooses something in the dialogs for files, and has something in the clipboard.
     pub picks: Cell<bool>,
     /// What is chosen when it is about a single file, from the folder where the dialog begins.
@@ -70,6 +74,7 @@ impl Default for StageHost {
             page: RefCell::default(),
             registry: RefCell::default(),
             shared_registry: Cell::default(),
+            selected: RefCell::default(),
             picks: Cell::default(),
             pick: RefCell::default(),
             opened: RefCell::default(),
@@ -200,6 +205,10 @@ impl Host for StageHost {
     fn others_busy(&self) -> bool {
         self.others.get()
     }
+    fn selection(&self) -> AskExplorer {
+        let selected = self.selected.borrow().clone();
+        Box::new(move || selected)
+    }
     fn explorer(&self) -> ExplorerWish {
         self.registry.borrow().as_ref().map_or_else(Default::default, |r| explorer::state(&**r, pretended_program()))
     }
@@ -218,6 +227,7 @@ pub struct Setup {
     /// One of Windows' own contrast themes.
     pub contrast: bool,
     pub compact: bool,
+    pub language: Language,
     /// Of the monitor.
     pub scale: f32,
     /// In units of the layout.
@@ -226,7 +236,15 @@ pub struct Setup {
 }
 impl Default for Setup {
     fn default() -> Self {
-        Self { dark: true, contrast: false, compact: false, scale: 1.0, size: size(1080.0, 720.0), software: false }
+        Self {
+            dark: true,
+            contrast: false,
+            compact: false,
+            language: Language::English,
+            scale: 1.0,
+            size: size(1080.0, 720.0),
+            software: false,
+        }
     }
 }
 pub struct Stage {
@@ -245,7 +263,7 @@ impl Stage {
         let host = Rc::new(StageHost::default());
         let weak: Weak<dyn Host> = Rc::downgrade(&host) as _;
         let theme = if setup.dark { ThemeChoice::Dark } else { ThemeChoice::Light };
-        let settings = Settings { theme, compact: setup.compact, ..Default::default() };
+        let settings = Settings { theme, compact: setup.compact, language: Some(setup.language), ..Default::default() };
         let app = App::new(&weak, text.clone(), settings, None);
         let changed = when(&Rc::downgrade(&app), App::updates_changed);
         let news = Inbox::new(move |()| changed());

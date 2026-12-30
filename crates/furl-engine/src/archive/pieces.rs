@@ -6,22 +6,23 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::classify::{
-    CELL, Look, Recurring, SHAPE_TRIAL, Survey, TRIAL, Trial, TrialSpace, count_words, stand_a_trial, try_matches,
-    try_middle, try_numbers, try_sorting,
+    CELL, CLOSE_TRIAL, Look, Neighbours, Numbers, Recurring, SHAPE_TRIAL, Survey, TRIAL, Trial, TrialSpace,
+    count_words, is_table_in_more, needs_strong_coding, stand_a_trial, try_matches, try_middle, try_numbers,
+    try_sorting,
 };
 use super::group::{BlockSink, FilePart, Job, Owner, RawBytes, pack_small};
-use super::index::{Block, Codec, Lane, LiveMap, Piece, Repeat};
+use super::index::{Block, CODE, Codec, Lane, LiveMap, Piece, Repeat, TARGETS};
 use super::photos::Photo;
-use super::sounds::Sound;
+use super::sounds::Known;
 use crate::base::bytes::ByteWriter;
 use crate::base::capture;
 use crate::base::hash::hash_leaf;
 use crate::base::heap::{self, Roomy};
 use crate::base::memory::{Arena, Stock, outside};
 use crate::base::pool::{Pool, Priority, lock};
-use crate::base::{Buffer, Res, trace};
+use crate::base::{Apart, Buffer, Res, trace};
 use crate::codec::text::words::{Dictionary, WordCounter};
-use crate::codec::{bwt, exe, lz, samples};
+use crate::codec::{bwt, columns, exe, lz, samples, targets};
 use crate::{Errc, Error};
 
 /// A stretch of the group's live bytes that is all of one kind.
@@ -45,6 +46,66 @@ pub enum Bytes {
     Own(Buffer<u8>, Range<usize>),
 }
 
+/// What programs go through before the search for repeats.
+#[derive(Default)]
+pub struct Filter {
+    /// Much memory, which most pieces do not need.
+    encoder: Option<exe::Encoder>,
+    aside: Buffer<u8>,
+    /// What becomes of a piece, never more than it was, and what stands beside it.
+    pub main: Buffer<u8>,
+    pub side: Vec<u8>,
+}
+impl Filter {
+    /// Takes operands out of instructions for x86, and tables. In programs for ARM64 calls say whom they call, before that. `bytes`: a piece that begins at this
+    /// place in its file, and `regions` what has been found in it. Returns which transforms that was; 0: there was nothing to do.
+    pub fn run(&mut self, bytes: &[u8], place: u32, regions: &[exe::Region]) -> u8 {
+        self.main.resize(bytes.len());
+        let mut main = core::mem::take(&mut self.main);
+        let (done, size) = unsafe { self.run_to(bytes, place, regions, main.mut_ptr()) };
+        main.resize(size);
+        self.main = main;
+        done
+    }
+    /// The same, but what becomes of the piece goes to `to`. Returns its size as well.
+    ///
+    /// # Safety
+    /// There is room for the piece and `SLACK` more bytes.
+    pub unsafe fn run_to(&mut self, bytes: &[u8], place: u32, regions: &[exe::Region], to: *mut u8) -> (u8, usize) {
+        let mut calls = Vec::new();
+        if !regions.iter().any(|r| r.kind.is_code()) {
+            targets::find(bytes, place, &mut calls);
+        }
+        let mut list = Vec::new();
+        let bytes = if calls.is_empty() {
+            bytes
+        } else {
+            self.aside.resize(bytes.len());
+            self.aside.copy_from_slice(bytes);
+            self.aside.clear_slack();
+            targets::apply(&mut self.aside, place, &calls, &mut list);
+            &self.aside[..]
+        };
+        if regions.is_empty() {
+            if calls.is_empty() {
+                return (0, 0);
+            }
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
+            let size = bytes.len();
+            self.side = list;
+            return (TARGETS, size);
+        }
+        let size = self.encoder.get_or_insert_default().encode_to(bytes, regions, to, &mut self.side);
+        if calls.is_empty() {
+            return (CODE, size);
+        }
+        let mut both = ByteWriter::new();
+        both.sized(&self.side);
+        both.bytes(&list);
+        self.side = both.into_data();
+        (CODE | TARGETS, size)
+    }
+}
 /// A piece on its way through the transforms.
 pub struct Work {
     pub piece: Piece,
@@ -67,8 +128,13 @@ pub struct Work {
     pub leaf: Option<usize>,
     /// When it could be a picture or sound.
     pub shape: Option<samples::Shape>,
-    /// It is one: whoever has made it says so.
+    /// When it could be records of numbers, and how many thousandths of it that would leave.
+    pub table: Option<(columns::Layout, u32)>,
+    /// Whether that is worth it is still open: whoever packs the piece tries both.
+    pub is_open: bool,
+    /// Whoever has made it says so: it is sound, or it is a picture.
     pub is_sound: bool,
+    pub is_picture: bool,
 }
 impl Default for Work {
     fn default() -> Self {
@@ -85,7 +151,10 @@ impl Default for Work {
             regions: Vec::new(),
             leaf: None,
             shape: None,
+            table: None,
+            is_open: false,
             is_sound: false,
+            is_picture: false,
         }
     }
 }
@@ -99,6 +168,18 @@ impl Work {
             }
             Bytes::Own(own, part) => &own[part.clone()],
         }
+    }
+    /// `at`: where the bytes begin that are to be tried.
+    fn numbers(&self, at: usize) -> Option<Numbers<'_>> {
+        self.shape.as_ref().map(Numbers::Samples).or(self.table.as_ref().map(|t| Numbers::Table(&t.0, at)))
+    }
+    /// Whether both may be tables, or samples, or none of that.
+    fn is_like(&self, other: &Self) -> bool {
+        self.shape.is_some() == other.shape.is_some()
+            && match (&self.table, &other.table) {
+                (Some((a, left)), Some((b, other))) => a.record() == b.record() && left.abs_diff(*other) * 8 <= *left,
+                (a, b) => a.is_none() && b.is_none(),
+            }
     }
     /// From here on its bytes are in that part of `own`.
     pub fn has(&mut self, own: Buffer<u8>, part: Range<usize>) {
@@ -126,6 +207,7 @@ pub enum Slot {
     Dictionary,
     Text,
     MatchedText,
+    MixedText,
     Table,
     Samples,
     Photos,
@@ -134,10 +216,11 @@ pub enum Slot {
     Stored,
 }
 impl Slot {
-    pub const ALL: [Slot; 9] = [
+    pub const ALL: [Slot; 10] = [
         Slot::Dictionary,
         Slot::Text,
         Slot::MatchedText,
+        Slot::MixedText,
         Slot::Table,
         Slot::Samples,
         Slot::Photos,
@@ -148,7 +231,7 @@ impl Slot {
 }
 impl Slot {
     /// With text at the end: the first blocks can go to the file while it is still being packed.
-    pub const TEXT_LAST: [Slot; 9] = [
+    pub const TEXT_LAST: [Slot; 10] = [
         Slot::Dictionary,
         Slot::Table,
         Slot::Samples,
@@ -158,6 +241,7 @@ impl Slot {
         Slot::Stored,
         Slot::Text,
         Slot::MatchedText,
+        Slot::MixedText,
     ];
 }
 /// What a block consists of in the archive.
@@ -237,6 +321,10 @@ impl<'a> Sequence<'a> {
         }
         ready.iter_mut().try_for_each(write)
     }
+    /// All blocks of a slot that others in front of it have held up: every one if nobody has said how many the first slot has.
+    pub fn held_up(&self, slot: Slot) -> Vec<(Block, Payload)> {
+        heap::gather(core::mem::take(&mut lock(&self.state).slots[slot as usize]).into_iter().flatten())
+    }
     /// The blocks of the group and the size of all payloads.
     pub fn into_blocks(self) -> (Vec<Block>, u64) {
         let s = self.state.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -254,10 +342,15 @@ pub struct Pieces<'a> {
     pub sequence: &'a Sequence<'a>,
     /// Repeats that were not taken out.
     pub left: &'a [Repeat],
+    /// The same for text and shorter ones, for blocks that know nothing of each other ...
+    pub between: &'a [Repeat],
+    /// ... and which of them became copies after all. No piece has these bytes, though they still count as live ones.
+    pub late: Mutex<Vec<Repeat>>,
     /// They have a lane of their own. All of them are live.
     pub photos: &'a [Photo],
-    /// What is known to be sound. Every one is an extent by itself.
-    pub sounds: &'a [Sound],
+    /// What is known to be sound, and after that the dots of pictures. Every one is an extent by itself.
+    pub sounds: &'a [Known],
+    pub pictures: &'a [Known],
     /// Where big files begin and end in the group, also those that lie in others. In order.
     pub borders: &'a [Border],
 }
@@ -265,8 +358,10 @@ pub struct Pieces<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Border {
     pub at: u64,
-    /// The file is so large that nothing outside of it may have a say in how it is packed.
-    pub is_large: bool,
+    /// Whether a file begins here, and not ends. Where one follows the other, the end comes first.
+    pub begins: bool,
+    /// Of that file.
+    pub size: u64,
 }
 
 /// What becomes of neighbouring pieces of binary data. Programs go to LZ without questions, for the others a sample is
@@ -287,7 +382,7 @@ pub enum Fate {
     Dense,
     Stored,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Party {
     pub first: usize,
     pub last: usize,
@@ -300,12 +395,18 @@ pub struct Party {
     pub asked: bool,
     /// ... but only to see whether it is worth strong coding.
     small: bool,
+    /// Tables, and better off as such: that has been tried.
+    is_table: bool,
+    /// Tables, as far as the sample tells: see `Work::is_open`.
+    pub is_open: bool,
+    /// They look like tables, but LZ is better if it sees everything.
+    comes_again: bool,
 }
 /// For `Pieces::decide`: sorting is not considered at all.
 pub const NEVER: u64 = !0;
-/// Gets all parties before any sample is tried. What happens to those that are not `asked` is clear by then, and their
-/// pieces can be taken away.
-pub type Certain<'a> = &'a mut dyn FnMut(&[Party], &mut [Work]) -> Res;
+/// Gets all parties while samples are tried. What happens to those that are not `asked` is clear by then, and their
+/// pieces can be taken away; nobody else may touch the others.
+pub type Certain<'a> = &'a mut dyn FnMut(&[Party], Apart<Work>) -> Res;
 
 impl<'a> Pieces<'a> {
     /// What is left between the repeats and the photos, neighbours of the same kind joined.
@@ -343,11 +444,15 @@ impl<'a> Pieces<'a> {
                 }
             }
         }
-        if self.sounds.is_empty() { out } else { self.set_sounds_apart(out) }
+        let mut known: Vec<Known> = heap::gather(self.sounds.iter().chain(self.pictures).copied());
+        // both can be anywhere: sounds in what was packed in files as well
+        known.sort_unstable_by_key(|x| x.offset);
+        if known.is_empty() { out } else { Self::set_apart(&known, out) }
     }
-    fn set_sounds_apart(&self, extents: Vec<Extent>) -> Vec<Extent> {
+    /// `known`: in order. None of them has something of another one.
+    fn set_apart(known: &[Known], extents: Vec<Extent>) -> Vec<Extent> {
         let mut out = Vec::new();
-        let mut sounds = self.sounds.iter().peekable();
+        let mut sounds = known.iter().peekable();
         for e in extents {
             let (mut at, end) = (e.offset, e.offset + e.size);
             while at < end {
@@ -360,15 +465,18 @@ impl<'a> Pieces<'a> {
                 at = next.1.max(next.0);
             }
         }
-        let sound = |x: &Sound| Extent { offset: x.offset, size: x.size, look: Look::Binary, prose: 0 };
-        out.add_each(self.sounds.iter().map(sound));
+        let own = |x: &Known| Extent { offset: x.offset, size: x.size, look: Look::Binary, prose: 0 };
+        out.add_each(known.iter().map(own));
         out.sort_unstable_by_key(|e| e.offset);
         out
     }
-    /// How the samples of a piece lie, if it is known to be sound.
-    pub fn shape_of(&self, p: &Piece) -> Option<samples::Shape> {
-        let i = self.sounds.partition_point(|x| x.end() <= p.offset);
-        self.sounds.get(i).filter(|x| x.offset <= p.offset).map(|x| x.shape_at(p.offset))
+    /// How the samples of a piece lie, if that is known, and whether they are sound.
+    pub fn shape_of(&self, p: &Piece) -> Option<(samples::Shape, bool)> {
+        let of = |all: &[Known], is_sound: bool| {
+            let i = all.partition_point(|x| x.end() <= p.offset);
+            all.get(i).filter(|x| x.offset <= p.offset).map(|x| (x.shape_at(p.offset), is_sound))
+        };
+        of(self.sounds, true).or_else(|| of(self.pictures, false))
     }
 
     /// Tells what kind of text every piece is, and which binary ones are dense: neighbours of all kinds have been joined.
@@ -472,11 +580,33 @@ impl<'a> Pieces<'a> {
         found.bold.filter(|x| stands(*x)).or(found.plain)
     }
 
+    /// What a piece consists of if it is a table. `bytes` and `copy`: see `guess_shape()`.
+    pub fn find_table(
+        size: usize, bytes: &[u8], copy: &dyn Fn(usize, &mut [u8]), arenas: &Stock<Arena>,
+    ) -> Option<(columns::Layout, u32)> {
+        // To look for one takes as long as to pack so much, and TAR files are full of small stretches between texts.
+        const LEAST: usize = 32 << 10;
+        if size < LEAST {
+            return None;
+        }
+        let _span = trace::span("find table");
+        let arena = arenas.take();
+        let _use = unsafe { arena.enter() };
+        unsafe { columns::find(bytes, size, copy, &mut columns::Workspace::default()) }
+    }
+
     /// Where neighbouring pieces begin and end in the group.
     fn place_of(&self, works: &[Work]) -> (u64, u64) {
         let (Some(first), Some(last)) = (works.first(), works.last()) else { return (0, 0) };
         let end = self.live.raw_at(last.piece.offset + u64::from(last.piece.size) - 1) + 1;
         (self.live.raw_at(first.piece.offset), end)
+    }
+    /// Whether neighbouring pieces lie in a single file, or in one inside of a TAR file.
+    fn are_of_one_file(&self, works: &[Work]) -> bool {
+        let (begin, end) = self.place_of(works);
+        let next = self.borders.partition_point(|b| b.at <= begin);
+        let before = next.checked_sub(1).map(|i| &self.borders[i]);
+        before.is_some_and(|b| b.begins) && self.borders.get(next).is_some_and(|b| !b.begins && b.at >= end)
     }
     /// Whether distant repeats make up more than a few percent of neighbouring pieces.
     fn repeats_much(&self, works: &[Work]) -> bool {
@@ -509,34 +639,36 @@ impl<'a> Pieces<'a> {
         }
     }
 
-    /// `sample` brings bytes from the middle of a piece, or all of them; for code no more than `seen` bytes of each have been
+    /// `sample` brings so many bytes from the middle of a piece, or all of them, and says where they begin; for code no more than `seen` bytes of each have been
     /// looked at. Pieces that look like pictures agree on their rows. Sorting is only considered for `least` neighbouring
     /// bytes and more. `together`: neighbours of one kind get one answer for up to so many bytes.
     pub fn decide(
         &self, survey: &Survey, works: &mut [Work],
-        sample: impl for<'b> Fn(&'b Work, &'b mut Buffer<u8>) -> &'b [u8] + Sync, seen: usize, least: u64,
-        (effort, together): (lz::Effort, u64), arenas: &Stock<Arena>, certain: Option<Certain<'_>>,
+        sample: impl for<'b> Fn(&'b Work, usize, &'b mut Buffer<u8>) -> (&'b [u8], usize) + Sync, seen: usize,
+        least: u64, (effort, together): (lz::Effort, u64), arenas: &Stock<Arena>, certain: Option<Certain<'_>>,
     ) -> Res<Vec<Party>> {
         let mut parties: Vec<Party> = Vec::new();
         let mut asked: Vec<usize> = Vec::new();
-        // the thorough LZ sees all that goes there, and it does it no good to lose some of that
-        let counts = |b: &&Border| b.is_large && effort == lz::Effort::Quick;
-        let large: Vec<u64> = heap::gather(self.borders.iter().filter(counts).map(|b| self.live.live_at(b.at)));
+        // From this size on nothing outside of a file has a say in how it is packed. The thorough LZ sees all that goes there, and it does it no good to lose some
+        // of that: there it goes for those that nobody would put together with others anyway.
+        let large = if effort == lz::Effort::Quick { 1 << 20 } else { 2 * together };
+        let large = self.borders.iter().filter(|b| b.size >= large).map(|b| self.live.live_at(b.at));
+        let large: Vec<u64> = heap::gather(large);
         // pieces between the same two have the same number
         let region = |w: &Work| large.partition_point(|b| *b <= w.piece.offset);
         let mut i = 0;
         while i < works.len() {
-            let (look, shaped, dense) = (works[i].look, works[i].shape.is_some(), works[i].dense);
+            let (look, shaped, dense) = (works[i].look, works[i].numbers(0).is_some(), works[i].dense);
             let most = if look == Look::Random { together.max(8 << 20) } else { together };
-            let mut p =
-                Party { first: i, last: i, fate: Fate::Matched, percent: 40, code: false, asked: false, small: false };
+            let mut p = Party { first: i, last: i, fate: Fate::Matched, percent: 40, ..Default::default() };
             let (mut size, mut code, mut checked) = (0, 0, 0);
             let here = region(&works[i]);
             while let Some(w) = works.get(i) {
                 let n = u64::from(w.piece.size);
-                let alike = w.look == look && w.shape.is_some() == shaped && w.dense == dense;
-                // no two sounds are alike, and hardly two parts of one
-                let alone = w.is_sound || works[p.first].is_sound;
+                let alike = w.look == look && w.is_like(&works[p.first]) && w.dense == dense;
+                // no two sounds or pictures are alike, and hardly two parts of one
+                let is_known = |w: &Work| w.is_sound || w.is_picture;
+                let alone = is_known(w) || is_known(&works[p.first]);
                 if !alike || (size != 0 && (alone || size + n > most || region(w) != here)) {
                     break;
                 }
@@ -566,37 +698,48 @@ impl<'a> Pieces<'a> {
             }
             parties.add(p);
         }
-        if let Some(certain) = certain {
-            certain(&parties, works)?;
-        }
-        let works = &*works;
-        let recurring = Recurring::find(survey, &self.live, self.job.pool)?;
+        let apart = Apart::new(works);
         let middle = |k: usize| {
             let p = &parties[asked[k]];
-            &works[(p.first + p.last) / 2]
+            // those that somebody takes away meanwhile are not asked
+            unsafe { &*apart.at((p.first + p.last) / 2) }
+        };
+        let mut recurring = None;
+        // Trials have to be in the queue before that: everything else waits for them, and what is certain keeps all threads busy for a long time.
+        let meanwhile = || {
+            if let Some(certain) = certain {
+                certain(&parties, apart)?;
+            }
+            recurring = Some(Recurring::find(survey, &self.live, self.job.pool)?);
+            Ok(())
         };
         // Calls f(work, sample, space) for a question.
         fn answer<R>(
             job: &Job, arenas: &Stock<Arena>, w: &Work,
-            sample: &impl for<'b> Fn(&'b Work, &'b mut Buffer<u8>) -> &'b [u8],
-            f: impl FnOnce(&Work, &[u8], &mut TrialSpace) -> R,
+            sample: &impl for<'b> Fn(&'b Work, usize, &'b mut Buffer<u8>) -> (&'b [u8], usize), most: usize,
+            f: impl FnOnce(&Work, (&[u8], usize), &mut TrialSpace) -> R,
         ) -> Res<R> {
             job.check()?;
             let _span = trace::span("trial");
             let arena = arenas.take();
             let _use = unsafe { arena.enter() };
             let mut room = Buffer::new();
-            Ok(f(w, sample(w, &mut room), &mut TrialSpace::default()))
+            Ok(f(w, sample(w, most, &mut room), &mut TrialSpace::default()))
         }
         let mut trials = heap::filled(Trial::default(), asked.len());
         if effort != lz::Effort::Quick {
-            self.job.pool.each_of(&mut trials, Priority::Urgent, |k, t| {
-                *t = answer(&self.job, arenas, middle(k), &sample, |w, bytes, space| {
+            let results = Apart::new(&mut trials);
+            let trial = |k: usize| {
+                let p = &parties[asked[k]];
+                let (own, t) = unsafe { (&*apart.part(p.first, p.last - p.first), results.at(k)) };
+                let alone = self.are_of_one_file(own);
+                *t = answer(&self.job, arenas, middle(k), &sample, TRIAL, |w, (bytes, at), space| {
                     let most = if w.shape.is_some() { SHAPE_TRIAL } else { TRIAL };
-                    try_middle(bytes, most, w.shape.as_ref(), effort, space)
+                    try_middle(bytes, most, w.numbers(at), effort, alone, space)
                 })?;
                 Ok(())
-            })?;
+            };
+            self.job.pool.each_while(asked.len(), Priority::Urgent, trial, meanwhile)?;
         } else {
             // Everything else may have to wait for this, so all ways are tried side by side, the slowest first.
             #[derive(Clone, Copy, PartialEq, Eq)]
@@ -606,23 +749,27 @@ impl<'a> Pieces<'a> {
                 Matches,
             }
             const WHOLE: u64 = TRIAL as u64;
-            let mut list: Vec<(Way, usize, u64)> = Vec::new();
+            let mut list: Vec<(Way, usize, u64, bool)> = Vec::new();
             for way in [Way::Sorting, Way::Numbers, Way::Matches] {
                 for k in 0..asked.len() {
                     let w = middle(k);
                     let useful = match way {
-                        Way::Sorting => w.look != Look::Random && !w.dense && !parties[asked[k]].small,
-                        Way::Numbers => w.shape.is_some(),
+                        Way::Sorting => {
+                            least != NEVER && w.look != Look::Random && !w.dense && !parties[asked[k]].small
+                        }
+                        Way::Numbers => w.numbers(0).is_some(),
                         Way::Matches => true,
                     };
                     if useful {
-                        list.add((way, k, WHOLE));
+                        list.add((way, k, WHOLE, false));
                     }
                 }
             }
-            self.job.pool.each_of(&mut list, Priority::Urgent, |_, (way, k, result)| {
+            let (n, questions) = (list.len(), Apart::new(&mut list));
+            let trial = |i: usize| {
+                let (way, k, result, needs_strong) = unsafe { questions.at(i) };
                 let small = parties[asked[*k]].small;
-                *result = answer(&self.job, arenas, middle(*k), &sample, |w, mut bytes, space| {
+                *result = answer(&self.job, arenas, middle(*k), &sample, TRIAL, |w, (mut bytes, at), space| {
                     if small {
                         bytes = &bytes[..bytes.len().min(TRIAL / 4)];
                     } else if *way != Way::Numbers && w.shape.is_some() {
@@ -632,16 +779,24 @@ impl<'a> Pieces<'a> {
                     }
                     let size = match way {
                         Way::Sorting => try_sorting(bytes, space),
-                        Way::Numbers => try_numbers(bytes, w.shape.as_ref().unwrap(), space),
-                        Way::Matches => try_matches(bytes, w.look == Look::Random || w.dense || small, space),
+                        Way::Numbers => try_numbers(bytes, w.numbers(at).unwrap()),
+                        Way::Matches => {
+                            let packed = w.look == Look::Random || w.dense || small;
+                            let coded = try_matches(bytes, packed, space);
+                            *needs_strong = needs_strong_coding(bytes, packed, coded, space);
+                            coded
+                        }
                     };
                     size * WHOLE / bytes.len() as u64
                 })?;
                 Ok(())
-            })?;
-            trials.fill(Trial { raw: WHOLE, sorted: WHOLE, matched: WHOLE, predicted: WHOLE, hopeless: false });
-            for (way, k, result) in list {
+            };
+            self.job.pool.each_while(n, Priority::Urgent, trial, meanwhile)?;
+            let nothing = Trial { raw: WHOLE, sorted: WHOLE, matched: WHOLE, predicted: WHOLE, ..Default::default() };
+            trials.fill(nothing);
+            for (way, k, result, needs_strong) in list {
                 let t = &mut trials[k];
+                t.needs_strong |= needs_strong;
                 *match way {
                     Way::Sorting => &mut t.sorted,
                     Way::Numbers => &mut t.predicted,
@@ -652,12 +807,87 @@ impl<'a> Pieces<'a> {
                 t.hopeless = t.best() * 100 > t.raw * 98;
             }
         }
+        let (recurring, works) = (recurring.unwrap(), unsafe { &*apart.part(0, apart.len()) });
+        // What looks like a table, and how many percent of it LZ would find elsewhere.
+        let mut tables: Vec<(usize, usize, Option<bool>)> = Vec::new();
+        for (k, t) in trials.iter().enumerate().filter(|(k, _)| middle(*k).table.is_some()) {
+            let p = &parties[asked[k]];
+            let saved = recurring.saved(self.place_of(&works[p.first..p.last]));
+            tables.add((k, saved, t.is_table(if least == NEVER { 0 } else { saved })));
+        }
+        // The blocks of the quickest level see only themselves. If several tables are going to share one, they are tried together, both ways, as they may be versions of each other. One
+        // that has a block for itself is not: whoever packs it can do that, and nobody has to wait.
+        if least == NEVER {
+            let pieces_of = |k: usize| &works[parties[asked[k]].first..parties[asked[k]].last];
+            let size_of = |k: usize| pieces_of(k).iter().map(|w| w.piece.size as usize).sum::<usize>();
+            let mut blocks: Vec<(Vec<usize>, usize, Option<bool>)> = Vec::new();
+            for (i, &(k, ..)) in tables.iter().enumerate().filter(|(_, x)| x.2 != Some(false)) {
+                match blocks.last_mut().filter(|b| b.1 + size_of(k) <= Neighbours::MOST) {
+                    Some(b) => {
+                        b.0.add(i);
+                        b.1 += size_of(k);
+                    }
+                    None => blocks.add((heap::gather([i]), size_of(k), None)),
+                }
+            }
+            self.job.pool.each_of(&mut blocks, Priority::Urgent, |_, (all, _, are_tables)| {
+                self.job.check()?;
+                let pieces = || all.iter().flat_map(|i| pieces_of(tables[*i].0));
+                let first_two = pieces().take(2).map(|w| w.piece.size as usize);
+                if first_two.clone().count() < 2 || first_two.sum::<usize>() > Neighbours::MOST {
+                    return Ok(());
+                }
+                let _span = trace::span("trial");
+                let arena = arenas.take();
+                let _use = unsafe { arena.enter() };
+                let mut block = Neighbours::new();
+                for w in pieces() {
+                    let (size, mut room) = (w.piece.size as usize, Buffer::new());
+                    if !block.has_room_for(size) {
+                        break;
+                    }
+                    let (bytes, at) = sample(w, size, &mut room);
+                    block.add(bytes, w.table.as_ref().map(|t| (&t.0, at)));
+                }
+                *are_tables = Some(block.are_tables());
+                Ok(())
+            })?;
+            for (all, _, are_tables) in blocks.into_iter().filter(|b| b.2.is_some()) {
+                all.into_iter().for_each(|i| tables[i].2 = are_tables);
+            }
+        }
+        self.job.pool.each_of(&mut tables, Priority::Urgent, |_, (k, _, is_table)| {
+            // everything else waits for this at the quicker levels, so there it stays open
+            if is_table.is_none() && effort != lz::Effort::Quick {
+                *is_table =
+                    Some(answer(&self.job, arenas, middle(*k), &sample, CLOSE_TRIAL, |w, (bytes, at), space| {
+                        is_table_in_more(&trials[*k], bytes, (&w.table.as_ref().unwrap().0, at), effort, space)
+                    })?);
+            }
+            Ok(())
+        })?;
+        for &(k, saved, is_table) in &tables {
+            let (t, p) = (&mut trials[k], &mut parties[asked[k]]);
+            if effort == lz::Effort::Quick {
+                // with so much that stands elsewhere as well, a small sample says nothing
+                let comes_again = saved >= if least == NEVER { 20 } else { 40 };
+                p.is_open = is_table.is_none() || is_table == Some(true) && comes_again;
+                p.comes_again = is_table == Some(false) && t.is_table(0) != Some(false) && least != NEVER;
+            }
+            p.is_table = is_table == Some(true);
+            if !p.is_table {
+                t.predicted = t.raw;
+            }
+        }
         for (t, &i) in trials.iter().zip(&asked) {
-            let next_to_code = parties[i.saturating_sub(1)..parties.len().min(i + 2)].iter().any(|p| p.code);
+            let here = region(&works[parties[i].first]);
+            let in_reach = |p: &Party| effort == lz::Effort::Quick || region(&works[p.first]) == here;
+            let next_to_code =
+                parties[i.saturating_sub(1)..parties.len().min(i + 2)].iter().any(|p| p.code && in_reach(p));
             let p = &mut parties[i];
             let own = &works[p.first..p.last];
             // a short sample says little about a sound, unless that is so simple that LZ hardly leaves anything of it
-            let lane = if own[0].is_sound && t.predicted <= t.sorted.min(t.matched) * 4 {
+            let lane = if p.is_table || (own[0].is_sound && t.predicted <= t.sorted.min(t.matched) * 4) {
                 Lane::Samples
             } else {
                 t.verdict(next_to_code, effort != lz::Effort::Quick)
@@ -665,6 +895,10 @@ impl<'a> Pieces<'a> {
             p.fate = match lane {
                 Lane::Samples => Fate::Samples,
                 Lane::Table if least != NEVER => Fate::Table,
+                // whoever packs those tries LZ as well, but does not sort
+                _ if p.is_open => Fate::Samples,
+                // blocks that see only themselves would find little of that
+                _ if p.comes_again => Fate::Scattered,
                 _ => Fate::Matched,
             };
             // a sample does not show what repeats at a distance
@@ -677,7 +911,11 @@ impl<'a> Pieces<'a> {
                 p.fate = Fate::Scattered;
             } else if t.hopeless && !self.repeats_much(own) {
                 p.fate = if own[0].look == Look::Random { Fate::Stored } else { Fate::Dense };
-            } else if effort == lz::Effort::Quick && p.fate == Fate::Matched && t.matched * 10 > t.raw * 9 {
+            } else if effort == lz::Effort::Quick
+                && p.fate == Fate::Matched
+                && t.matched * 10 > t.raw * 9
+                && !t.needs_strong
+            {
                 // photographs and the like: strong coding takes many times as long and gains a percent at most
                 p.fate = Fate::Dense;
             }
@@ -805,6 +1043,15 @@ pub fn samples_payload(
     head.number(s.row.into());
     head.number(s.skip.into());
     Ok(joined(&[head.data(), &room[..size]]))
+}
+
+/// The payload of a table, if it gets any smaller as one.
+pub fn table_payload(bytes: &[u8], layout: &columns::Layout, space: &mut columns::Workspace) -> Option<Buffer<u8>> {
+    Some(joined(&[&unsafe { columns::encode(bytes, layout, space) }?]))
+}
+/// For a table that does not: single bytes, of which every fourth has something in common.
+pub fn no_table() -> samples::Shape {
+    samples::Shape { width: 1, channels: 4, ..Default::default() }
 }
 
 // ---- what the codecs were given, for tools/lab.py

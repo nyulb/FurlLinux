@@ -3,7 +3,7 @@
 //! A model is sixteen 16-bit cumulative probabilities, one AVX2 register. Decoding compares all of them at once,
 //! updating moves all of them at once, and several models are mixed by adding weighted registers, so a prediction
 //! from many contexts costs a handful of instructions per 4-bit symbol.
-use core::arch::x86_64::*;
+use crate::base::simd::*;
 
 use crate::base::{Plain, SLACK, likely, load, store, unlikely};
 
@@ -46,6 +46,7 @@ pub struct CdfByte {
     pub low: [Cdf16; 16],
 }
 unsafe impl Plain for CdfByte {}
+unsafe impl Models for CdfByte {}
 
 /// Types that consist of nothing but `Cdf16`.
 pub unsafe trait Models: Sized {
@@ -347,6 +348,17 @@ impl<const STATES: usize> RansReader<STATES> {
         self.refill(state, freq.wrapping_mul(x >> PROB_BITS).wrapping_add(v).wrapping_sub(start));
         s.into()
     }
+    /// For symbols that are worked out step by step: a number below 32768 that lies in the part of the one that is meant ...
+    #[inline(always)]
+    pub fn point_in(&self, state: usize) -> u32 {
+        self.x[state] & (PROB_ONE - 1)
+    }
+    /// ... and that part, once it is known.
+    #[inline(always)]
+    pub unsafe fn part_in(&mut self, state: usize, start: u32, freq: u32) {
+        let x = self.x[state];
+        self.refill(state, freq.wrapping_mul(x >> PROB_BITS).wrapping_add(x & (PROB_ONE - 1)).wrapping_sub(start));
+    }
     /// The next state becomes the first one, for those that let them take turns.
     #[inline(always)]
     pub fn turn(&mut self) {
@@ -442,6 +454,12 @@ impl<const STATES: usize> Collector<STATES> {
     #[inline(always)]
     pub unsafe fn flag_in(&mut self, state: usize, p: u32, s: u32) {
         let (start, freq) = if s != 0 { (p, PROB_ONE - p) } else { (0, p) };
+        self.p.write(Coded::new(start, freq, state));
+        self.p = self.p.add(1);
+    }
+    /// A part of 32768 that was worked out step by step. No symbol gets all of it but 16.
+    #[inline(always)]
+    pub unsafe fn part_in(&mut self, state: usize, start: u32, freq: u32) {
         self.p.write(Coded::new(start, freq, state));
         self.p = self.p.add(1);
     }

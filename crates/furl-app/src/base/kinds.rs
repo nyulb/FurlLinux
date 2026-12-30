@@ -1,6 +1,8 @@
 //! What a file is, judged by its extension: one of six content kinds, each with its own colour, plus the words shown in the
 //! Type column.
 
+use super::words;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Hash)]
 pub enum Kind {
     Text,
@@ -16,7 +18,7 @@ impl Kind {
     pub const ALL: [Kind; KINDS] = [Kind::Text, Kind::Code, Kind::Program, Kind::Picture, Kind::Media, Kind::Other];
     /// "Text", "Sound and video"
     pub fn name(self) -> &'static str {
-        ["Text", "Code", "Programs", "Pictures", "Sound and video", "Other"][self as usize]
+        words::of(["Text", "Code", "Programs", "Pictures", "Sound and video", "Other"][self as usize])
     }
 }
 
@@ -99,9 +101,9 @@ pub fn kind_of(file_name: &str) -> Kind {
 pub fn type_name(file_name: &str) -> String {
     let extension = extension_of(file_name);
     match look_up(extension) {
-        _ if extension.is_empty() => "File".into(),
-        Some(known) => known.2.into(),
-        None => extension.to_ascii_uppercase() + " file",
+        _ if extension.is_empty() => t!("File").into(),
+        Some(known) => words::of(known.2).into(),
+        None => t!("{} file", extension.to_ascii_uppercase()),
     }
 }
 

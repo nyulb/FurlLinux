@@ -221,6 +221,8 @@ pub struct Repeats {
     pub taken: Vec<Repeat>,
     /// Repeats that are left to the lanes, because these make more of them; also sorted by target.
     pub left: Vec<Repeat>,
+    /// The same for text, and shorter ones, if somebody wants to know: blocks that know nothing of each other make nothing of them.
+    pub between: Vec<Repeat>,
 }
 
 /// The index of a large archive can be long. In parts it is packed by many threads, and there is no limit to it. This takes
@@ -257,6 +259,11 @@ fn plainly(data: &[u8]) -> Vec<u8> {
 pub const METADATA_PART: usize = 1 << 20;
 /// Where otherwise the name of a codec stands.
 pub const IN_PARTS: u8 = 3;
+// Methods of `pack_small()`, apart from 0 for what stays as it is.
+pub const SORTED: u8 = 1;
+/// LZ as it was up to version 1.5 of Furl, for reading only, and as it is now.
+pub const MATCHED_BEFORE: u8 = 2;
+pub const MATCHED: u8 = 4;
 
 /// Small metadata is packed with whatever codec suits it best. The first byte of the result names it.
 pub fn pack_small(data: &[u8]) -> Vec<u8> {
@@ -284,7 +291,7 @@ pub fn pack_small(data: &[u8]) -> Vec<u8> {
         let mut start = [0];
         bwt::forward(input.ptr(), n, sorted.mut_ptr(), &mut start, &mut bwt::Workspace::default());
         let size = runs::encode(sorted.ptr(), n, out.mut_ptr(), &mut runs::Workspace::default());
-        finish(1, Some(start[0]), &out[..size])
+        finish(SORTED, Some(start[0]), &out[..size])
     };
     let find_matches = || unsafe {
         if n > lz::MAX_BLOCK {
@@ -292,8 +299,8 @@ pub fn pack_small(data: &[u8]) -> Vec<u8> {
         }
         let mut out = Buffer::<u8>::with_size(lz::bound(n) + SLACK);
         let mut ws = lz::Workspace::default();
-        let size = lz::encode(input.ptr(), 0, n, &[], lz::Effort::Normal, out.mut_ptr(), &mut ws);
-        finish(2, None, &out[..size])
+        let size = lz::encode(input.ptr(), 0, n, lz::Contents::Other, &[], lz::Effort::Normal, out.mut_ptr(), &mut ws);
+        finish(MATCHED, None, &out[..size])
     };
     // the longer it is, the longer somebody waits for it
     let (sorted, matched) = if n < 100_000 {

@@ -66,7 +66,7 @@ try {
         if (git ls-remote --tags origin "refs/tags/$tag") { throw "GitHub has a tag $tag already." }
     }
 
-    $names = 'Furl-Setup.exe', "Furl-$version.zip", "furl-$version-linux-x64.tar.gz"
+    $names = 'Furl-Setup.exe', "Furl-$version.zip", "furl-$version-linux-x64.tar.gz", "furl-$version-linux-arm64.tar.gz"
     if (!$NotBuilt) {
         $work = Join-Path ([IO.Path]::GetTempPath()) "furl-release-$PID"
         New-Item -ItemType Directory $work | Out-Null
@@ -84,7 +84,7 @@ try {
                 Write-Host "$(($passed | Measure-Object -Sum).Sum) tests passed."
                 .\build.ps1
                 if (!(Test-Path dist\Furl-Setup.exe)) { throw 'There is no installer.' }
-                if (!(Test-Path "dist\furl-$version-linux-x64.tar.gz")) { throw 'There is no package for Linux.' }
+                foreach ($name in $names) { if (!(Test-Path "dist\$name")) { throw "There is no $name." } }
             } finally { Pop-Location }
             New-Item -ItemType Directory -Force $dist | Out-Null
             foreach ($name in $names) { Copy-Item (Join-Path $work "dist\$name") $dist -Force }
@@ -107,7 +107,7 @@ try {
     $text = Join-Path $dist 'notes.md'
     $notes += "`n`n**Install:** download ``Furl-Setup.exe`` and start it. It installs Furl for everybody who uses the PC, so Windows asks for administrator rights. Furl can update itself afterwards. Windows may warn because the program is not signed with a bought certificate.`n`n" +
         "**Without installing:** unpack ``Furl-$version.zip`` anywhere and start ``FurlApp.exe``.`n`n" +
-        "**Linux** (the command line tool, for x86-64): unpack ``furl-$version-linux-x64.tar.gz`` and start ``./furl``. ``SHA256SUMS.txt`` has the checksums."
+        "**Linux** (the command line tool): unpack ``furl-$version-linux-x64.tar.gz``, or ``-linux-arm64.tar.gz`` for a processor of that kind, and start ``./furl``. ``SHA256SUMS.txt`` has the checksums."
     [IO.File]::WriteAllText($text, $notes)
     Run git push origin HEAD
     Run git tag $tag

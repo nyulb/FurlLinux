@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  All that is in Furl.msix, the package that brings Furl into the right-click menu of Windows 11. build.ps1 packs it, and test.ps1 with another name and class. The program, the library
+  and the picture, which the settings of Windows show, are not in there: AllowExternalContent says that they lie elsewhere, and the app tells Windows where when it adds the package
+  (crates\furl-app\src\shell\package.rs).
+
+  Its version is not that of Furl. Whoever changes something in here raises it, here and in package.rs, or PCs that have the package keep the old one.
+
+  The number after "OID" is what Microsoft wants to see in packages that nobody has signed. Whoever has a certificate puts its subject there instead. For Windows
+  that is another package, so the old one has to be taken away then; package.rs finds it by its name.
+-->
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+         xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+         xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+         xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+         IgnorableNamespaces="com desktop4 desktop5 desktop6 rescap uap uap10">
+  <Identity Name="Furl.Menu" Publisher="CN=rockenrooster, OID.2.25.311729368913984317654407730594956997722=1" Version="1.0.0.0" ProcessorArchitecture="x64"/>
+  <Properties>
+    <DisplayName>Furl</DisplayName>
+    <PublisherDisplayName>rockenrooster</PublisherDisplayName>
+    <Logo>Furl.png</Logo>
+    <!-- Should Furl ever run as a part of this package, it still has the same settings and unpacks to where it says. -->
+    <desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>
+    <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+  <Resources>
+    <Resource Language="en-us"/>
+  </Resources>
+  <Dependencies>
+    <!-- Windows 10 has no such menu. -->
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26300.0"/>
+  </Dependencies>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust"/>
+    <rescap:Capability Name="unvirtualizedResources"/>
+  </Capabilities>
+  <Applications>
+    <!-- Not in the start menu: the app has its shortcut there. -->
+    <Application Id="Furl" Executable="FurlApp.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements DisplayName="Furl" Description="Furl in the right-click menu" AppListEntry="none" BackgroundColor="transparent"
+                          Square150x150Logo="Furl.png" Square44x44Logo="Furl.png"/>
+      <Extensions>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <!-- What the library shows for which files stands in the registry, see crates\furl-menu. -->
+            <desktop5:ItemType Type="*">
+              <desktop5:Verb Id="Furl" Clsid="3dabbf1f-b933-47f5-928f-87b2fead2113"/>
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="Furl" Clsid="3dabbf1f-b933-47f5-928f-87b2fead2113"/>
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <!-- in a process of its own, never in that of Explorer -->
+            <com:SurrogateServer DisplayName="Furl in the right-click menu">
+              <com:Class Id="3dabbf1f-b933-47f5-928f-87b2fead2113" Path="FurlMenu.dll" ThreadingModel="STA"/>
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+</Package>

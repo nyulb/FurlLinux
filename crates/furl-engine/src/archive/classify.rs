@@ -1,17 +1,23 @@
 //! Tells what kind of data something is, to pick the way it is compressed.
-use core::arch::x86_64::*;
+use crate::base::simd::*;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU8, Ordering};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use super::group::FilePart;
 use super::index::{Lane, LiveMap};
 use super::repeats::chosen;
-use crate::base::heap::{self, Roomy};
+use super::sounds::LEAST_DOTS;
+use crate::base::hash::hash_bytes;
+use crate::base::heap::{self, Roomy, RoomyTable};
+use crate::base::memory::stage;
 use crate::base::per_thread::PerThread;
 use crate::base::pool::{Pool, Priority};
 use crate::base::{Buffer, Res, SLACK, load, trace};
+use crate::codec::lines::Lines;
 use crate::codec::text::{wide, words};
-use crate::codec::{bwt, lz, quick, runs, samples};
+use crate::codec::{bwt, columns, lz, mix, quick, runs, samples, weighed};
 
 /// Unit of the first look.
 pub const CELL: u64 = 64 * 1024;
@@ -382,7 +388,13 @@ unsafe fn mark(sample: &[u8], at: u64, marks: &mut Vec<Mark>) {
 pub struct Recurring {
     // Positions in the group, sorted: of all marks, and of those that come again.
     all: Vec<u32>,
-    again: Vec<u32>,
+    again: Vec<Again>,
+}
+#[derive(Clone, Copy)]
+struct Again {
+    at: u32,
+    /// How many hundredths of such marks need not be stored again: all but the first one.
+    saved: u8,
 }
 impl Recurring {
     /// What copies fill does not count, and neither do the holes.
@@ -409,7 +421,7 @@ impl Recurring {
             }
             Ok(())
         })?;
-        let mut parts: Vec<Vec<u32>> = heap::filled(Vec::new(), PARTS);
+        let mut parts: Vec<Vec<Again>> = heap::filled(Vec::new(), PARTS);
         pool.each_of(&mut parts, Priority::Urgent, |p, again| {
             let _span = trace::span("recurring");
             let of = |s: &Stretch| s.bounds[p]..s.bounds[p + 1];
@@ -419,24 +431,36 @@ impl Recurring {
             // What repeats itself nearby is a pattern, and shows in any sample. So each counts once within 64 KB.
             let near = |a: &Mark, b: &Mark| a.at >> 16 == b.at >> 16;
             for same in marks.chunk_by(|a, b| a.hash == b.hash).filter(|x| !near(&x[0], &x[x.len() - 1])) {
-                again.add_each(same.chunk_by(near).map(|x| x[0].at));
+                let places = same.chunk_by(near).count();
+                let saved = (100 - 100 / places.min(100)) as u8;
+                again.add_each(same.chunk_by(near).map(|x| Again { at: x[0].at, saved }));
             }
             Ok(())
         })?;
         let mut again = heap::list(parts.iter().map(Vec::len).sum());
         parts.iter().for_each(|x| again.extend_from_slice(x));
-        again.sort_unstable();
+        again.sort_unstable_by_key(|x| x.at);
         let mut all = heap::list(stretches.iter().map(|s| s.places.len()).sum());
         stretches.iter().for_each(|s| all.extend_from_slice(&s.places));
         Ok(Self { all, again })
     }
     /// How many percent of the marks in [begin, end) of the group come again elsewhere. A few of them say nothing.
     pub fn percent(&self, (begin, end): (u64, u64)) -> usize {
-        let within = |list: &[u32]| {
-            list.partition_point(|x| u64::from(*x) < end) - list.partition_point(|x| u64::from(*x) < begin)
-        };
-        let again = within(&self.again);
-        if again < 8 { 0 } else { again * 100 / within(&self.all) }
+        let again = self.again_in((begin, end)).len();
+        if again < 8 { 0 } else { again * 100 / self.marks_in((begin, end)) }
+    }
+    fn marks_in(&self, (begin, end): (u64, u64)) -> usize {
+        self.all.partition_point(|x| u64::from(*x) < end) - self.all.partition_point(|x| u64::from(*x) < begin)
+    }
+    fn again_in(&self, (begin, end): (u64, u64)) -> &[Again] {
+        let before = |to: u64| self.again.partition_point(|x| u64::from(x.at) < to);
+        &self.again[before(begin)..before(end)]
+    }
+    /// How many percent of [begin, end) need not be stored again if everything that comes again is found, however far away it is.
+    pub fn saved(&self, range: (u64, u64)) -> usize {
+        let again = self.again_in(range);
+        let all: usize = again.iter().map(|x| usize::from(x.saved)).sum();
+        if again.len() < 8 { 0 } else { all / self.marks_in(range) }
     }
 }
 
@@ -450,19 +474,46 @@ pub struct Trial {
     pub predicted: u64,
     /// Not worth packing in any way.
     pub hopeless: bool,
+    /// See `needs_strong_coding()`.
+    pub needs_strong: bool,
 }
 impl Trial {
     pub fn best(&self) -> u64 {
         self.sorted.min(self.matched).min(self.predicted)
     }
+    /// Whether something that looks like a table is better off as one, if that is clear. What repeats itself in a sample does so all the more in everything there is, unlike
+    /// what was measured: the more LZ finds there already, the less a sample says about what it is going to find. `saved`: see `Recurring`; nothing if the other ways do not
+    /// see that far.
+    pub fn is_table(&self, saved: usize) -> Option<bool> {
+        let enough = match self.matched * 100 / self.raw.max(1) {
+            0..25 => 60,
+            25..50 => 80,
+            _ => 95,
+        };
+        let others = self.matched.min(self.sorted);
+        // Tables in several versions, and those whose rows come again, lose half as much again as the marks say.
+        let of_all = others * 200u64.saturating_sub(saved as u64 * 3) / 200;
+        if self.predicted * 100 >= of_all * 105 {
+            Some(false)
+        } else if self.predicted * 100 < others * enough && self.predicted * 100 < of_all * 95 {
+            Some(true)
+        } else {
+            None
+        }
+    }
     /// LZ gains more from the full window than sorting does from full blocks, so it wins near-ties. Next to machine code it
     /// always does: programs are full of tables that repeat each other in ways a sample does not show. `sees_all`: that window is all there
     /// is. Then a sample says still less about data that repeats itself so much that hardly anything of it is left.
     pub fn verdict(&self, next_to_code: bool, sees_all: bool) -> Lane {
-        let lead = if sees_all && self.matched * 10 < self.raw { 20 } else { 3 };
+        // in thousandths
+        let lead = match sees_all {
+            true if self.matched * 10 < self.raw => 200,
+            true => 30,
+            false => 39,
+        };
         if self.predicted * 100 < self.sorted.min(self.matched) * 98 {
             Lane::Samples
-        } else if !next_to_code && self.sorted * 100 < self.matched * (100 - lead) {
+        } else if !next_to_code && self.sorted * 1000 < self.matched * (1000 - lead) {
             Lane::Table
         } else {
             Lane::Code
@@ -472,17 +523,14 @@ impl Trial {
 /// Sorting needs a good part of a hundred kilobytes to show what it can do; pictures and sound are known sooner.
 pub const TRIAL: usize = 128 * 1024;
 pub const SHAPE_TRIAL: usize = 40 * 1024;
+/// If two ways are close to each other and there is time: so much, from so many places.
+pub const CLOSE_TRIAL: usize = 512 * 1024;
+const CLOSE_PARTS: usize = 16;
 
+/// What is tried. The memory for each way of doing it is only there while that lasts: in an arena, all of them use the same.
 #[derive(Default)]
 pub struct TrialSpace {
-    sort: bwt::Workspace,
-    runs: runs::Workspace,
-    lz: lz::Workspace,
-    samples: samples::Workspace,
-    quick: quick::Workspace,
     sample: Buffer<u8>,
-    sorted: Buffer<u8>,
-    out: Buffer<u8>,
 }
 impl TrialSpace {
     fn take_sample(&mut self, d: &[u8]) {
@@ -506,20 +554,39 @@ impl TrialSpace {
         self.sample[size..].fill(0);
         size
     }
-    /// What the first n bytes of the sample take, sorted.
-    fn sort(&mut self, n: usize) -> u64 {
-        self.sorted.resize(n + SLACK);
-        self.out.resize(runs::bound(n) + SLACK);
+    /// What the first n bytes of the sample take, sorted. `weighs`: also with the coder for those who have the time.
+    fn sort(&self, n: usize, weighs: bool) -> u64 {
+        let _stage = unsafe { stage() };
+        let mut sorted = Buffer::<u8>::with_size(n + SLACK);
         let mut start = [0];
+        unsafe { bwt::forward(self.sample.ptr(), n, sorted.mut_ptr(), &mut start, &mut bwt::Workspace::default()) };
+        let mut out = Buffer::<u8>::with_size(runs::bound(n) + SLACK);
+        let quick = or(unsafe { runs::encode(sorted.ptr(), n, out.mut_ptr(), &mut runs::Workspace::default()) }, n);
+        if !weighs {
+            return quick as u64;
+        }
+        let space = &mut weighed::Workspace::default();
+        or(unsafe { weighed::encode(sorted.ptr(), n, out.mut_ptr(), space) }, n).min(quick) as u64
+    }
+    /// The same with a search for matches; 0: it does not shrink.
+    fn find_matches(&self, n: usize, of: lz::Contents, effort: lz::Effort) -> u64 {
+        let _stage = unsafe { stage() };
+        let mut out = Buffer::<u8>::with_size(lz::bound(n) + SLACK);
         unsafe {
-            bwt::forward(self.sample.ptr(), n, self.sorted.mut_ptr(), &mut start, &mut self.sort);
-            or(runs::encode(self.sorted.ptr(), n, self.out.mut_ptr(), &mut self.runs), n) as u64
+            lz::encode(self.sample.ptr(), 0, n, of, &[], effort, out.mut_ptr(), &mut lz::Workspace::default()) as u64
         }
     }
-    /// The same with a fast search for matches; 0: it does not shrink.
-    fn find_matches(&mut self, n: usize) -> u64 {
-        self.out.resize(lz::bound(n) + SLACK);
-        unsafe { lz::encode(self.sample.ptr(), 0, n, &[], lz::Effort::Fast, self.out.mut_ptr(), &mut self.lz) as u64 }
+    /// The same with the quick codec.
+    fn pack_quickly(&self, n: usize) -> u64 {
+        let _stage = unsafe { stage() };
+        let mut out = Buffer::<u8>::with_size(quick::bound(n) + SLACK);
+        unsafe { quick::encode(self.sample.ptr(), n, out.mut_ptr(), &mut quick::Workspace::default()) as u64 }
+    }
+    /// The same foretold by many contexts.
+    fn mix(&self, n: usize) -> u64 {
+        let _stage = unsafe { stage() };
+        let mut out = Buffer::<u8>::with_size(n + SLACK);
+        or(unsafe { mix::encode(self.sample.ptr(), n, out.mut_ptr(), &mut mix::Workspace::default()) }, n) as u64
     }
 }
 const fn or(coded: usize, size: usize) -> usize {
@@ -531,25 +598,97 @@ const fn or(coded: usize, size: usize) -> usize {
 /// Sorted.
 pub fn try_sorting(data: &[u8], ws: &mut TrialSpace) -> u64 {
     ws.take_sample(data);
-    ws.sort(data.len())
+    ws.sort(data.len(), false)
+}
+/// How the numbers lie that something could consist of.
+#[derive(Clone, Copy)]
+pub enum Numbers<'a> {
+    Samples(&'a samples::Shape),
+    /// Seen from so many bytes in front of the data.
+    Table(&'a columns::Layout, usize),
+}
+/// What of a table takes column by column, from its middle. `at`: how much lies in front of `data`.
+fn code_table(data: &[u8], layout: &columns::Layout, at: usize) -> u64 {
+    let _stage = unsafe { stage() };
+    let coded = unsafe { columns::encode(data, &layout.moved(at as i64), &mut columns::Workspace::default()) };
+    coded.map_or(data.len(), |x| x.len()) as u64
+}
+/// Tables that are going to share a block of the quick codec. That sees what they have in common, which may be nearly everything if they are versions of each other.
+pub struct Neighbours {
+    all: Buffer<u8>,
+    size: usize,
+    /// How many bytes they take as tables.
+    apart: u64,
+}
+impl Neighbours {
+    pub const MOST: usize = quick::MAX_BLOCK;
+    pub fn new() -> Self {
+        Self { all: Buffer::with_size(Self::MOST + SLACK), size: 0, apart: 0 }
+    }
+    pub fn has_room_for(&self, size: usize) -> bool {
+        self.size + size <= Self::MOST
+    }
+    pub fn add(&mut self, data: &[u8], table: Option<(&columns::Layout, usize)>) {
+        self.all[self.size..][..data.len()].copy_from_slice(data);
+        self.size += data.len();
+        self.apart += table.map_or(data.len() as u64, |(layout, at)| code_table(data, layout, at));
+    }
+    pub fn are_tables(mut self) -> bool {
+        self.all[self.size..].fill(0);
+        let _stage = unsafe { stage() };
+        let mut out = Buffer::<u8>::with_size(quick::bound(self.size) + SLACK);
+        let mut ws = quick::Workspace::default();
+        let coded = unsafe { quick::encode(self.all.ptr(), self.size, out.mut_ptr(), &mut ws) };
+        self.apart * 100 < or(coded, self.size) as u64 * 97
+    }
+}
+/// Whether a table is better off as one, if a small sample has not told: this one is larger. `before`: what the small one has said.
+pub fn is_table_in_more(
+    before: &Trial, data: &[u8], (layout, at): (&columns::Layout, usize), effort: lz::Effort, ws: &mut TrialSpace,
+) -> bool {
+    let n = data.len().min(CLOSE_TRIAL);
+    let from = (data.len() - n) / 2;
+    let some = &data[from..][..n];
+    let predicted = code_table(some, layout, at + from);
+    let of = lz::Contents::Other;
+    let sorted = try_sorting(some, ws);
+    let matched = match effort {
+        lz::Effort::Quick => try_matches(some, false, ws),
+        _ => as_with(effort, or(ws.find_matches(n, of, lz::Effort::Fast) as usize, n) as u64, n as u64, of),
+    };
+    // What has gained from there being more is going to gain more.
+    let goes_on = |now: u64, before_that: u64| {
+        let expected = before_that * n as u64 / before.raw;
+        if now * 100 < expected * 95 { now * now / expected * now / expected } else { now }
+    };
+    predicted * 100 < goes_on(sorted, before.sorted).min(goes_on(matched, before.matched)) * 97
 }
 /// As numbers.
-pub fn try_numbers(data: &[u8], shape: &samples::Shape, ws: &mut TrialSpace) -> u64 {
+pub fn try_numbers(data: &[u8], numbers: Numbers) -> u64 {
+    let shape = match numbers {
+        Numbers::Samples(shape) => shape,
+        Numbers::Table(layout, at) => {
+            let most = data.len().min(TRIAL);
+            let from = (data.len() - most) / 2;
+            return code_table(&data[from..][..most], layout, at + from) * data.len() as u64 / most as u64;
+        }
+    };
     // rows of pictures need some rows to learn from, and larger samples are fewer
     let frame = usize::from(shape.width) * usize::from(shape.channels);
     let least = SHAPE_TRIAL * usize::from(shape.width.max(2)) / 2;
     let most = data.len().min((12 * shape.row as usize * frame).clamp(least, 4 * SHAPE_TRIAL));
     let from = (data.len() - most) / 2 / frame * frame;
-    code_numbers(&data[from..][..most], shape, ws) * data.len() as u64 / most as u64
+    code_numbers(&data[from..][..most], shape) * data.len() as u64 / most as u64
 }
 /// How many bytes all of these take as numbers.
-fn code_numbers(data: &[u8], shape: &samples::Shape, ws: &mut TrialSpace) -> u64 {
+fn code_numbers(data: &[u8], shape: &samples::Shape) -> u64 {
     let (n, mut shape) = (data.len(), *shape);
     if !shape.settle(data) {
         return n as u64;
     }
-    ws.out.resize(samples::bound(n) + SLACK);
-    let coded = unsafe { samples::encode(data.as_ptr(), n, &shape, ws.out.mut_ptr(), &mut ws.samples) };
+    let _stage = unsafe { stage() };
+    let mut out = Buffer::<u8>::with_size(samples::bound(n) + SLACK);
+    let coded = unsafe { samples::encode(data.as_ptr(), n, &shape, out.mut_ptr(), &mut samples::Workspace::default()) };
     if coded != 0 { coded as u64 } else { n as u64 }
 }
 /// With the quick search for matches; for data that is `packed` already the quick codec shows whether anything can be
@@ -557,16 +696,93 @@ fn code_numbers(data: &[u8], shape: &samples::Shape, ws: &mut TrialSpace) -> u64
 pub fn try_matches(data: &[u8], packed: bool, ws: &mut TrialSpace) -> u64 {
     let n = data.len();
     ws.take_sample(data);
-    ws.out.resize(lz::bound(n).max(quick::bound(n)) + SLACK);
-    let (sample, out) = (ws.sample.ptr(), ws.out.mut_ptr());
-    let coded = unsafe {
-        if packed {
-            quick::encode(sample, n, out, &mut ws.quick)
-        } else {
-            lz::encode(sample, 0, n, &[], lz::Effort::Quick, out, &mut ws.lz)
-        }
+    let of = lz::Contents::Other;
+    let coded =
+        if packed { ws.pack_quickly(n) } else { as_in_all(ws.find_matches(n, of, lz::Effort::Quick), n as u64, of) };
+    or(coded as usize, n) as u64
+}
+
+/// Of data that hardly shrinks: whether LZ gets clearly more out of it than the quick codec does. Photographs and what is packed already are not worth the time, but floating-point numbers are:
+/// for them it counts at which place in a number a byte stands, and only LZ looks at that. `coded`, `packed`: what `try_matches()` says and has been told.
+pub fn needs_strong_coding(data: &[u8], packed: bool, coded: u64, ws: &mut TrialSpace) -> bool {
+    let n = data.len() as u64;
+    if coded * 10 <= n * 9 || coded * 100 > n * 98 {
+        return false;
+    }
+    let (quick, strong) = if packed {
+        // that is slow, so half of it has to do
+        let some = &data[data.len() / 4..][..data.len() / 2];
+        ws.take_sample(some);
+        let (size, of) = (some.len() as u64, lz::Contents::Other);
+        (coded, as_in_all(ws.find_matches(some.len(), of, lz::Effort::Quick), size, of) * n / size.max(1))
+    } else {
+        ws.take_sample(data);
+        (ws.pack_quickly(data.len()), coded)
     };
-    or(coded, n) as u64
+    strong * 100 < quick * 97
+}
+
+/// A picture whose lines may lose their filters: its content as it is, and as `lines::undo()` has left it.
+pub struct Undone<'a> {
+    pub content: &'a [u8],
+    pub undone: &'a [u8],
+    pub lines: Lines,
+}
+impl Undone<'_> {
+    /// Some lines of it: as they are, their filters, and their dots.
+    fn part(&self, lines: Range<usize>) -> [&[u8]; 3] {
+        let (l, n) = (&self.lines, lines.len());
+        let dots = l.count + lines.start * l.size;
+        [
+            &self.content[lines.start * (l.size + 1)..][..n * (l.size + 1)],
+            &self.undone[lines],
+            &self.undone[dots..][..n * l.size],
+        ]
+    }
+}
+/// Pictures that have no more than this together get one answer ...
+pub const PARTY_OF_PICTURES: usize = 1 << 20;
+/// ... for which so much of them is tried.
+const TRIED_OF_PARTY: usize = 256 << 10;
+/// Whether neighbouring pictures take less without the filters of their lines. All of them together, as there are often variants of the same picture, and
+/// LZ only finds what they have in common if either all of them have lost their filters or none. Of larger ones it is the middle.
+pub fn is_better_without_filters(party: &[Undone], ws: &mut TrialSpace) -> bool {
+    let (mut together, mut others): (Vec<u8>, Vec<u8>) = (heap::list(TRIED_OF_PARTY), heap::list(TRIED_OF_PARTY));
+    let mut numbers = 0;
+    let share = TRIED_OF_PARTY / party.len();
+    let mut seen: HashSet<u64> = HashSet::new();
+    for p in party {
+        // the same one again is a copy, whatever it looks like
+        seen.make_room();
+        if !seen.insert(hash_bytes(p.content)) {
+            continue;
+        }
+        let l = &p.lines;
+        let count = l.count.min((share / (l.size + 1)).max(1));
+        let first = (l.count - count) / 2;
+        let [as_it_is, filters, dots] = p.part(first..first + count);
+        together.add_all(as_it_is);
+        others.add_all(filters);
+        // the dots go where they are going to go later
+        let (n, shape) = (dots.len() as u64, l.shape());
+        if shape.valid() && (l.count * l.size) as u64 >= LEAST_DOTS {
+            ws.take_sample(dots);
+            let matched = ws.find_matches(dots.len(), lz::Contents::Other, lz::Effort::Fast);
+            let matched = numbers_as_with(lz::Effort::Thorough, if matched == 0 { n } else { matched.min(n) }, n);
+            let predicted = code_numbers(dots, &shape);
+            if predicted * 100 < matched * 98 {
+                numbers += predicted;
+                continue;
+            }
+        }
+        others.add_all(dots);
+    }
+    let [as_they_are, others] = [together, others].map(|b| {
+        ws.take_sample(&b);
+        or(ws.find_matches(b.len(), lz::Contents::Other, lz::Effort::Normal) as usize, b.len()) as u64
+    });
+    // In the archive LZ knows a lot more that such a picture can have something in common with, and the models for samples do not. So only a clear gain is one.
+    (numbers + others) * 100 < as_they_are * 97
 }
 
 /// Whether samples that were only guessed at stand a trial against LZ. Debug information and many tables look like samples of three or four bytes at first,
@@ -574,45 +790,83 @@ pub fn try_matches(data: &[u8], packed: bool, ws: &mut TrialSpace) -> u64 {
 /// middle of something else. `sees_all`: with all other data in one window LZ makes far more of what repeats itself than can be seen here,
 /// so where it finds a good deal already, numbers have to be clearly better.
 pub fn stand_a_trial(sample: &[u8], shape: &samples::Shape, sees_all: bool, ws: &mut TrialSpace) -> bool {
-    let (matched, predicted) = (try_matches(sample, false, ws), code_numbers(sample, shape, ws));
+    let (matched, predicted) = (try_matches(sample, false, ws), code_numbers(sample, shape));
     let most = if sees_all && matched * 2 < sample.len() as u64 { 80 } else { 97 };
     predicted * 100 < matched * most
 }
 
-/// The trial searches the fast way, which leaves some percent behind.
-const fn as_with(effort: lz::Effort, coded: u64) -> u64 {
-    coded * if matches!(effort, lz::Effort::Normal) { 90 } else { 88 } / 100
+/// The models of LZ get to know what they code sooner than others do, so a small sample makes it look better than it is for all there is.
+const fn as_in_all(coded: u64, size: u64, of: lz::Contents) -> u64 {
+    let ahead = match (of, size >> 10) {
+        (lz::Contents::Other, _) => 9,
+        (_, 0..64) => 24,
+        (_, 64..256) => 19,
+        (_, 256..768) => 11,
+        _ => 7,
+    };
+    coded * (1000 + ahead) / 1000
+}
+/// What the search that is going to be used would make of a sample of `size` bytes: that of the trial is the fast one, which leaves some percent behind.
+const fn as_with(effort: lz::Effort, coded: u64, size: u64, of: lz::Contents) -> u64 {
+    as_in_all(coded * if matches!(effort, lz::Effort::Normal) { 90 } else { 88 } / 100, size, of)
 }
 /// Of numbers that hardly shrink this way even the best search cannot make much more.
 fn numbers_as_with(effort: lz::Effort, coded: u64, size: u64) -> u64 {
-    let most = as_with(effort, coded);
+    let most = as_with(effort, coded, size, lz::Contents::Other);
     most + (coded - most) * (2 * coded).saturating_sub(size) / size.max(1)
 }
-/// Tries text sorted and with LZ: `size` bytes of it, from as many places as there are `parts`, because a piece can hold files that
-/// have little in common. Returns what is left of a byte in both ways.
-pub fn try_text(data: &[u8], size: usize, parts: usize, effort: lz::Effort, ws: &mut TrialSpace) -> [f32; 2] {
+/// Tries text sorted, with LZ and, if somebody has the time (`mixes`), foretold by many contexts: `size` bytes of it, from as many places as there are
+/// `parts`, because a piece can hold files that have little in common. Returns what is left of a byte in each way.
+pub fn try_text(
+    data: &[u8], size: usize, parts: usize, effort: lz::Effort, mixes: bool, ws: &mut TrialSpace,
+) -> [f32; 3] {
     let n = ws.take_samples(data, size, parts);
-    let (sorted, coded) = (ws.sort(n), ws.find_matches(n));
-    let matched = if coded != 0 { as_with(effort, coded) } else { n as u64 };
-    [sorted, matched].map(|x| x as f32 / n.max(1) as f32)
+    let (sorted, coded) = (ws.sort(n, mixes), ws.find_matches(n, lz::Contents::Text, lz::Effort::Fast));
+    let matched = if coded != 0 { as_with(effort, coded, n as u64, lz::Contents::Text) } else { n as u64 };
+    let mixed = if mixes { ws.mix(n) } else { n as u64 };
+    [sorted, matched, mixed].map(|x| x as f32 / n.max(1) as f32)
 }
 
-/// Tries `most` bytes from the middle of `data`. `shape` is none unless the data looks like numbers. `effort`: with which LZ
-/// will work if it is chosen.
+/// Tries `most` bytes from the middle of `data`. `numbers` is none unless it looks like some. `effort`: with which LZ
+/// will work if it is chosen. `alone`: all that is decided about comes from the same file.
 pub fn try_middle(
-    data: &[u8], most: usize, shape: Option<&samples::Shape>, effort: lz::Effort, ws: &mut TrialSpace,
+    data: &[u8], most: usize, numbers: Option<Numbers>, effort: lz::Effort, alone: bool, ws: &mut TrialSpace,
 ) -> Trial {
     let size = data.len().min(most);
     let middle = &data[(data.len() - size) / 2..][..size];
     let n = size as u64;
-    let mut t = Trial { raw: n, sorted: try_sorting(middle, ws), matched: n, predicted: n, hopeless: false };
-    let coded = ws.find_matches(size);
-    if coded != 0 {
-        t.matched =
-            if shape.is_some() { numbers_as_with(effort, coded.min(n), n) } else { as_with(effort, coded).min(n) };
+    let mut t = Trial {
+        raw: n,
+        sorted: try_sorting(middle, ws),
+        matched: n,
+        predicted: n,
+        hopeless: false,
+        needs_strong: false,
+    };
+    let mut coded = ws.find_matches(size, lz::Contents::Other, lz::Effort::Fast);
+    // Sorting gains more from more data than a search for matches does. Where it is not far behind in so little, some more from all over the piece shows who is ahead
+    // in the end: tables of a database went the wrong way without that, which cost 15 %. Where files follow each other, or the search finds clearly more in more
+    // data, it is going to find still more in all there is, and no sample says how much.
+    let of = lz::Contents::Other;
+    let is_close = coded != 0 && t.sorted * 100 < as_with(effort, coded, n, of) * 112;
+    if effort == lz::Effort::Thorough && alone && numbers.is_none() && is_close && data.len() >= 2 * most {
+        let more = ws.take_samples(data, CLOSE_TRIAL, CLOSE_PARTS);
+        let of_size = |coded: u64| if coded == 0 { n } else { coded * n / more as u64 };
+        let (sorted, matched) = (ws.sort(more, false), ws.find_matches(more, lz::Contents::Other, lz::Effort::Fast));
+        let (sorted, matched) = (of_size(sorted), of_size(matched));
+        if sorted * 100 < as_with(effort, matched, n, of) * 95 && matched * 100 > coded * 90 {
+            (t.sorted, coded) = (sorted, matched);
+        }
     }
-    if let Some(shape) = shape {
-        t.predicted = try_numbers(data, shape, ws) * n / data.len() as u64;
+    if coded != 0 {
+        t.matched = if matches!(numbers, Some(Numbers::Samples(_))) {
+            numbers_as_with(effort, coded.min(n), n)
+        } else {
+            as_with(effort, coded, n, of).min(n)
+        };
+    }
+    if let Some(numbers) = numbers {
+        t.predicted = try_numbers(data, numbers) * n / data.len() as u64;
     }
     t.hopeless = t.sorted.min(if coded != 0 { coded } else { n }).min(t.predicted) * 100 > n * 98;
     t
@@ -662,7 +916,57 @@ mod tests {
                 for x in [percent[0], percent[2]] {
                     assert!(if again { (40..60).contains(&x) } else { x == 0 }, "{percent:?}");
                 }
+                // of two copies one has to be stored, but hardly anything of what stands in twenty places
+                let saved = [0, 1, 2].map(|i| found.saved((2 * i * m, 2 * (i + 1) * m)));
+                assert!(saved[1] <= percent[1] && saved[1] * 10 > percent[1] * 9, "{saved:?} of {percent:?}");
+                assert!([0, 2].iter().all(|&i| saved[i].abs_diff(percent[i] / 2) <= 1), "{saved:?} of {percent:?}");
             }
+        }
+    }
+
+    #[test]
+    fn tables_or_not() {
+        let trial = |matched, predicted| Trial {
+            raw: 1000,
+            sorted: 900,
+            matched,
+            predicted,
+            hopeless: false,
+            needs_strong: false,
+        };
+        let all = |matched, saved, predicted: [u64; 3]| predicted.map(|x| trial(matched, x).is_table(saved));
+        const CLEAR_OPEN_NOT: [Option<bool>; 3] = [Some(true), None, Some(false)];
+        assert_eq!(all(500, 0, [470, 500, 530]), CLEAR_OPEN_NOT);
+        // the more LZ finds in a sample already, the clearer it has to be
+        assert_eq!(all(400, 0, [310, 330, 420]), CLEAR_OPEN_NOT);
+        assert_eq!(all(200, 0, [110, 130, 210]), CLEAR_OPEN_NOT);
+        // LZ would leave a quarter of it if it sees everything, and nothing in the end
+        assert_eq!(all(500, 50, [110, 125, 135]), CLEAR_OPEN_NOT);
+        assert_eq!(all(500, 70, [1, 100, 470]), [Some(false); 3]);
+    }
+
+    /// A smooth picture with some noise is better off without filters. Lines that repeat others only do that as long as nobody touches their filters.
+    #[test]
+    fn lines_with_and_without_filters() {
+        let l = Lines { count: 120, size: 900, step: 3 };
+        let noise = random(l.whole(), 5);
+        let dot = |y: usize, x: usize| ((x / 9 + y + x % 3 * 50) as u8).wrapping_add(noise[y * l.size + x] % 7);
+        let dots = (0..l.count).flat_map(|y| (0..l.size).map(move |x| (y, x))).map(|(y, x)| dot(y, x));
+        let smooth: Vec<u8> = (0..l.count).map(|y| 1 + (y % 4) as u8).chain(dots).collect();
+        // what the filter has left of every line is the same, whatever lies above
+        let line: Vec<u8> = [4].into_iter().chain(random(l.size, 6)).collect();
+        let again = line.repeat(l.count);
+        let mut ws = TrialSpace::default();
+        for is_smooth in [true, false] {
+            let (mut content, mut undone) = (again.clone(), smooth.clone());
+            if is_smooth {
+                assert!(crate::codec::lines::redo(&undone, &l, 0..l.count, &mut content));
+            } else {
+                assert!(crate::codec::lines::undo(&content, &l, &mut undone));
+            }
+            let one = || Undone { content: &content, undone: &undone, lines: l };
+            assert_eq!(is_better_without_filters(&[one()], &mut ws), is_smooth);
+            assert_eq!(is_better_without_filters(&[one(), one(), one()], &mut ws), is_smooth);
         }
     }
 
@@ -685,7 +989,7 @@ mod tests {
         let mut mixed = vec![b' '; 300_000];
         mixed[..100_000].copy_from_slice(&random(100_000, 1));
         mixed[250_000..].copy_from_slice(&random(50_000, 2));
-        for left in try_text(&mixed, 64_000, 16, lz::Effort::Fast, &mut ws) {
+        for left in try_text(&mixed, 64_000, 16, lz::Effort::Fast, true, &mut ws) {
             assert!((0.4..0.6).contains(&left), "{left}");
         }
     }

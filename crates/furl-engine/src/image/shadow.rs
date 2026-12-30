@@ -1,7 +1,7 @@
-//! A shadow copy of a volume: what was on it at one moment, although everybody goes on writing to it. Windows makes one for programs with
-//! administrator rights, and takes it away again when they let go of it or end, however that may happen.
+//! Shadow copies of volumes: what was on them at one moment, although everybody goes on writing to them. Windows makes them for programs with
+//! administrator rights, and takes them away again when they let go of them or end, however that may happen.
 //!
-//! `tools/image-test.ps1` tries it on a volume of a virtual disk that is in use, with administrator rights; the other tests have the whole conversation with a
+//! `tools/image-test.ps1` and `tools/boot-test.ps1` try it on virtual disks that are in use, with administrator rights; the other tests have the whole conversation with a
 //! stand-in, and see how Windows refuses it without these rights. It follows vsbackup.h of the Windows SDK 10.0.26100, from which the numbers of the functions come
 //! (Microsoft's compiler, asked where calls through this interface go, says the same), and Microsoft's own sample (vshadow) with "-nw": no program is asked to write
 //! down first what it has in memory, so files are as they would be after a power failure, but with all that was written.
@@ -83,13 +83,34 @@ impl Backup {
         let f: unsafe extern "system" fn(This, u8, u8, i32, u8) -> HRESULT = self.0.function(6); // SetBackupState
         check(f(self.0.raw(), 1, 1, FULL_BACKUP, 0))
     }
-    /// Returns the name of the copy.
-    unsafe fn copy(&self, volume: &[u16]) -> core::result::Result<GUID, HRESULT> {
-        let (mut set, mut id) = (NOBODY, NOBODY);
+    /// Whether Windows can copy this volume at all. No answer is no reason to read it while others write to it.
+    unsafe fn can_copy(&self, volume: &[u16]) -> core::result::Result<bool, HRESULT> {
+        let mut can = 0;
+        let f: unsafe extern "system" fn(This, GUID, *const u16, *mut i32) -> HRESULT = self.0.function(44); // IsVolumeSupported
+        match f(self.0.raw(), NOBODY, volume.as_ptr(), &mut can) {
+            r if NOT_SUPPORTED.contains(&r) => Ok(false),
+            r => check(r).map(|()| can != 0),
+        }
+    }
+    /// Copies them all at the same moment and returns the names of the copies. If there are several, those are left out that cannot be copied.
+    unsafe fn copy(&self, volumes: &[Vec<u16>]) -> core::result::Result<Vec<Option<GUID>>, HRESULT> {
+        let mut set = NOBODY;
         let f: unsafe extern "system" fn(This, *mut GUID) -> HRESULT = self.0.function(36); // StartSnapshotSet
         check(f(self.0.raw(), &mut set))?;
-        let f: unsafe extern "system" fn(This, *const u16, GUID, *mut GUID) -> HRESULT = self.0.function(37); // AddToSnapshotSet
-        check(f(self.0.raw(), volume.as_ptr(), NOBODY, &mut id))?;
+        let mut ids = Vec::new();
+        for volume in volumes {
+            if volumes.len() > 1 && !self.can_copy(volume)? {
+                ids.push(None);
+                continue;
+            }
+            let mut id = NOBODY;
+            let f: unsafe extern "system" fn(This, *const u16, GUID, *mut GUID) -> HRESULT = self.0.function(37); // AddToSnapshotSet
+            check(f(self.0.raw(), volume.as_ptr(), NOBODY, &mut id))?;
+            ids.push(Some(id));
+        }
+        if ids.iter().all(Option::is_none) {
+            return Err(NOT_SUPPORTED[0]);
+        }
         let mut going: *mut *const *const c_void = null_mut();
         let f: unsafe extern "system" fn(This, *mut *mut *const *const c_void) -> HRESULT = self.0.function(38); // DoSnapshotSet
         check(f(self.0.raw(), &mut going))?;
@@ -101,7 +122,7 @@ impl Backup {
         let f: unsafe extern "system" fn(This, *mut HRESULT, *mut i32) -> HRESULT = going.function(5);
         check(f(going.raw(), &mut result, null_mut()))?;
         check(result)?;
-        if result == FINISHED { Ok(id) } else { Err(result) }
+        if result == FINISHED { Ok(ids) } else { Err(result) }
     }
     /// Where the copy can be read.
     unsafe fn device(&self, id: GUID, free: Free) -> core::result::Result<PathBuf, HRESULT> {
@@ -118,6 +139,8 @@ impl Backup {
         Ok(name.into())
     }
 }
+/// Where the copies are, in the order of the volumes. None for one that is left out.
+type Copies = core::result::Result<Vec<Option<PathBuf>>, HRESULT>;
 type Free = unsafe extern "system" fn(*mut Properties);
 type Create = unsafe extern "system" fn(*mut *mut *const *const c_void) -> HRESULT;
 type Initialize = unsafe extern "system" fn(*const c_void, u32) -> HRESULT;
@@ -175,8 +198,8 @@ impl Functions {
             })
         }
     }
-    /// Makes a copy, tells where it is, and keeps it until nobody `needs` it any more.
-    fn run(&self, volume: &str, tell: &dyn Fn(core::result::Result<PathBuf, HRESULT>), needs: &dyn Fn()) {
+    /// Makes the copies, tells where they are, and keeps them until nobody `needs` them any more.
+    fn run(&self, volumes: &[String], tell: &dyn Fn(Copies), needs: &dyn Fn()) {
         unsafe {
             if let Err(e) = check((self.initialize)(null_mut(), ALL_THREADS)) {
                 return tell(Err(e));
@@ -192,16 +215,17 @@ impl Functions {
                 check((self.create)(&mut backup))?;
                 let backup = Backup(Object(backup));
                 backup.begin()?;
-                let name: Vec<u16> = volume.encode_utf16().chain([0]).collect();
-                let id = backup.copy(&name)?;
-                let device = backup.device(id, self.free)?;
-                Ok((backup, device))
+                let names: Vec<Vec<u16>> = volumes.iter().map(|v| v.encode_utf16().chain([0]).collect()).collect();
+                let ids = backup.copy(&names)?;
+                let device = |id: Option<GUID>| id.map(|id| backup.device(id, self.free)).transpose();
+                let devices = ids.into_iter().map(device).collect::<core::result::Result<Vec<_>, _>>()?;
+                Ok((backup, devices))
             };
             match make() {
-                Ok((backup, device)) => {
-                    tell(Ok(device));
+                Ok((backup, devices)) => {
+                    tell(Ok(devices));
                     needs();
-                    drop(backup); // and with it the copy
+                    drop(backup); // and with it the copies
                 }
                 Err(e) => tell(Err(e)),
             }
@@ -210,16 +234,17 @@ impl Functions {
     }
 }
 
-/// It goes with this.
+/// The copies go with this.
 pub struct Shadow {
-    device: PathBuf,
+    devices: Vec<Option<PathBuf>>,
     done: Option<Sender<()>>,
-    /// Everything that Windows wants to hear about it comes from there.
+    /// Everything that Windows wants to hear about them comes from there.
     thread: Option<JoinHandle<()>>,
 }
 impl Shadow {
-    /// `volume`: "C:\"; `drive`: what messages call it.
-    pub fn of(volume: &str, drive: &Path) -> Res<Self> {
+    /// `volumes`: "C:\", or as Windows itself calls them; `drive`: what messages say. One volume alone has to be copied; of several, those are left
+    /// out of which Windows cannot make copies.
+    pub fn of(volumes: &[String], drive: &Path) -> Res<Self> {
         let failed = |code: HRESULT| -> Fault {
             let what = match code {
                 ACCESS_DENIED => "Making an image of a drive takes administrator rights.",
@@ -237,18 +262,19 @@ impl Shadow {
         };
         let functions = Functions::load().ok_or_else(|| failed(NOT_SUPPORTED[0]))?;
         let ((tell, hear), (done, needs)) = (channel(), channel::<()>());
-        let volume = volume.to_string();
+        let volumes = volumes.to_vec();
         let run = move || {
             let tell = |r| _ = tell.send(r);
-            functions.run(&volume, &tell, &|| _ = needs.recv());
+            functions.run(&volumes, &tell, &|| _ = needs.recv());
         };
         let thread = std::thread::Builder::new().name("furl shadow copy".into()).spawn(run);
         let thread = thread.map_err(|_| Fault::from(Error::from(Errc::OutOfMemory)))?;
-        let device = hear.recv().unwrap_or(Err(NOT_SUPPORTED[0])).map_err(failed)?;
-        Ok(Self { device, done: Some(done), thread: Some(thread) })
+        let devices = hear.recv().unwrap_or(Err(NOT_SUPPORTED[0])).map_err(failed)?;
+        Ok(Self { devices, done: Some(done), thread: Some(thread) })
     }
-    pub fn device(&self) -> &Path {
-        &self.device
+    /// In the order of the volumes.
+    pub fn devices(&self) -> &[Option<PathBuf>] {
+        &self.devices
     }
 }
 impl Drop for Shadow {
@@ -292,8 +318,11 @@ mod tests {
             CALLS.with_borrow_mut(|c| c.push(format!("{name}{with}")));
             if FAILS.get() == name { NO_ROOM } else { 0 }
         }
-        const COPY: GUID = GUID { data1: 7, data2: 8, data3: 9, data4: [1; 8] };
-        const NAME: &[u16] = &[b'\\' as u16, b'?' as u16, b'5' as u16, 0];
+        const NAMES: [&[u16]; 2] = [&[b'?' as u16, b'0' as u16, 0], &[b'?' as u16, b'1' as u16, 0]];
+        unsafe fn text(name: *const u16) -> String {
+            let name: Vec<u16> = (0..).map(|i| *name.add(i)).take_while(|c| *c != 0).collect();
+            String::from_utf16_lossy(&name)
+        }
 
         unsafe extern "system" fn begin(_: This, document: *const u16) -> HRESULT {
             call("begin", format!(" {}", document.is_null()))
@@ -309,9 +338,17 @@ mod tests {
             call("set", String::new())
         }
         unsafe extern "system" fn volume(_: This, name: *const u16, by: GUID, id: *mut GUID) -> HRESULT {
-            *id = COPY;
-            let name: Vec<u16> = (0..).map(|i| *name.add(i)).take_while(|c| *c != 0).collect();
-            call("volume", format!(" {} {}", String::from_utf16_lossy(&name), by.data1))
+            // the copies have numbers
+            let before = CALLS.with_borrow(|c| c.iter().filter(|c| c.starts_with("volume")).count());
+            *id = GUID { data1: 7 + before as u32, data2: 8, data3: 9, data4: [1; 8] };
+            call("volume", format!(" {} {}", text(name), by.data1))
+        }
+        /// Everything can be copied but F: and N:, and there are two ways to say so.
+        unsafe extern "system" fn supported(_: This, by: GUID, name: *const u16, can: *mut i32) -> HRESULT {
+            let name = text(name);
+            *can = i32::from(!name.starts_with('F'));
+            let result = call("supported", format!(" {name} {}", by.data1));
+            if name.starts_with('N') { NOT_SUPPORTED[1] } else { result }
         }
         unsafe extern "system" fn make(_: This, going: *mut *mut *const *const c_void) -> HRESULT {
             static OBJECT: Table = Table::new(&[(2, let_go as *const c_void), (4, wait as _), (5, ask as _)]);
@@ -326,7 +363,7 @@ mod tests {
             call("ask", String::new())
         }
         unsafe extern "system" fn properties(_: This, id: GUID, p: *mut Properties) -> HRESULT {
-            (*p).device = NAME.as_ptr();
+            (*p).device = NAMES[id.data1 as usize - 7].as_ptr();
             call("properties", format!(" {}", id.data1))
         }
         unsafe extern "system" fn let_go(_: This) -> u32 {
@@ -363,6 +400,7 @@ mod tests {
                 (37, volume as _),
                 (38, make as _),
                 (42, properties as _),
+                (44, supported as _),
             ]);
             *object = OBJECT.object();
             call("create", String::new())
@@ -390,18 +428,20 @@ mod tests {
     #[test]
     fn the_whole_conversation() {
         use std::cell::RefCell;
-        let run = |fails: &'static str| {
+        let run_with = |volumes: &[&str], fails: &'static str| {
             stand_in::FAILS.set(fails);
             stand_in::CALLS.take();
             let told = RefCell::new(None);
             let tell = |r| *told.borrow_mut() = Some(r);
             // the copy is there until nobody needs it any more
             let needs = || stand_in::CALLS.with_borrow_mut(|c| c.push("reading".into()));
-            stand_in::functions().run("X:\\", &tell, &needs);
+            let volumes: Vec<String> = volumes.iter().map(|v| v.to_string()).collect();
+            stand_in::functions().run(&volumes, &tell, &needs);
             (told.into_inner().expect("an answer"), stand_in::CALLS.take())
         };
-        let (device, calls) = run("");
-        assert_eq!(device, Ok(PathBuf::from("\\?5")));
+        let run = |fails| run_with(&["X:\\"], fails);
+        let (devices, calls) = run("");
+        assert_eq!(devices, Ok(vec![Some("?0".into())]));
         let all = [
             "initialize 0",
             "security -1 6 2 64",
@@ -433,6 +473,41 @@ mod tests {
             assert_eq!(calls.last().unwrap(), "uninitialize", "{fails}");
         }
         assert_eq!(run("initialize"), (Err(NO_ROOM), vec!["initialize 0".to_string()]));
+
+        // several volumes at the same moment, but for one that cannot be copied
+        let (devices, calls) = run_with(&["X:\\", "F:\\", "Y:\\"], "");
+        assert_eq!(devices, Ok(vec![Some("?0".into()), None, Some("?1".into())]));
+        let set = calls.iter().position(|c| c == "set").unwrap();
+        let of_set = [
+            "set",
+            "supported X:\\ 0",
+            "volume X:\\ 0",
+            "supported F:\\ 0",
+            "supported Y:\\ 0",
+            "volume Y:\\ 0",
+            "make",
+            "wait true",
+            "ask",
+            "let go",
+            "properties 7",
+            "free",
+            "properties 8",
+            "free",
+            "reading",
+            "let go",
+            "uninitialize",
+        ];
+        assert_eq!(calls[set..], of_set);
+        assert_eq!(run_with(&["N:\\", "X:\\"], "").0, Ok(vec![None, Some("?0".into())]));
+        // if Windows does not answer that, nobody reads a volume that others may write to
+        let (devices, calls) = run_with(&["X:\\", "F:\\", "Y:\\"], "supported");
+        assert_eq!(devices, Err(NO_ROOM));
+        assert!(!calls.iter().any(|c| c == "make" || c == "reading") && calls.last().unwrap() == "uninitialize");
+        let (devices, calls) = run_with(&["F:\\", "F2:\\"], "");
+        assert_eq!(devices, Err(NOT_SUPPORTED[0]), "nothing to copy");
+        assert!(!calls.iter().any(|c| c == "make" || c == "reading") && calls.last().unwrap() == "uninitialize");
+        // one alone is not asked about, so that people hear what is wrong with it
+        assert!(!run("").1.iter().any(|c| c.starts_with("supported")));
     }
 
     #[test]
@@ -450,7 +525,7 @@ mod tests {
         assert_eq!(places, [40, 88, 104, 112, 120, 128]);
         // Tests do not touch real drives. Without the rights there is an answer before Windows looks at the name of one.
         if is_allowed() == Ok(false) {
-            let e = Shadow::of("?:\\", Path::new("?:")).err().expect("no copy");
+            let e = Shadow::of(&["?:\\".into()], Path::new("?:")).err().expect("no copy");
             assert!(matches!(e, Fault::Error(e) if e.code == Errc::AccessDenied), "it says why");
         }
     }

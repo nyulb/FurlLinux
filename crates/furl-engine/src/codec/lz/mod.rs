@@ -16,7 +16,8 @@ mod parse;
 #[cfg(feature = "testing")]
 pub use coder::encode_sequences;
 pub use coder::{decode, encode, resolve};
-pub use far::FarIndex;
+pub use far::{FarIndex, MOST_SAMPLES};
+pub use models::{ALL_BY_RECORD, BY_FOUR, BY_NOTHING, BY_RECORD, SEGMENT_HEAD}; // for tests
 pub use parse::log2_16;
 
 use super::cdf::{Cdf16, Coded};
@@ -46,7 +47,13 @@ pub struct Sequence {
 }
 unsafe impl Plain for Sequence {}
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Debug)]
+/// What a block is made of, as far as that matters here: whether numbers and records can be in it, whose bytes have their places.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Contents {
+    Text,
+    Other,
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Effort {
     /// The search of the quick codec, only within a block and without far matches; for blocks up to `quick::MAX_BLOCK`.
     Quick,
@@ -88,6 +95,7 @@ pub const fn bound(n: usize) -> usize {
 mod tests {
     use super::*;
     use crate::base::SLACK;
+    use crate::codec::Vintage;
 
     /// Working memory is sized by the block, so blocks that take the most symbols per byte must not write past it. All
     /// buffers are given far more room than they will ask for, and the rest must stay as it was.
@@ -138,12 +146,14 @@ mod tests {
             each!(fill(&mut ws));
             let effort = [Effort::Quick, Effort::Fast, Effort::Normal, Effort::Thorough][round % 4 ^ round / 4 % 4];
             let (mut out, mut back) = (Buffer::<u8>::with_size(bound(n)), Buffer::<u8>::with_size(n));
-            let size = unsafe { encode(b.as_ptr(), 0, n, &[], effort, out.mut_ptr(), &mut ws) };
+            let of = if round % 3 == 0 { Contents::Text } else { Contents::Other };
+            let size = unsafe { encode(b.as_ptr(), 0, n, of, &[], effort, out.mut_ptr(), &mut ws) };
             each!(look(&mut ws));
             if size != 0 {
                 let (mut copies, mut open) = (Vec::new(), false);
                 let to = back.mut_ptr();
-                let good = unsafe { decode(out.ptr(), size, to, n, 0, &mut copies, &mut open, &mut ws) };
+                let good =
+                    unsafe { decode(out.ptr(), size, to, n, 0, Vintage::Latest, &mut copies, &mut open, &mut ws) };
                 assert!(good && back[..] == b[..n], "round {round}, {n} bytes");
             }
         }

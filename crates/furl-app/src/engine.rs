@@ -1,16 +1,18 @@
 //! What the app takes from the engine. With the feature `mock` it gets made-up archives instead, for work on the interface. The
 //! extractor only knows Furl's own kind, and only how to read it.
 #[cfg(feature = "mock")]
-pub use crate::dev::mock_engine::{create, forget, is_archive, keeps_versions, open, settings_of, snapshot, update};
+pub use crate::dev::mock_engine::{
+    can_make, create, forget, is_archive, keeps_versions, open, settings_of, snapshot, update,
+};
 #[cfg(all(feature = "extractor", not(feature = "mock")))]
 pub use furl_engine::{archive::program::settings_of, is_archive};
 #[cfg(not(any(feature = "mock", feature = "extractor")))]
 pub use furl_engine::{
     archive::{program::settings_of, versions::keeps_versions},
-    create, forget, is_archive, snapshot, update,
+    can_make, create, forget, is_archive, snapshot, update,
 };
 #[cfg(all(feature = "extractor", not(feature = "mock")))]
-pub use nothing::{create, forget, keeps_versions, open, snapshot, update};
+pub use nothing::{can_make, create, forget, keeps_versions, open, snapshot, update};
 
 /// `version`: one of those that it keeps, if not the latest one.
 #[cfg(not(any(feature = "mock", feature = "extractor")))]
@@ -44,6 +46,9 @@ mod nothing {
         Err(Errc::Unsupported.into())
     }
     pub fn forget(_: &Path, _: &[u32], _: &CreateOptions, _: Option<ProgressFn>, _: &StopToken) -> Result<Stats> {
+        Err(Errc::Unsupported.into())
+    }
+    pub fn can_make(_: Format) -> Result<()> {
         Err(Errc::Unsupported.into())
     }
     pub fn keeps_versions(_: &Path) -> Option<bool> {

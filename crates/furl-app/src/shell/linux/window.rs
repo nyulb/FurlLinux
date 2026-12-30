@@ -6,6 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use smithay_client_toolkit::seat::keyboard::{Keysym, RepeatInfo};
 use smithay_client_toolkit::seat::pointer::CursorIcon;
 
 use super::explorer::ExplorerWish;
+use super::selection::Selection;
 use super::wayland::{self, Button, Clipboard, Event, ResizeEdge, Shown, Touch, Wayland, give, read_all, uri_of};
 use super::{desktop, platform};
 use crate::base::geom::*;
@@ -20,12 +22,13 @@ use crate::core::app::App;
 use crate::core::settings::{Settings, ThemeChoice};
 use crate::core::worker::Inbox;
 use crate::gfx::canvas::Canvas;
+use crate::gfx::density;
 use crate::gfx::device::{Gfx, Image, render_offscreen};
 use crate::gfx::text::{TextEngine, Type};
 use crate::gfx::theme::{Color, Tok};
 use crate::ui::anim::enable_motion;
 use crate::ui::controls::{DRAG_LABEL_HEIGHT, DRAG_LABEL_ROOM, draw_drag_label};
-use crate::ui::host::{Command, DragOut, Host, Load, Post, TaskbarState};
+use crate::ui::host::{AskExplorer, Command, DragOut, Host, Load, Post, TaskbarState};
 use crate::ui::widget::{Cursor, KeyEvent, Mods, MouseEvent, Role, WheelEvent, key, when};
 use crate::update::Updates;
 use crate::update::updates::Changed;
@@ -43,6 +46,8 @@ const MARGIN: u32 = 32;
 /// Like those of Windows 11.
 const CORNER: u32 = 8;
 const DOUBLE_CLICK: u32 = 450;
+/// How long the window waits for what is to be seen in it.
+const CONTENTS_PATIENCE: Duration = Duration::from_millis(60);
 
 /// Makes what looks for new versions of Furl.
 pub type MakeUpdates = fn(Changed) -> Rc<dyn Updates>;
@@ -51,6 +56,22 @@ pub struct Options {
     pub settings: Option<PathBuf>,
     /// Without it nobody looks for new versions.
     pub updates: Option<MakeUpdates>,
+}
+
+/// The system wants the program to end, because somebody logs out or switches the PC off. A job must not leave behind what it has begun, so this is the
+/// same as closing the window, but without a question.
+static ENDING: AtomicBool = AtomicBool::new(false);
+/// What wakes the window up then.
+static BELL: AtomicI32 = AtomicI32::new(-1);
+extern "C" fn end_soon(_: libc::c_int) {
+    ENDING.store(true, Ordering::SeqCst);
+    let one = 1u64;
+    unsafe {
+        // whoever was interrupted may be about to look at it
+        let errno = *libc::__errno_location();
+        libc::write(BELL.load(Ordering::SeqCst), (&raw const one).cast(), 8);
+        *libc::__errno_location() = errno;
+    }
 }
 
 type Work = Box<dyn FnOnce() + Send>;
@@ -72,6 +93,11 @@ impl Mailbox {
         self.queue().push_back(work);
         let one = 1u64;
         _ = unsafe { libc::write(self.bell.as_raw_fd(), (&raw const one).cast(), 8) };
+    }
+    /// Until there is something.
+    fn wait(&self, most: Duration) {
+        let mut bell = libc::pollfd { fd: self.bell.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut bell, 1, most.as_millis() as i32) };
     }
     fn take(&self) -> VecDeque<Work> {
         let mut count = 0u64;
@@ -186,6 +212,10 @@ pub struct Window {
     /// With what others have started us, to come to the front.
     token: RefCell<Option<String>>,
     progress: Cell<Option<(TaskbarState, i32)>>,
+    /// A job is at work.
+    goes_on: Cell<bool>,
+    /// What frames have cost lately, in seconds.
+    usual_frame: Cell<f64>,
     files_arrived: Cell<u32>,
 }
 
@@ -237,6 +267,8 @@ impl Window {
             busy: RefCell::default(),
             token: RefCell::default(),
             progress: Cell::default(),
+            goes_on: Cell::default(),
+            usual_frame: Cell::default(),
             files_arrived: Cell::default(),
         });
         window.prepare();
@@ -308,6 +340,10 @@ impl Window {
     // ---- the loop
 
     pub fn run(&self) {
+        BELL.store(self.mailbox.bell.as_raw_fd(), Ordering::SeqCst);
+        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            unsafe { libc::signal(signal, end_soon as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+        }
         self.run_until(&|| false);
     }
     /// Handles what is there. Waits for more only if that was nothing at all.
@@ -317,6 +353,9 @@ impl Window {
         for work in self.mailbox.take() {
             idle = false;
             self.safely(work);
+        }
+        if ENDING.load(Ordering::SeqCst) && !self.closed.get() {
+            return self.close_window();
         }
         let now = self.now();
         if self.wake.get().is_some_and(|at| at <= now) {
@@ -399,7 +438,7 @@ impl Window {
     }
     /// A width is there for words.
     fn roomy(&self, s: Size) -> Size {
-        size(s.w * self.text.room(), s.h)
+        size(s.w * if self.text.room() > 1.0 { density::NARROWEST } else { 1.0 }, s.h)
     }
     /// The window stays as large as it is, unless the new look needs more. The small one fits itself around its contents.
     fn rescale(&self) {
@@ -418,6 +457,7 @@ impl Window {
     }
     /// As large as it was last time.
     pub fn show(&self) {
+        self.wait_for_contents();
         let app = self.app();
         let saved = app.settings.borrow().window;
         let wayland = self.wayland.borrow();
@@ -447,6 +487,16 @@ impl Window {
         smithay_client_toolkit::shell::WaylandSurface::commit(window);
         drop(wayland);
         self.take_size();
+    }
+    /// An archive that is being opened is nearly always there within moments. Then the first picture has it already, instead of nothing.
+    fn wait_for_contents(&self) {
+        let end = Instant::now() + CONTENTS_PATIENCE;
+        while self.app().is_opening() && Instant::now() < end {
+            self.mailbox.take().into_iter().for_each(|work| self.safely(work));
+            if self.app().is_opening() {
+                self.mailbox.wait(end.saturating_duration_since(Instant::now()));
+            }
+        }
     }
     /// Makes a small window as large as it has to be.
     fn fit(&self) {
@@ -564,9 +614,13 @@ impl Window {
         let shown = self.wayland.borrow_mut().show(&shown, |to| frame.fill(&picture, to.as_chunks_mut::<4>().0));
         self.picture.replace(picture);
         self.waiting.set(shown);
-        // While a job runs every core is wanted elsewhere: half the rate of a fast monitor is smooth enough.
-        let rate = self.refresh_rate.get();
-        self.not_before.set(if app.working() && rate >= 110 { started + 1.5 / f64::from(rate) } else { 0.0 });
+        let usual = self.usual_frame.get();
+        self.usual_frame.set(usual + (self.now() - started - usual) * 0.1);
+        // While a job runs the cores are wanted elsewhere. If frames would take more than a tenth of one, half the rate of a fast monitor is
+        // smooth enough.
+        let fast = f64::from(self.refresh_rate.get());
+        let spares = app.working() && fast >= 110.0 && self.usual_frame.get() * fast > 0.1;
+        self.not_before.set(if spares { started + 1.5 / fast } else { 0.0 });
         if wanted {
             self.invalidate();
         }
@@ -962,7 +1016,7 @@ impl Window {
         let failed = self.ask(move |_| files.iter().filter(|f| platform::move_into(f, &folder).is_err()).count());
         if failed != 0 {
             let text = crate::base::format::plural(failed as u64, "item", "items");
-            self.app().ui.toast(format!("{text} could not be put there"), crate::gfx::icons::Icon::Warning);
+            self.app().ui.toast(t!("{} could not be put there", text), crate::gfx::icons::Icon::Warning);
         }
         if let Some(out) = &mut *self.outgoing.borrow_mut() {
             out.patience = 0.0;
@@ -1101,6 +1155,7 @@ fn vk_of(symbol: Keysym, code: u32) -> u16 {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        BELL.store(-1, Ordering::SeqCst);
         self.set_busy(false);
     }
 }
@@ -1194,6 +1249,11 @@ impl Host for Window {
         self.has_keyboard.get() || self.elsewhere.get()
     }
     fn taskbar(&self, state: TaskbarState, value: f64) {
+        // not while it is paused or waits for an answer
+        let goes_on = matches!(state, TaskbarState::Busy | TaskbarState::Normal);
+        if self.goes_on.replace(goes_on) != goes_on {
+            platform::stay_awake(goes_on);
+        }
         let news = Some((state, (value * 200.0) as i32));
         let before = self.progress.replace(news);
         if before != news && (before.is_some() || state != TaskbarState::None) {
@@ -1261,7 +1321,7 @@ impl Host for Window {
         // A small label under the pointer: what is being dragged.
         let text = match &drag.names[..] {
             [name] => name.rsplit('/').next().unwrap_or(name).to_string(),
-            names => format!("{} items", names.len()),
+            names => t!("{} items", names.len()),
         };
         let wide = self.text.measure(&text, Type::RowStrong).w.min(260.0) + DRAG_LABEL_ROOM;
         // Pictures under the mouse only know whole scales.
@@ -1304,6 +1364,14 @@ impl Host for Window {
         }
     }
 
+    /// The menu entries of Furl take all files at once, and KDE keeps to that. With others only several files say so by themselves.
+    fn selection(&self) -> AskExplorer {
+        let given = std::env::args_os().skip_while(|a| a != "--create-here").skip(1).map(PathBuf::from);
+        let all: Vec<PathBuf> = given.map(|p| std::path::absolute(&p).unwrap_or(p)).collect();
+        let is_kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|name| name.split(':').any(|part| part == "KDE"));
+        let known = all.len() > 1 || is_kde;
+        Box::new(move || known.then_some(Selection(all)))
+    }
     fn explorer(&self) -> ExplorerWish {
         desktop::state()
     }

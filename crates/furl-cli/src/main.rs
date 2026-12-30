@@ -30,7 +30,8 @@ const HELP: &str = "Furl {version} - rolls files up tight
   furl f <archive> <numbers>...            forget versions and free their space, for example 3 or 1-9
   furl m <archive> <drives>...             experimental: make an image of whole drives (C:), or of files with the
                                            contents of a disk (.vhdx, .img), and keep it as another version. It is
-                                           extracted as a virtual disk (.vhdx), which Windows opens like a drive
+                                           extracted as a virtual disk (.vhdx), which Windows opens like a drive.
+                                           With --disk a PC can start from it
 
 The name of a new archive decides on its kind: .furl (small and quick), .furl.exe (unpacks itself, for people without
 Furl), .zip, .7z, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst. RAR, ISO, CAB, LZH and many others can be opened, but
@@ -38,6 +39,7 @@ not made.
 
 Options
   -0 -1 -2 -3     store, fast, balanced (default), maximum
+  -4              ultra, experimental: smaller still, but takes much longer, also to extract. Only for .furl
   -p <password>   encrypt (.furl, .furl.exe, .zip, .7z), or open an encrypted archive
   -o <folder>     where to extract to (default: current folder)
   -t <threads>    how many threads to use (default: all)
@@ -46,6 +48,7 @@ Options
   -v <number>     another version than the latest one, for x, l, t and i
   --keep <n>      forget all but the last n versions, for s, m and f
   --read-all      read all files for a snapshot, also those whose size and date are as before
+  --disk          for m: all of the disk that the drive lies on, with what a PC needs to start from it
   --links-outside <what>
                   links that lead out of what is named here: follow (default) packs what they lead to as well, skip
                   leaves them out and names them, ask waits for an answer
@@ -74,10 +77,17 @@ macro_rules! show { ($($text:tt)*) => { put(&mut stdout(), format_args!($($text)
 macro_rules! say { ($($text:tt)*) => { put(&mut stdout(), format_args!("{}\n", format_args!($($text)*))) }; }
 macro_rules! complain { ($($text:tt)*) => { put(&mut stderr(), format_args!("{}\n", format_args!($($text)*))) }; }
 
-/// Comments can hold anything, but a terminal would obey control characters.
+/// Names can hold anything, but a terminal would obey control characters, a line break would look like another entry in a list, and marks that turn the direction of writing around make "gnp.exe" look like a picture.
 fn plain(text: &str) -> String {
-    let harmless = |c: char| if c.is_control() && c != '\n' && c != '\t' { char::REPLACEMENT_CHARACTER } else { c };
-    text.chars().filter(|&c| c != '\r').map(harmless).collect()
+    let is_bad = |c: char| {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    text.chars().map(|c| if is_bad(c) { char::REPLACEMENT_CHARACTER } else { c }).collect()
+}
+/// Comments have lines. All but the first one begin with these spaces, so that none looks like something that Furl says.
+fn comment_of(text: &str, indent: usize) -> String {
+    let lines: Vec<String> = text.trim_end().lines().map(|line| plain(&line.replace('\t', "    "))).collect();
+    lines.join(&format!("\n{:indent$}", ""))
 }
 fn path_of(path: &Path) -> String {
     plain(&path.to_string_lossy())
@@ -115,6 +125,8 @@ struct Options {
     command: String,
     names: Vec<OsString>,
     folder: PathBuf,
+    /// Not the drives that are named, but the disks that they lie on.
+    whole_disk: bool,
     create: CreateOptions,
     /// A password that somebody was asked for. Whatever comes after that needs it as well.
     typed: OnceLock<String>,
@@ -145,12 +157,21 @@ fn stop() -> &'static StopToken {
 type Code = i32;
 fn fail(e: Error) -> Code {
     complain!("furl: {}", plain(&e.to_string()));
+    if e.code == Errc::OutOfMemory {
+        complain!("furl: with fewer threads it takes less, for example -t 4, and -1 takes the least");
+    }
     if e.code == Errc::Cancelled { 130 } else { 1 }
 }
 
 impl Options {
-    /// Runs something that takes a while, and shows how far it is.
+    /// Runs something that takes a while, and shows how far it is. The PC does not go to sleep meanwhile: whoever comes back finds it done.
     fn watch<R>(&self, run: impl FnOnce(Option<ProgressFn>) -> R) -> R {
+        stay_awake(true);
+        let r = self.show(run);
+        stay_awake(false);
+        r
+    }
+    fn show<R>(&self, run: impl FnOnce(Option<ProgressFn>) -> R) -> R {
         if self.quiet || !self.terminal {
             return run(None);
         }
@@ -214,7 +235,10 @@ impl Options {
 }
 fn report_skipped(skipped: &[Skipped]) {
     for s in skipped {
-        complain!("skipped: {}: {}", path_of(&s.path), plain(&s.reason.to_string()));
+        // of damage the text only names the file once more
+        let is_damage = s.reason.code == Errc::Corrupt && !s.reason.detail.is_empty();
+        let why = if is_damage { s.reason.detail.clone() } else { s.reason.to_string() };
+        complain!("skipped: {}: {}", path_of(&s.path), plain(&why));
     }
 }
 
@@ -286,6 +310,14 @@ fn select(a: &dyn Archive, names: &[OsString]) -> (Vec<u32>, bool) {
     (found, missing)
 }
 
+/// Whether each of them is the name of something in the archive, and none only stands for what lies below it.
+fn lists_names(a: &dyn Archive, names: &[OsString]) -> bool {
+    names.iter().all(|name| {
+        let name = pattern_for(name);
+        a.entries().iter().any(|e| matches(name.trim_end_matches('/'), &e.path))
+    })
+}
+
 // ---- the commands
 
 fn add(o: &Options) -> Code {
@@ -355,7 +387,8 @@ fn tell_image(i: &ImageInfo) {
     if i.free != 0 {
         text += &format!(", of which {} are free", bytes(i.free));
     }
-    let left_out: Vec<String> = i.left_out.iter().map(|(name, size)| format!("{name} ({})", bytes(*size))).collect();
+    let left_out: Vec<String> =
+        i.left_out.iter().map(|(name, size)| format!("{} ({})", plain(name), bytes(*size))).collect();
     if !left_out.is_empty() {
         text += &format!(". Empty in the image: {}", left_out.join(", "));
     }
@@ -367,6 +400,18 @@ fn tell_image(i: &ImageInfo) {
         }
     }
     say!("{text}");
+}
+/// Drives that others could write to while they were read. Whoever wants to hear nothing else has to hear of these. Returns whether there are any.
+fn tell_in_use(images: &[ImageInfo]) -> bool {
+    let drives = || images.iter().flat_map(|i| &i.in_use);
+    for drive in drives() {
+        complain!(
+            "{}: Windows cannot make a copy of this drive as it is at one moment. It was read while in use, so files that somebody \
+             wrote to may be damaged in the image.",
+            plain(drive.trim_end_matches('\\'))
+        );
+    }
+    drives().next().is_some()
 }
 /// Files and folders, or whole drives.
 fn snapshots(o: &Options, of_drives: bool) -> Code {
@@ -380,7 +425,18 @@ fn snapshots(o: &Options, of_drives: bool) -> Code {
         archive.push(EXTENSION);
     }
     let archive = Path::new(&archive);
-    let paths: Vec<PathBuf> = o.names[1..].iter().map(PathBuf::from).collect();
+    let mut paths: Vec<PathBuf> = o.names[1..].iter().map(PathBuf::from).collect();
+    if o.whole_disk {
+        for path in &mut paths {
+            match disk_of(path) {
+                Ok(disk) => *path = disk,
+                Err(e) => return fail(e),
+            }
+        }
+        // several drives may lie on the same one
+        paths.sort_unstable();
+        paths.dedup();
+    }
     let r = o.watch(|progress| match of_drives {
         true => image(archive, &paths, &o.create, progress, stop()),
         false => {
@@ -388,43 +444,60 @@ fn snapshots(o: &Options, of_drives: bool) -> Code {
             snapshot(archive, &inputs, &o.create, progress, stop()).map(|r| (r, Vec::new()))
         }
     });
-    let (r, images) = match r {
-        Ok(r) => r,
-        Err(e) => return fail(e),
-    };
+    match r {
+        Ok((r, images)) => after_snapshot(o, archive, &r, &images),
+        Err(e) => fail(e),
+    }
+}
+/// Says what has become of it, and forgets the versions that nobody wants to keep, if this is the time for that.
+fn after_snapshot(o: &Options, archive: &Path, r: &Stats, images: &[ImageInfo]) -> Code {
     report_skipped(&r.skipped);
     report_links(o, &r.links_outside);
     if !o.quiet {
         images.iter().for_each(tell_image);
     }
+    let in_use = tell_in_use(images);
     if !o.quiet {
-        tell_version(archive, &r);
+        tell_version(archive, r);
     }
-    // A drive that is missing, or a single file that cannot be read any more, is reason to keep the earlier backups. What has never been in the archive
-    // is none, like links that lead to nothing, or nothing would ever be forgotten.
+    // A drive that is missing, or a single file that cannot be read any more, is reason to keep the earlier backups, and so is a drive that may be damaged in the new one. What has never been in the
+    // archive is none, like links that lead to nothing, or nothing would ever be forgotten.
     let kept = match (o.keep, &r.stale) {
         (None, _) => 0,
         (_, None) => forget_some(o, archive, &[]),
         (_, Some(path)) => {
-            complain!("furl: all versions are kept this time, because {} could not be read", path_of(path));
+            let is_in_use = images.iter().flat_map(|i| &i.in_use).any(|x| Path::new(x) == path);
+            let why = if is_in_use { "was read while in use" } else { "could not be read" };
+            complain!("furl: all versions are kept this time, because {} {why}", path_of(path));
             1
         }
     };
-    kept.max(Code::from(!r.skipped.is_empty()))
+    kept.max(Code::from(in_use || !r.skipped.is_empty()))
 }
 /// These versions, or all but the last ones.
 fn forget_some(o: &Options, archive: &Path, numbers: &[(u32, u32)]) -> Code {
-    let there = match o.open_at(archive) {
-        Ok(a) => a.info().versions.iter().map(|v| v.number).collect::<Vec<u32>>(),
+    let (there, flaw) = match o.open_at(archive) {
+        Ok(a) => (a.info().versions.iter().map(|v| v.number).collect::<Vec<u32>>(), a.info().flaw.clone()),
         Err(e) => return fail(e),
     };
+    if !flaw.is_empty() {
+        complain!("furl: {flaw}");
+        if o.keep.is_some() {
+            // the last ones are not those that somebody has in mind
+            complain!("furl: nothing is deleted this time. furl s adds a version, and from then on --keep works again");
+            return 1;
+        }
+    }
     let mut gone: Vec<u32> = Vec::new();
     for &(first, last) in numbers {
         let some = there.iter().copied().filter(|n| (first..=last).contains(n));
         let before = gone.len();
         gone.extend(some);
-        if gone.len() == before {
-            complain!("furl: there is no version {first} in this archive");
+        // Some in between may have gone already. But who names one that has never been has mistyped something.
+        let newest = there.last().copied().unwrap_or(0);
+        let wrong = if gone.len() == before || first == 0 { first } else { last };
+        if gone.len() == before || first == 0 || last > newest {
+            complain!("furl: there is no version {wrong} in this archive");
             return 1;
         }
     }
@@ -440,12 +513,13 @@ fn forget_some(o: &Options, archive: &Path, numbers: &[(u32, u32)]) -> Code {
             if !o.quiet {
                 let left = there.iter().filter(|n| !gone.contains(n)).count();
                 say!(
-                    "{left} versions left, {}, {} freed",
+                    "{left} {} left, {}, {} freed",
+                    if left == 1 { "version" } else { "versions" },
                     bytes(r.bytes_packed),
                     bytes(before.saturating_sub(r.bytes_packed))
                 );
             }
-            0
+            Code::from(!flaw.is_empty())
         }
         Err(e) => fail(e),
     }
@@ -459,6 +533,10 @@ fn forget_versions(o: &Options) -> Code {
             complain!("furl: {} is no number of a version", plain(&text));
             return 2;
         };
+        if first > last {
+            complain!("furl: in {} the smaller number has to come first", plain(&text));
+            return 2;
+        }
         numbers.push((first, last));
     }
     if numbers.is_empty() && o.keep.is_none() {
@@ -473,7 +551,7 @@ fn versions(o: &Options) -> Code {
         Err(e) => return fail(e),
     };
     let i = a.info();
-    if i.versions.is_empty() {
+    if i.versions.is_empty() && i.flaw.is_empty() {
         complain!("furl: this archive does not keep versions. furl s adds one, and then it does");
         return 1;
     }
@@ -486,16 +564,21 @@ fn versions(o: &Options) -> Code {
             out += &format!("  {} could not be read", v.left_out);
         }
         if !v.comment.is_empty() {
-            out += &format!("  {}", plain(&v.comment).replace('\n', " "));
+            out += &format!("  {}", comment_of(&v.comment, 0).replace('\n', " "));
         }
         out.push('\n');
     }
     show!("{out}");
-    if i.damaged {
-        complain!("furl: a newer version than these is damaged");
-        return 1;
+    tell_damage(i)
+}
+/// Whoever reads a list, or a script that does, has to know that something may be missing in it.
+fn tell_damage(i: &ArchiveInfo) -> Code {
+    match (i.damaged, &i.flaw[..]) {
+        (false, _) => return 0,
+        (_, "") => complain!("furl: this archive is damaged, and something may be missing in this list"),
+        (_, flaw) => complain!("furl: {flaw}"),
     }
-    0
+    1
 }
 
 fn extract(o: &Options) -> Code {
@@ -545,6 +628,19 @@ fn extract(o: &Options) -> Code {
         Err(e) => return fail(e),
     };
     report_skipped(&r.skipped);
+    let i = a.info();
+    // whoever names a single file gets it as it was before the newest state, too
+    let is_older = !i.flaw.is_empty() && o.version.is_none();
+    if is_older && r.skipped.iter().all(|s| s.reason.detail != i.flaw) {
+        complain!("furl: {}", i.flaw);
+    }
+    // of a folder the engine knows that something may be missing, but it never hears of a pattern
+    let by_pattern =
+        || o.names[1..].iter().any(|n| n.to_string_lossy().contains(['*', '?'])) || !lists_names(&*a, &o.names[1..]);
+    let lacks = i.damaged && i.flaw.is_empty() && r.skipped.is_empty() && by_pattern();
+    if lacks {
+        complain!("furl: this archive is damaged, and something may be missing");
+    }
     let left = left.into_inner();
     if left != 0 {
         complain!("furl: {left} files were there already and stay as they are; -y replaces them");
@@ -552,7 +648,7 @@ fn extract(o: &Options) -> Code {
     if !o.quiet {
         say!("{} files, {}, {}", r.files, bytes(r.bytes_in), speed(&r));
     }
-    Code::from(!r.skipped.is_empty() || missing || left != 0)
+    Code::from(!r.skipped.is_empty() || missing || is_older || lacks || left != 0)
 }
 
 fn list(o: &Options) -> Code {
@@ -575,7 +671,7 @@ fn list(o: &Options) -> Code {
     let (before, after) = (bytes(i.bytes_unpacked), bytes(i.bytes_packed));
     let gain = gain(i.bytes_unpacked, i.bytes_packed);
     say!("{out}{} files, {} folders, {before} -> {after} ({gain})", i.files, i.folders);
-    0
+    tell_damage(i)
 }
 
 fn test(o: &Options) -> Code {
@@ -585,16 +681,31 @@ fn test(o: &Options) -> Code {
     };
     let r = match o.watch(|progress| a.test_with_threads(o.create.threads, progress, stop())) {
         Ok(r) => r,
-        Err(e) => {
-            if let Some(last) = a.info().versions.last().filter(|_| a.info().damaged) {
-                complain!(
-                    "furl: there is a newer version than number {}, but it is damaged. -v tests one of the others",
-                    last.number
-                );
-            }
-            return fail(e);
+        // it need not be damage, see `ledger::Lost`
+        Err(e) if e.code == Errc::Corrupt && !a.info().flaw.is_empty() && o.version.is_none() => {
+            complain!("furl: {} -v tests one of the versions that are there", a.info().flaw);
+            return 1;
         }
+        Err(e) => return fail(e),
     };
+    if !r.skipped.is_empty() {
+        let mut damaged = false;
+        for x in &r.skipped {
+            let is_damage = !x.reason.is_unknown_method();
+            damaged |= is_damage;
+            let what = if is_damage { "damaged" } else { "not tested" };
+            complain!("{what}: {}: {}", path_of(&x.path), plain(&x.reason.detail));
+        }
+        if damaged {
+            complain!("furl: this archive is damaged. {} files are in order, those named here are not", r.files);
+        } else {
+            complain!(
+                "furl: this archive could not be tested. {} files are in order, of the others nobody can say",
+                r.files
+            );
+        }
+        return 1;
+    }
     if !o.quiet {
         let verdict = if a.info().has_checksums {
             "Everything is in order."
@@ -617,6 +728,9 @@ fn info(o: &Options) -> Code {
     say!("Archive    {}", path_of(&std::path::absolute(a.path()).unwrap_or(a.path().into())));
     if own {
         say!("Format     {}, version {}, {} blocks", i.format_name, i.format_version, i.blocks);
+        if !i.program.is_empty() {
+            say!("Written    by Furl {}", i.program);
+        }
     } else {
         say!("Format     {}", plain(&i.format_name));
     }
@@ -632,14 +746,14 @@ fn info(o: &Options) -> Code {
         say!("Opened     {} that had been packed before, inside of files", bytes(i.bytes_opened));
     }
     if own {
-        say!("Level      {}", ["store", "fast", "balanced", "maximum"][i.level as usize]);
+        say!("Level      {}", ["store", "fast", "balanced", "maximum", "ultra"][i.level as usize]);
     }
     say!("Encrypted  {}", if i.encrypted { "yes" } else { "no" });
     if !i.has_checksums {
         say!("Checksums  none for the contents of files");
     }
     if i.damaged {
-        say!("Damaged    yes, something may be missing");
+        say!("Damaged    {}", if i.flaw.is_empty() { "yes, something may be missing" } else { &i.flaw });
     }
     if i.created != 0 {
         say!("Created    {}", date(i.created));
@@ -649,19 +763,18 @@ fn info(o: &Options) -> Code {
         say!("Opens      {} when it has unpacked itself", plain(&opens));
     }
     if !i.comment.is_empty() {
-        say!("Comment    {}", plain(&i.comment));
+        say!("Comment    {}", comment_of(&i.comment, 11));
     }
     if !own && i.methods.len() == 1 {
-        return 0; // it only repeats what stands above
+        return Code::from(i.damaged); // it only repeats what stands above
     }
     let wide = i.methods.iter().map(|m| m.name.chars().count()).max().unwrap_or(0);
     for m in &i.methods {
         let (name, before, after) = (plain(&m.name), bytes(m.bytes_in), bytes(m.bytes_packed));
         say!("  {name:wide$}  {before:>9} -> {after:>9} ({})", gain(m.bytes_in, m.bytes_packed));
     }
-    0
+    Code::from(i.damaged)
 }
-
 fn delete(o: &Options) -> Code {
     if o.names.len() < 2 {
         complain!("furl: name what to delete");
@@ -674,16 +787,19 @@ fn delete(o: &Options) -> Code {
             if missing {
                 return 1;
             }
-            request.remove = which.iter().map(|&i| a.entries()[i as usize].path.clone()).collect();
+            let end = |e: &Entry| if e.is_folder() { "/" } else { "" };
+            request.remove =
+                which.iter().map(|&i| &a.entries()[i as usize]).map(|e| format!("{}{}", e.path, end(e))).collect();
         }
         Err(e) => return fail(e),
     }
     match o.watch(|progress| update(o.archive(), &request, &o.changes(), progress, stop())) {
         Ok(r) => {
+            report_skipped(&r.skipped);
             if !o.quiet {
                 say!("{} files left, {}", r.files, bytes(r.bytes_packed));
             }
-            0
+            Code::from(!r.skipped.is_empty())
         }
         Err(e) => fail(e),
     }
@@ -714,12 +830,14 @@ fn parse(o: &mut Options, mut arguments: impl Iterator<Item = OsString>) -> Opti
             "-1" => o.create.level = Level::Fast,
             "-2" => o.create.level = Level::Balanced,
             "-3" => o.create.level = Level::Maximum,
+            "-4" if OFFERS_ULTRA => o.create.level = Level::Ultra,
             "-y" => o.replace = true,
             "-s" => o.skip = true,
             "-q" => o.quiet = true,
             "-sfx" | "--sfx" => o.unpacks_itself = true,
             "--no-card" => o.no_card = true,
             "--read-all" => o.create.read_all = true,
+            "--disk" => o.whole_disk = true,
             "--background" => run_in_background(true), // at once: on Linux it only counts for threads that come later
             "--links-outside" => {
                 let Some(v) = value() else { return Some(2) };
@@ -785,7 +903,10 @@ fn parse(o: &mut Options, mut arguments: impl Iterator<Item = OsString>) -> Opti
     }
     if o.names.is_empty() || matches!(&o.command[..], "" | "help") {
         let here = |text: String, (from, to): &(&str, &str)| text.replace(from, to);
-        let help = console::IN_HELP.iter().fold(HELP.replace("{version}", VERSION), here);
+        let mut help = console::IN_HELP.iter().fold(HELP.replace("{version}", VERSION), here);
+        if !OFFERS_ULTRA {
+            help = help.split_inclusive('\n').filter(|line| !line.starts_with("  -4 ")).collect();
+        }
         show!("{help}");
         return Some(if matches!(&o.command[..], "" | "help") { 0 } else { 2 });
     }
@@ -793,6 +914,10 @@ fn parse(o: &mut Options, mut arguments: impl Iterator<Item = OsString>) -> Opti
     if o.version.is_some() && !reads.contains(&&o.command[..]) {
         // earlier versions stay as they are: whoever wants to delete from one would lose something in the latest
         complain!("furl: -v is only for x, l, t and i");
+        return Some(2);
+    }
+    if o.whole_disk && !["m", "image"].contains(&&o.command[..]) {
+        complain!("furl: --disk is only for m");
         return Some(2);
     }
     let packs = ["a", "add", "create", "s", "snapshot", "m", "image"];
@@ -805,6 +930,7 @@ fn parse(o: &mut Options, mut arguments: impl Iterator<Item = OsString>) -> Opti
 }
 
 fn main() {
+    load_nothing_from_current_folder();
     let span = trace::span("(main)");
     let mut o = Options { terminal: console::is_terminal(), ..Default::default() };
     stop(); // is there before anybody can want it
@@ -832,4 +958,34 @@ fn main() {
     drop(span);
     trace::write();
     exit(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use furl_tests::{Scratch, save};
+
+    use super::*;
+
+    /// A drive that others could write to while it was read may be damaged in the newest version. So the earlier ones stay, and scripts that want to hear of nothing else learn of it as well.
+    #[test]
+    fn a_drive_that_was_in_use() {
+        let s = Scratch::new("cli-in-use");
+        let (archive, folder) = (s.join("a.furl"), s.join("in"));
+        let o = Options { quiet: true, keep: Some(1), ..Default::default() };
+        let another = |text: &str| {
+            save(folder.join("file"), text);
+            snapshot(&archive, &[folder.clone().into()], &o.create, None, stop()).unwrap()
+        };
+        another("one");
+        let r = another("two");
+        let versions = || o.open_at(&archive).unwrap().info().versions.len();
+        let image = |in_use: Vec<String>| ImageInfo { in_use, ..Default::default() };
+        let in_use = [image(vec![]), image(vec!["D:\\".into()])];
+        let stale = Stats { stale: Some("D:\\".into()), ..r.clone() };
+        assert_eq!((after_snapshot(&o, &archive, &stale, &in_use), versions()), (1, 2));
+        // also if nobody wants to forget anything
+        let keeps_all = Options { quiet: true, ..Default::default() };
+        assert_eq!((after_snapshot(&keeps_all, &archive, &stale, &in_use), versions()), (1, 2));
+        assert_eq!((after_snapshot(&o, &archive, &r, &in_use[..1]), versions()), (0, 1));
+    }
 }

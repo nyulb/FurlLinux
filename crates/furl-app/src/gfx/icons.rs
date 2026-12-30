@@ -10,6 +10,7 @@ impl Icon {
     pub const Back: Icon = Icon(0xE72B);
     pub const Up: Icon = Icon(0xE74A);
     pub const Settings: Icon = Icon(0xE713);
+    pub const Language: Icon = Icon(0xE774);
     pub const Minimize: Icon = Icon(0xE921);
     pub const Maximize: Icon = Icon(0xE922);
     pub const Restore: Icon = Icon(0xE923);

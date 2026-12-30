@@ -16,8 +16,12 @@
 //!   number of tokens that are not as foretold, and for each: how many were in between, 0 for a byte or length - 2, and
 //!     then the distance, or 0 if at least that was right
 //! ```
+//!
+//! Pictures in GIF files are not DEFLATE but made again in the same way, with notes of their own (`gif.rs`).
 pub mod codes;
 pub mod foresight;
+pub mod gif;
+pub mod letters;
 
 use codes::{BitWriter, Codes, Often, distance_symbol, length_symbol, usual_codes};
 use foresight::{Chains, Foresight, LONGEST, MANNERS, Manner, PART, Token, WINDOW};
@@ -31,6 +35,8 @@ use crate::base::pool::cancel_point;
 
 /// How much of what came before a unit it may need.
 pub const MOST_WINDOW: u64 = WINDOW as u64;
+/// In PNG files a stream can be cut into slices. So many other bytes lie between two of them: checksum of a slice, size and name of the next one.
+pub const BETWEEN: u64 = 12;
 
 /// A stretch of whole blocks.
 #[derive(Clone, Default)]
@@ -81,6 +87,31 @@ impl Default for Workspace {
     }
 }
 thread_local!(static SPACE: PerThread<Workspace> = const { PerThread::new() });
+
+/// All manners, those first that are most likely: what most programs use for files and for pictures.
+static LIKELY: [u8; MANNERS.len()] = {
+    const FIRST: [u8; 12] = [0, 1, 44, 45, 2, 3, 9, 4, 6, 5, 52, 53];
+    let mut all = [0; MANNERS.len()];
+    let (mut n, mut i) = (0, 0);
+    while n < FIRST.len() {
+        all[n] = FIRST[n];
+        n += 1;
+    }
+    while i < MANNERS.len() {
+        let (mut k, mut is_there) = (0, false);
+        while k < FIRST.len() {
+            is_there |= FIRST[k] as usize == i;
+            k += 1;
+        }
+        if !is_there {
+            all[n] = i as u8;
+            n += 1;
+        }
+        i += 1;
+    }
+    assert!(n == MANNERS.len());
+    all
+};
 
 /// Where a stream goes on: everything about the next unit but its end and its size.
 pub type Rest = Unit;
@@ -227,18 +258,41 @@ impl Workspace {
     }
     /// How often a packer of this manner would have done something else in the first `tokens`, up to `limit`.
     fn misses(&mut self, manner: usize, unit: &Unit, tokens: usize, limit: usize) -> usize {
+        self.misses_from(manner, unit, 0, tokens, limit)
+    }
+    /// The same for `tokens` behind the first `skip` ones.
+    fn misses_from(&mut self, manner: usize, unit: &Unit, mut skip: usize, tokens: usize, limit: usize) -> usize {
         let Self { log, chains, bytes, .. } = self;
-        let window = unit.window.len();
-        let mut foresight = Foresight::new(bytes, MANNERS[manner], window, unit.inside(), chains);
-        let (mut at, mut wrong, mut left) = (window, 0, tokens);
+        let mut at = unit.window.len();
         let mut all = log.tokens.iter();
-        for block in &log.blocks {
+        let mut blocks = log.blocks.iter();
+        // what is left of the block in which it begins
+        let mut rest = 0;
+        while skip != 0
+            && let Some(block) = blocks.next()
+        {
             if block.kind == 0 {
                 at += block.count;
-                foresight.stored(block.count, at);
                 continue;
             }
-            for &x in all.by_ref().take(block.count.min(left)) {
+            let here = block.count.min(skip);
+            at += all.by_ref().take(here).map(|x| usize::from(token_of(*x).length)).sum::<usize>();
+            (skip, rest) = (skip - here, block.count - here);
+        }
+        let begin = at.saturating_sub(WINDOW);
+        let inside = (unit.inside() + at - unit.window.len()) % PART;
+        let bytes = &bytes[begin..];
+        at -= begin;
+        let mut foresight = Foresight::new(bytes, MANNERS[manner], at, inside, chains);
+        let (mut wrong, mut left) = (0, tokens);
+        let first = (rest != 0).then_some((1, rest));
+        for (kind, count) in first.into_iter().chain(blocks.map(|b| (b.kind, b.count))) {
+            if kind == 0 {
+                at += count;
+                foresight.stored(count, at);
+                continue;
+            }
+            for &x in all.by_ref().take(count.min(left)) {
                 let token = token_of(x);
                 let right = foresight.guess(at) == token;
                 foresight.settle(at, token, right);
@@ -250,12 +304,45 @@ impl Workspace {
                     }
                 }
             }
-            left -= block.count.min(left);
+            left -= count.min(left);
             if left == 0 {
                 break;
             }
         }
         if foresight.is_patient() { wrong } else { limit }
+    }
+    /// Whether it is plain that no manner explains it, without trying any. All of them take a match for as long as it goes. Packers that look for the shortest way (Zopfli, 7-Zip, those that make
+    /// pictures smaller) cut a tenth to a half of them short, and the notes would take as much as they save.
+    fn is_strange(&self, unit: &Unit, in_a_hurry: bool) -> bool {
+        const SOME: usize = 2000;
+        let (matches, short) = self.cut_short(unit, SOME);
+        matches >= 32 && short * if in_a_hurry { 6 } else { 3 } > matches
+    }
+    /// Of the first matches: how many there are, and how many could have been longer.
+    fn cut_short(&self, unit: &Unit, most: usize) -> (usize, usize) {
+        let bytes = &self.bytes[..];
+        let (mut at, mut matches, mut short) = (unit.window.len(), 0, 0);
+        let mut all = self.log.tokens.iter();
+        for block in &self.log.blocks {
+            if block.kind == 0 {
+                at += block.count;
+                continue;
+            }
+            for &x in all.by_ref().take(block.count) {
+                let token = token_of(x);
+                let end = at + usize::from(token.length);
+                if token.is_match() {
+                    matches += 1;
+                    let more = usize::from(token.length) < LONGEST && end < bytes.len();
+                    short += usize::from(more && bytes[end] == bytes[end - usize::from(token.distance)]);
+                    if matches == most {
+                        return (matches, short);
+                    }
+                }
+                at = end;
+            }
+        }
+        (matches, short)
     }
     /// So many tokens tell which manner it is.
     fn enough_tokens(&self) -> usize {
@@ -267,12 +354,16 @@ impl Workspace {
         // Everybody has a go at the first tokens, the better ones at four times as many, and the best of these at all it takes.
         let first = self.tokens_in(24 << 10).clamp(200, 1500).min(self.log.tokens.len());
         let more = self.enough_tokens();
-        let mut left: Vec<(usize, usize)> = heap::gather((0..MANNERS.len()).map(|m| (0, m)));
+        let mut left: Vec<(usize, usize)> = heap::gather(LIKELY.iter().copied().map(|m| (0, usize::from(m))));
+        let is_all = first == self.log.tokens.len(); // as in icons, of which programs have thousands
         for tokens in [first, more.min(4 * first)] {
-            let mut least = tokens / 2; // whoever does worse knows nothing
+            let mut least = tokens / 4; // whoever does worse knows nothing, and the notes would be too long
             for x in &mut left {
                 x.0 = self.misses(x.1, unit, tokens, least + least / 4 + 3);
                 least = least.min(x.0);
+                if is_all && self.is_good(x.0, tokens) {
+                    return Some(x.1); // nobody does any better
+                }
             }
             left.retain(|x| x.0 < least + least / 4 + 3);
             left.sort_by_key(|x| x.0);
@@ -291,6 +382,36 @@ impl Workspace {
                 (best, least) = (Some(manner), wrong);
             }
             if self.is_good(least, more) {
+                break;
+            }
+        }
+        best
+    }
+    /// Where nothing comes again, all manners do the same, and a stream can begin with a good deal of that. So if the one that was chosen by the beginning does not suit the rest, those that suit the
+    /// beginning as well have a go at all of it. None if there are no others.
+    fn manner_for_all(&mut self, unit: &Unit) -> Option<usize> {
+        let (some, all) = (self.enough_tokens(), self.log.tokens.len());
+        if some == all {
+            return None;
+        }
+        let mut enough = 1;
+        while self.is_good(enough, some) {
+            enough += 1;
+        }
+        let alike: Vec<usize> =
+            heap::gather((0..MANNERS.len()).filter(|&m| self.misses(m, unit, some, enough) < enough));
+        if alike.len() < 2 {
+            return None;
+        }
+        // the middle tells as much as all of it
+        let (skip, tokens) = if all > 4 * some { (all / 2, some) } else { (0, all) };
+        let (mut best, mut least) = (None, tokens / 2 + 1);
+        for manner in alike {
+            let wrong = self.misses_from(manner, unit, skip, tokens, least);
+            if wrong < least {
+                (best, least) = (Some(manner), wrong);
+            }
+            if self.is_good(least, tokens) {
                 break;
             }
         }
@@ -315,9 +436,9 @@ impl Workspace {
         wrong <= tokens / 8000 + 1
     }
 
-    /// The notes for a unit that has been taken apart, and how many tokens are not as foretold. None if it is odd. `is_guess`: gives up as
+    /// The notes for a unit that has been taken apart, and how many tokens are not as foretold. None if it is odd, or if they take more than `most` bytes. `is_guess`: gives up as
     /// soon as it is clear that this is the wrong manner.
-    fn note(&mut self, data: &[u8], unit: &Unit, manner: usize, is_guess: bool) -> (Option<Vec<u8>>, u64) {
+    fn note(&mut self, data: &[u8], unit: &Unit, manner: usize, is_guess: bool, most: usize) -> (Option<Vec<u8>>, u64) {
         let Self { log, chains, bytes, tokens: guesses, .. } = self;
         guesses.clear();
         guesses.make_room(log.tokens.len());
@@ -364,7 +485,7 @@ impl Workspace {
                     others.number(if token.distance == guess.distance { 0 } else { token.distance.into() });
                 }
                 (count, gap) = (count + 1, 0);
-                if is_guess && count >= 50 && count > guesses.len() as u64 / 200 {
+                if others.len() > most || is_guess && count >= 50 && count > guesses.len() as u64 / 200 {
                     return (None, count);
                 }
             }
@@ -423,6 +544,9 @@ pub fn recognise(data: &[u8], unit: &Unit, guess: usize, in_a_hurry: bool) -> Op
         if !space.take(data, unit, true) {
             return None;
         }
+        if space.is_strange(unit, in_a_hurry) {
+            return None;
+        }
         let tokens = space.enough_tokens();
         let mut enough = 1;
         while space.is_good(enough, tokens) {
@@ -447,8 +571,12 @@ pub fn note(
         content.copy_from_slice(&space.bytes[window..]);
         let bytes = unit.bytes();
         let packed = &data[bytes.start as usize..bytes.end as usize];
-        let fits = |notes: &Vec<u8>| notes.len() <= packed.len() / 3;
-        let (notes, others) = space.note(data, unit, *manner, !is_known);
+        let most = packed.len() / 3;
+        let fits = |notes: &Vec<u8>| notes.len() <= most;
+        if !is_known && space.is_strange(unit, in_a_hurry) {
+            return None;
+        }
+        let (notes, others) = space.note(data, unit, *manner, !is_known, most);
         let is_good = space.is_good(others as usize, space.log.tokens.len());
         let gave_up = notes.is_none();
         let mut notes = notes.filter(fits);
@@ -456,8 +584,15 @@ pub fn note(
             let better = space.best_manner(unit, in_a_hurry)?;
             if better != *manner || gave_up {
                 *manner = better;
-                notes = space.note(data, unit, better, false).0.filter(fits);
+                notes = space.note(data, unit, better, false, most).0.filter(fits);
             }
+        }
+        if notes.is_none()
+            && !in_a_hurry
+            && let Some(other) = space.manner_for_all(unit).filter(|m| m != manner)
+        {
+            *manner = other;
+            notes = space.note(data, unit, other, false, most).0.filter(fits);
         }
         let notes = notes?;
         // whoever unpacks it does exactly this, but has to find out once more what was foretold
@@ -470,6 +605,11 @@ pub fn note(
 
 /// Makes the bytes of a unit again. `bytes`: `window` bytes of what came before, then its content. False if the notes do not fit.
 pub fn play(notes: &[u8], bytes: &[u8], window: usize, to: &mut [u8]) -> bool {
+    match notes.first() {
+        Some(&gif::GIF) => return window == 0 && gif::play(notes, bytes, to),
+        Some(&letters::LETTERS) => return window == 0 && letters::play(notes, bytes, to),
+        _ => {}
+    }
     PerThread::with(&SPACE, |space| {
         let Workspace { chains, written, .. } = space;
         play_with(

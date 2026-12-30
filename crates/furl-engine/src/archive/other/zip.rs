@@ -1,9 +1,12 @@
 //! ZIP files. The system's library can write them as well, but only with one thread, and it cannot change them.
 use super::library::{FOLDER, KIND_MASK, LINK};
 use super::reader::from_utf8;
+use super::seven_zip::kind_of;
 use crate::StopToken;
-use crate::archive::attributes::{self, A_FILE, HIDDEN, READ_ONLY, SYSTEM, from_mode};
-use crate::archive::io::{File, HAS_LINKS, HAS_MODES};
+use crate::archive::attributes::{self, A_FILE, HIDDEN, READ_ONLY, SYSTEM, from_mode, is_device};
+use crate::archive::io::{HAS_LINKS, HAS_MODES, Readable};
+use crate::archive::program::{archive_behind, sections};
+use crate::archive::tar;
 use crate::base::heap::{self, Roomy};
 use crate::base::system::{decoded, from_local_time, old_code_pages};
 use crate::base::{Fault, Res};
@@ -114,6 +117,48 @@ pub struct ZipDirectory {
     // Whether there is something else: a program, or anything.
     pub in_front: bool,
     pub behind: bool,
+    /// What is in front is nothing that anybody knows, and the archive does not know of it.
+    pub is_strange: bool,
+}
+/// macOS makes ZIP files over 4 GB as if they were smaller: all numbers begin at zero again. They are off by whole turns then, and the archive is this one
+/// all the same. 7-Zip knows how to read that.
+const fn is_whole_turns(moved: u64) -> bool {
+    moved.is_multiple_of(1 << 32)
+}
+/// Whether the last end of a ZIP file in there, whole or not, says that its directory is where it is not. The library does not mind.
+fn has_foreign_end(file: &impl Readable, program: u64) -> Option<bool> {
+    let whole = file.size().ok()?;
+    let from = whole.saturating_sub((END_SIZE + 0xffff + LOCATOR_SIZE) as u64);
+    let mut tail = heap::filled(0, (whole - from) as usize);
+    let there = file.read_at(from, &mut tail).ok()?;
+    let k = tail[..there].windows(END_SIZE).rposition(|x| u32_at(x, 0) == END_32)?;
+    let at = from + k as u64;
+    if k >= LOCATOR_SIZE && u32_at(&tail, k - LOCATOR_SIZE) == LOCATOR {
+        // where it is, or would be if nobody has told the archive of the program
+        let is_there = |at: u64| {
+            let mut mark = [0; 4];
+            file.read_at(at, &mut mark).is_ok() && u32::from_le_bytes(mark) == END_64
+        };
+        let said = u64_at(&tail, k - LOCATOR_SIZE + 8);
+        return Some(!is_there(said) && !said.checked_add(program).is_some_and(is_there));
+    }
+    let said = u64::from(u32_at(&tail, k + 12)) + u64::from(u32_at(&tail, k + 16));
+    Some(!is_whole_turns(at.abs_diff(said)) && said + program != at)
+}
+/// Why there is no directory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Without {
+    /// There is none, or it makes no sense.
+    Any,
+    /// The one that is there belongs to a ZIP file that lies in this one, as the last thing that is left of it or close to its end.
+    Another,
+}
+/// Whether something begins here that is an archive itself, so that a ZIP file further on can only be a part of it.
+fn begins_archive(file: &impl Readable, from: u64) -> bool {
+    let mut head = [0; 512];
+    let there = file.read_at(from, &mut head).unwrap_or(0);
+    let known = [&b"0707"[..], b"!<arch>\n", b"\x04\x22\x4d\x18", b"LZIP"];
+    kind_of(file, from).is_some() || tar::begins(&head[..there]) || known.iter().any(|x| head.starts_with(x))
 }
 /// What the directory says of an entry: 46 bytes, then name, extra fields and comment.
 #[derive(Clone, Copy)]
@@ -148,7 +193,19 @@ impl ZipDirectory {
     }
 
     /// None if the file is no ZIP file, one of several parts, or damaged. The library can often still read it.
-    pub fn read(file: &File) -> Option<Self> {
+    pub fn read(file: &impl Readable) -> Option<Self> {
+        Self::look_for(file).ok()
+    }
+    pub fn look_for(file: &impl Readable) -> Result<Self, Without> {
+        let mut why = Without::Any;
+        Self::find(file, &mut why).ok_or_else(|| {
+            let program = sections(file).ok().flatten().map_or(0, |(_, end)| end);
+            let another =
+                why == Without::Any && begins_archive(file, program) && has_foreign_end(file, program) == Some(true);
+            if another { Without::Another } else { why }
+        })
+    }
+    fn find(file: &impl Readable, why: &mut Without) -> Option<Self> {
         let whole = file.size().ok()?;
         let read = |at: u64, n: usize| {
             let mut bytes = heap::filled(0, n);
@@ -209,6 +266,12 @@ impl ZipDirectory {
         }
         // something was put in front, and nobody told the archive
         let moved = stop - size - begin;
+        // or it is not the archive of this file, but one inside of it, and the end of this one is missing or no ZIP's
+        let program = if moved != 0 { sections(file).ok()?.map(|(_, end)| end) } else { None };
+        if !is_whole_turns(moved) && program.is_none() && begins_archive(file, 0) {
+            *why = Without::Another;
+            return None;
+        }
         begin += moved;
         d.bytes = read(begin, size as usize)?;
         let mut at = 0;
@@ -247,6 +310,15 @@ impl ZipDirectory {
         }
         let first = d.entries.first().map_or(begin, |x| x.at);
         d.in_front = first != 0;
+        if let Some(program) = program.filter(|&program| program != first) {
+            // programs that unpack themselves can have others inside as well
+            let behind = archive_behind(file).ok()?.is_some_and(|b| b.start < first);
+            if behind || (program < first && begins_archive(file, program)) {
+                *why = Without::Another;
+                return None;
+            }
+        }
+        d.is_strange = moved != 0 && program != Some(first);
         // or is it just a wrong number?
         if moved != 0 && !d.entries.is_empty() && u32_at(&read(first, 4)?, 0) != LOCAL {
             return None;
@@ -262,7 +334,7 @@ impl ZipDirectory {
 pub struct ZipFacts {
     pub name: String,
     pub folder: bool,
-    /// One that cannot be extracted here.
+    /// One that cannot be extracted here, or a device.
     pub link: bool,
     pub encrypted: bool,
     /// `unpack()` can deal with it.
@@ -303,7 +375,7 @@ impl ZipFacts {
                 || kind == FOLDER
                 || (!unix_like && outside & attributes::FOLDER != 0 && entry.size == 0),
             name,
-            link: kind == LINK && !HAS_LINKS,
+            link: (kind == LINK && !HAS_LINKS) || (is_device(kind) && entry.size == 0),
             encrypted,
             plain: !encrypted
                 && flags & 0x20 == 0
@@ -373,8 +445,8 @@ pub fn to_dos(t: u64) -> Option<(u16, u16)> {
 
 const STEP: usize = 256 << 10;
 /// The packed data of an entry, bit by bit.
-struct Packed<'a> {
-    file: &'a File,
+struct Packed<'a, F> {
+    file: &'a F,
     at: u64,
     end: u64,
     buffer: Vec<u8>,
@@ -382,7 +454,7 @@ struct Packed<'a> {
     ready: core::ops::Range<usize>,
     stop: &'a StopToken,
 }
-impl Portions for Packed<'_> {
+impl<F: Readable> Portions for Packed<'_, F> {
     fn next(&mut self) -> Res<&[u8]> {
         if !self.ready.is_empty() {
             return Ok(&self.buffer[core::mem::take(&mut self.ready)]);
@@ -405,7 +477,7 @@ impl Portions for Packed<'_> {
 /// Unpacks an entry that is `plain`, or the first `limit` bytes of it, and hands it to `take(offset, data)`. Returns whether
 /// it is complete and its checksum agrees.
 pub fn unpack(
-    file: &File, entry: &ZipEntry, record: Record, limit: Option<u64>, stop: &StopToken,
+    file: &impl Readable, entry: &ZipEntry, record: Record, limit: Option<u64>, stop: &StopToken,
     mut take: impl FnMut(u64, &[u8]) -> Res,
 ) -> Res<bool> {
     let good = |b: bool| if b { Ok(()) } else { Err(Fault::Damaged) };
@@ -464,7 +536,7 @@ pub fn unpack(
 
 /// Whether what stands in front of the data says the same about the file as the directory does. Unpacking does not depend on
 /// it, but where they differ one of them is damaged.
-pub fn headers_agree(file: &File, entry: &ZipEntry, record: Record) -> Res<bool> {
+pub fn headers_agree(file: &impl Readable, entry: &ZipEntry, record: Record) -> Res<bool> {
     let (c, name) = (record.0, record.name());
     let mut l = vec![0; LOCAL_SIZE + name.len()];
     if file.read_at(entry.at, &mut l)? != l.len()

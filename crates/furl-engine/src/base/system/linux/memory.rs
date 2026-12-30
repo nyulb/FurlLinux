@@ -80,6 +80,10 @@ pub fn available() -> u64 {
     let all = told_by("/proc/meminfo").unwrap_or_default();
     number_after(&all, "MemAvailable:").unwrap_or(0).min(left_in_group())
 }
+/// All that the PC has.
+pub fn installed() -> u64 {
+    number_after(&told_by("/proc/meminfo").unwrap_or_default(), "MemTotal:").unwrap_or(0)
+}
 /// What programs can still ask for before the system refuses, on the disk as well.
 pub fn left_to_ask_for() -> u64 {
     let all = told_by("/proc/meminfo").unwrap_or_default();
@@ -91,4 +95,12 @@ pub fn left_to_ask_for() -> u64 {
         of("MemAvailable:") + of("SwapFree:")
     };
     left.min(left_in_group())
+}
+/// Of this program: what it has in memory, how much of that is its own and no part of a file, and what it has asked for.
+#[cfg(feature = "trace")]
+pub fn memory_in_use() -> [usize; 3] {
+    let all = told_by("/proc/self/statm").unwrap_or_default();
+    let mut pages = all.split_whitespace().map(|x| x.parse::<usize>().unwrap_or(0) * 4096);
+    let (asked, now, files) = (pages.next().unwrap_or(0), pages.next().unwrap_or(0), pages.next().unwrap_or(0));
+    [now, now.saturating_sub(files), asked]
 }

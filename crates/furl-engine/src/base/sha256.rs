@@ -1,4 +1,5 @@
 //! SHA-256, for contents that nobody can compare any more: two that differ do not have the same, whoever has made them.
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
 use super::load;
@@ -15,11 +16,47 @@ const K: [u32; 64] = [
 ];
 const BLOCK: usize = 64;
 
-/// Most processors with AVX2 have instructions for it, but not all.
+/// Most processors with AVX2 have instructions for it, but not all. The same goes for ARM64.
 fn has_instructions() -> bool {
-    std::is_x86_feature_detected!("sha")
+    #[cfg(target_arch = "x86_64")]
+    return std::is_x86_feature_detected!("sha");
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("sha2");
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    false
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2")]
+unsafe fn add_blocks_quickly(state: &mut [u32; 8], data: &[u8]) {
+    use core::arch::aarch64::*;
+    let (mut abcd, mut efgh) = (vld1q_u32(state.as_ptr()), vld1q_u32(state.as_ptr().add(4)));
+    for block in data.chunks_exact(BLOCK) {
+        let before = (abcd, efgh);
+        let mut w = [vdupq_n_u32(0); 16];
+        for i in 0..16 {
+            w[i] = if i < 4 {
+                vreinterpretq_u32_u8(vrev32q_u8(load(block.as_ptr().add(16 * i))))
+            } else {
+                vsha256su1q_u32(vsha256su0q_u32(w[i - 4], w[i - 3]), w[i - 2], w[i - 1])
+            };
+            let k = vaddq_u32(w[i], vld1q_u32(K.as_ptr().add(4 * i)));
+            let next = vsha256hq_u32(abcd, efgh, k);
+            efgh = vsha256h2q_u32(efgh, abcd, k);
+            abcd = next;
+        }
+        abcd = vaddq_u32(abcd, before.0);
+        efgh = vaddq_u32(efgh, before.1);
+    }
+    vst1q_u32(state.as_mut_ptr(), abcd);
+    vst1q_u32(state.as_mut_ptr().add(4), efgh);
+}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+unsafe fn add_blocks_quickly(state: &mut [u32; 8], data: &[u8]) {
+    add_blocks(state, data)
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sha,sse4.1,ssse3")]
 unsafe fn add_blocks_quickly(state: &mut [u32; 8], data: &[u8]) {
     let order = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);

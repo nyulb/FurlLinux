@@ -6,8 +6,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use libc::{
-    ECHO, ECHONL, SIGHUP, SIGINT, SIGTERM, STDIN_FILENO, STDOUT_FILENO, TCSAFLUSH, c_int, isatty, localtime_r, read,
-    sigaction, tcgetattr, tcsetattr, termios, tm,
+    ECHO, ECHONL, POLLIN, SIGHUP, SIGINT, SIGTERM, STDIN_FILENO, STDOUT_FILENO, TCSAFLUSH, c_int, isatty, localtime_r,
+    poll, pollfd, read, sigaction, tcgetattr, tcsetattr, termios, tm,
 };
 
 pub const LINE_END: &str = "\n";
@@ -87,10 +87,18 @@ pub fn answer(secret: bool) -> Option<String> {
     }
     let (mut all, mut part) = (Vec::new(), [0u8; 256]);
     loop {
-        let n = unsafe { read(STDIN_FILENO, part.as_mut_ptr().cast(), part.len()) };
-        if CANCELLED.load(Ordering::Acquire) {
-            return None;
+        // A signal only ends a reading that has begun, and only in the thread that it goes to. If it comes a moment before, that would wait for a line that nobody is going to type.
+        let mut keys = pollfd { fd: STDIN_FILENO, events: POLLIN, revents: 0 };
+        loop {
+            if CANCELLED.load(Ordering::Acquire) {
+                return None;
+            }
+            // -1 after a signal, and nobody has typed anything then
+            if unsafe { poll(&mut keys, 1, 50) } > 0 {
+                break;
+            }
         }
+        let n = unsafe { read(STDIN_FILENO, part.as_mut_ptr().cast(), part.len()) };
         // a signal that means something else, like another size of the window
         if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
             continue;

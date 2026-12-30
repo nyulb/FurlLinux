@@ -235,6 +235,73 @@ fn whole_disks() {
     assert!(contents_of(&restore(&s, &again, None)).0 == data);
 }
 
+/// A disk that is in use, of which not everything can be copied beforehand: what is in there may change between two looks. Whatever ends up in the archive is
+/// one of them, and the checksums belong to that.
+#[test]
+fn what_changes_while_it_is_read() {
+    use furl_engine::archive::io::{Found, MadeUp};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    // files that end with a page are never looked at where they lie
+    const SIZE: usize = (30 << 20) + 1000;
+    /// Every block of 64 KB says how many looks there have been before.
+    struct Restless(Vec<u8>, AtomicU64);
+    impl MadeUp for Restless {
+        fn size(&self) -> u64 {
+            SIZE as u64
+        }
+        fn read_at(&self, offset: u64, to: &mut [u8]) -> Result<usize> {
+            let n = to.len().min(SIZE - offset as usize);
+            to[..n].copy_from_slice(&self.0[offset as usize..][..n]);
+            let look = self.1.fetch_add(1, Relaxed).to_le_bytes();
+            for block in (offset as usize).next_multiple_of(65536)..offset as usize + n.saturating_sub(7) {
+                if block % 65536 == 0 {
+                    to[block - offset as usize..][..8].copy_from_slice(&look);
+                }
+            }
+            Ok(n)
+        }
+        fn is_still(&self) -> bool {
+            false
+        }
+    }
+    let s = Scratch::new("restless");
+    let mut c = Content::new("restless");
+    let mut data = c.any(SIZE);
+    data.resize(SIZE, 7);
+    // there is a file where it is said to come from, with other contents: nobody may take these
+    let source = s.join("source.img");
+    save(&source, vec![b'x'; SIZE]);
+    for level in [Level::Fast, Level::Balanced, Level::Maximum] {
+        let archive = s.join(format!("{level:?}.furl"));
+        for version in 1..=2 {
+            let look = || {
+                let made = Arc::new(Restless(data.clone(), AtomicU64::new(1000 * version)));
+                let (name, size) = ("disk.vhdx".into(), SIZE as u64);
+                Ok(vec![Found {
+                    source: source.clone(),
+                    name,
+                    size,
+                    modified: version,
+                    made: Some(made),
+                    ..Default::default()
+                }])
+            };
+            let stop = StopToken::new();
+            let made = furl_engine::archive::versions::keep(&archive, &look, &at_level(level), NO_PROGRESS, &stop);
+            good(made, "keep it");
+            let a = good(open_with(&archive, ""), "open");
+            good(a.check(), "every checksum");
+            let back = good(a.read(0, u64::MAX), "read");
+            assert_eq!(back.len(), SIZE);
+            for (i, (was, is)) in data.chunks(65536).zip(back.chunks(65536)).enumerate() {
+                let look = u64::from_le_bytes(is[..8].try_into().unwrap());
+                assert!((1000 * version..1000 * (version + 1)).contains(&look) && was[8..] == is[8..], "block {i}");
+            }
+        }
+    }
+}
+
 #[test]
 fn what_is_no_drive() {
     let s = Scratch::new("no-drive");
@@ -246,6 +313,10 @@ fn what_is_no_drive() {
     };
     refused(&s.join("missing.img"), Errc::NotFound, "missing.img");
     refused(s.path(), Errc::InvalidArgument, "For folders there are snapshots");
+    #[cfg(windows)]
+    refused(Path::new(r"\\.\PhysicalDrive99999"), Errc::NotFound, "PhysicalDrive99999");
+    let of_a_file = disk_of(&s.join("missing.img")).expect_err("only drives lie on disks");
+    assert_eq!(of_a_file.code, Errc::InvalidArgument);
     let v = &volumes()[0];
     let source = s.join("disk.img");
     // where the table of all files begins

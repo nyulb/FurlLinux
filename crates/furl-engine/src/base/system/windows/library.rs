@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, SetDllDirectoryW,
 };
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW};
 use windows_sys::core::w;
@@ -40,11 +40,20 @@ impl Library {
     }
 }
 
+/// The first thing that a program does. Furl itself loads nothing by its bare name, but drivers of graphics cards and what other programs have added to Explorer do. If Windows does not have it, it would
+/// also look in the current folder, and that is where the archive lies that somebody has got from anywhere.
+pub fn load_nothing_from_current_folder() {
+    unsafe { SetDllDirectoryW(w!("")) };
+}
+
 /// The library for archives of other kinds that Windows itself has had since 2018: libarchive. It also serves Explorer and tar.exe.
 pub fn libarchive() -> Option<Library> {
     Library::of_system("archiveint.dll")
 }
 pub const NO_LIBARCHIVE: &str = "This version of Windows has no support for archives of this kind.";
+// What to say about kinds that it can only open. That of Windows 10 packs with nothing but DEFLATE.
+pub const NEEDS_7ZIP: &str = "This version of Windows cannot make archives of this kind by itself. Furl needs its own file 7z.dll for that, and it is missing.";
+pub const NEEDS_ZSTD: &str = "This version of Windows cannot make TAR.ZST archives. That takes Windows 11.";
 /// The library of 7-Zip: the one beside this program, or where 7-Zip is installed, according to the part of the registry that only
 /// administrators can write to.
 pub fn library_of_7zip() -> Option<Library> {
@@ -107,5 +116,41 @@ impl OwnedTexts {
     /// It is one of these texts, and nobody uses it any more. Null is fine.
     pub unsafe fn free(&self, text: *const Wide) {
         (self.free)(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+    /// In a process of its own, whose current folder has a library that nobody else has.
+    #[test]
+    fn a_library_in_the_current_folder() {
+        const HERE: &str = "FURL_TEST_HERE";
+        if std::env::var_os(HERE).is_some() {
+            let load = || unsafe { LoadLibraryW(w!("furl-planted.dll")) };
+            let found = load();
+            assert!(!found.is_null(), "Windows looks there if nobody has forbidden it");
+            unsafe { FreeLibrary(found) };
+            load_nothing_from_current_folder();
+            assert!(load().is_null(), "it is still loaded from there");
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("furl-planted-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let some = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32\\version.dll");
+        std::fs::copy(some, folder.join("furl-planted.dll")).unwrap();
+        let test = concat!(module_path!(), "::a_library_in_the_current_folder").split_once("::").unwrap().1;
+        let done = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .current_dir(&folder)
+            .env(HERE, "1")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let said = String::from_utf8_lossy(&done.stdout);
+        assert!(done.status.success() && said.contains("1 passed"), "{said}");
     }
 }

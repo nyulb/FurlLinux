@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use super::catalog::{Catalog, Outcome};
 use super::reader::{Manner, Reader};
+use super::volumes::Volumes;
 use super::zip::{ZipDirectory, ZipFacts, headers_agree, unpack};
 use crate::archive::contents::{Contents, Kind, Listing, Request};
 use crate::archive::index::Item;
-use crate::archive::io::File;
 use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::pool::Priority;
 use crate::base::{Fault, Res, trace};
@@ -18,7 +18,7 @@ pub struct ZipArchive {
     pub catalog: Catalog,
     path: PathBuf,
     password: String,
-    file: File,
+    file: Volumes,
     directory: ZipDirectory,
     /// By entry.
     facts: Vec<ZipFacts>,
@@ -27,14 +27,15 @@ pub struct ZipArchive {
 }
 
 pub fn open(
-    path: &Path, file: File, directory: ZipDirectory, password: &str, stop: &StopToken,
+    path: &Path, file: Volumes, directory: ZipDirectory, password: &str, stop: &StopToken,
 ) -> Res<Contents<ZipArchive>> {
     let error = |code| Fault::from(Error::new(code, "", path));
     let mut info = ArchiveInfo {
         format: Format::Zip,
         format_name: "ZIP".into(),
-        can_change: !directory.in_front && !directory.behind, // or that would get lost
-        bytes_packed: file.size().unwrap_or(0),
+        // or that would get lost
+        can_change: !directory.in_front && !directory.behind && !Volumes::is_in_parts(path),
+        bytes_packed: file.size(),
         comment: String::from_utf8_lossy(&directory.comment).into_owned(),
         ..Default::default()
     };
@@ -174,7 +175,7 @@ impl Kind for ZipArchive {
             }
             let f = &self.facts[self.entry_of[i as usize] as usize];
             if f.link {
-                outcome.link(i, Error::new(Errc::Unsupported, "Links are not extracted.", ""))?;
+                outcome.link(i, Error::new(Errc::Unsupported, "Links and devices are not extracted.", ""))?;
             } else {
                 if f.plain { &mut easy } else { &mut others }.add(i);
             }
@@ -212,8 +213,9 @@ impl Kind for ZipArchive {
                 let (e, record) = entry_of(i as u32);
                 if headers_agree(&self.file, e, record)? { Ok(()) } else { outcome.close(i as u32, false) }
             })?;
+            let is_good = outcome.is_good();
             outcome.result()?;
-            if self.directory.behind {
+            if self.directory.behind && is_good {
                 let detail = "Something follows behind the end of the archive.";
                 return Err(Error::new(Errc::Corrupt, detail, &self.path).into());
             }

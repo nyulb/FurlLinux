@@ -1,8 +1,11 @@
 //! The LZ codec with context-mixed literals, whose blocks refer to each other.
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering::Relaxed;
+
 use furl_engine::base::pool::{Pool, Priority};
 use furl_engine::base::{Buffer, SLACK};
 use furl_engine::codec::lz::*;
-use furl_engine::codec::quick;
+use furl_engine::codec::{Vintage, quick};
 use furl_tests::{Content, Guarded, Kind, Rng, hard_content, or_long};
 
 const EFFORTS: [Effort; 4] = [Effort::Quick, Effort::Fast, Effort::Normal, Effort::Thorough];
@@ -54,11 +57,12 @@ fn round_trip(
     let far =
         (!alone).then(|| unsafe { FarIndex::new(&input[..n], &borders, effort, pool, Priority::Normal) }.unwrap());
     let (mut total, mut packed, mut hints) = (0, Vec::new(), Buffer::new());
+    let of = if rng.one_in(3) { Contents::Text } else { Contents::Other };
     for (i, (begin, end)) in blocks.iter().enumerate() {
         let most = bound(end - begin);
         let mut out = Guarded::new(most, 0);
         let hints = far.as_ref().map_or(&[][..], |f| f.matches(i, &mut hints));
-        let size = unsafe { encode(input.as_ptr(), *begin, *end, hints, effort, out.mut_ptr(), space) };
+        let size = unsafe { encode(input.as_ptr(), *begin, *end, of, hints, effort, out.mut_ptr(), space) };
         assert!(size <= most, "{what}");
         total += if size == 0 { end - begin } else { size };
         packed.push(out.intact(&what)[..size].to_vec());
@@ -76,7 +80,9 @@ fn round_trip(
             continue;
         }
         let from = Guarded::of(&packed[i], SLACK);
-        let good = unsafe { decode(from.ptr(), packed[i].len(), place, size, begin as u64, copies, open, space) };
+        let good = unsafe {
+            decode(from.ptr(), packed[i].len(), place, size, begin as u64, Vintage::Latest, copies, open, space)
+        };
         assert!(good, "{what}: block {i} is refused");
     }
     for ((begin, end), (copies, open)) in blocks.iter().zip(&all) {
@@ -179,6 +185,35 @@ fn far_matches_are_possible() {
     }
 }
 
+/// A long stream is searched in several passes, so that the samples take less memory. That must find the same as a single one.
+#[test]
+fn far_matches_in_passes() {
+    let mut x = Bench::new("passes");
+    let before = MOST_SAMPLES.load(Relaxed);
+    for i in 0..or_long(24, 300) {
+        let n = 1 + x.rng.below(1_500_000);
+        let mut b = if i % 2 == 0 { copies(n, &mut x.rng) } else { x.any(n) };
+        b.resize(n + SLACK, 0);
+        let mut borders = vec![0];
+        while *borders.last().unwrap() < n {
+            borders.push(n.min(borders.last().unwrap() + 1 + x.rng.below(400_000)));
+        }
+        let effort = EFFORTS[1 + i % 3];
+        let all = |most: usize| -> Vec<Vec<(u32, u32)>> {
+            MOST_SAMPLES.store(most, Relaxed);
+            let index = unsafe { FarIndex::new(&b[..n], &borders, effort, &x.pool, Priority::Normal) }.unwrap();
+            let mut room = Buffer::new();
+            let mut of = |k| index.matches(k, &mut room).iter().map(|m| (m.at, m.distance)).collect();
+            (0..borders.len() - 1).map(&mut of).collect()
+        };
+        let one = all(before);
+        for most in [n, n / 3 + 1, 1000] {
+            assert!(all(most) == one, "round {i}: {n} bytes, {effort:?}, {most} bytes of samples at a time");
+        }
+    }
+    MOST_SAMPLES.store(before, Relaxed);
+}
+
 /// The result must not depend on what a workspace was used for before or on the bytes behind the data.
 #[test]
 fn always_the_same() {
@@ -208,12 +243,75 @@ fn always_the_same() {
                 for (k, w) in borders.windows(2).enumerate() {
                     let mut out = Guarded::new(bound(w[1] - w[0]), 0);
                     let hints = if effort == Effort::Quick { &[] } else { far.matches(k, &mut hints) };
-                    let size = unsafe { encode(input.as_ptr(), w[0], w[1], hints, effort, out.mut_ptr(), space) };
+                    let of = if i % 3 == 0 { Contents::Text } else { Contents::Other };
+                    let size = unsafe { encode(input.as_ptr(), w[0], w[1], of, hints, effort, out.mut_ptr(), space) };
                     all.push(out.intact("encoder")[..size].to_vec());
                 }
                 assert!(*first.get_or_insert_with(|| all.clone()) == all, "round {i}, {n} bytes, {effort:?}");
             }
         }
+    }
+}
+
+/// Of a single block, without what lies far away.
+#[track_caller]
+fn size_alone(b: &[u8], of: Contents, effort: Effort) -> usize {
+    let mut input = Buffer::copy_of(b);
+    input.clear_slack();
+    let mut out = Buffer::<u8>::with_size(bound(b.len()));
+    let size = unsafe { encode(input.ptr(), 0, b.len(), of, &[], effort, out.mut_ptr(), &mut Workspace::default()) };
+    let (mut back, mut copies, mut open) = (Buffer::<u8>::with_size(b.len()), Vec::new(), false);
+    let to = back.mut_ptr();
+    let good = unsafe {
+        decode(out.ptr(), size, to, b.len(), 0, Vintage::Latest, &mut copies, &mut open, &mut Workspace::default())
+    };
+    assert!(good && !open && back[..] == *b, "{of:?}");
+    size
+}
+/// What the place in a record tells about its bytes: every column has numbers of its own, and nothing ever repeats as a whole. As text nobody looks at that.
+#[test]
+fn places_in_records() {
+    let mut x = Bench::new("places");
+    let size = |b: &[u8], of: Contents| size_alone(b, of, Effort::Normal);
+    for length in [3, 8, 28, 32] {
+        let base: Vec<u8> = (0..length).map(|_| x.rng.number() as u8).collect();
+        let b: Vec<u8> = (0..1_200_000).map(|i| base[i % length].wrapping_add(x.rng.below(9) as u8)).collect();
+        let [text, other] = [Contents::Text, Contents::Other].map(|of| size(&b, of));
+        assert!(length == 3 || other * 100 < text * 99, "{length} bytes: {other}, and {text} as text");
+    }
+}
+
+/// What the parts of a block were taken for.
+fn ways_in(block: &[u8]) -> BTreeSet<u8> {
+    let (mut all, mut at) = (BTreeSet::new(), 0);
+    while at < block.len() {
+        let size = [2, 1, 0].iter().fold(0, |x, k| x << 8 | usize::from(block[at + k]));
+        all.insert(block[at + 7] >> 6);
+        at += SEGMENT_HEAD + size;
+    }
+    assert_eq!(at, block.len());
+    all
+}
+/// What agrees at a distance of four bytes does so at 8, 12 and all others up to 32 as well, and one of these is ahead by chance. Whoever takes that for a record has to learn everything for
+/// up to 32 places: neural networks got 1 % larger. Every part of a block says what it was taken for.
+#[test]
+fn numbers_of_four_bytes_are_no_records() {
+    let mut x = Bench::new("weights");
+    let mut taken_for = |b: &[u8], effort: Effort| {
+        let (mut out, n) = (Buffer::<u8>::with_size(bound(b.len())), b.len());
+        let input = [b, &[0; SLACK]].concat();
+        let size = unsafe { encode(input.as_ptr(), 0, n, Contents::Other, &[], effort, out.mut_ptr(), &mut x.space) };
+        ways_in(&out[..size])
+    };
+    let (mut c, numbers) = (Content::new("weights"), BTreeSet::from([BY_FOUR as u8]));
+    for effort in [Effort::Quick, Effort::Normal] {
+        for round in 0..or_long(4, 40) {
+            assert_eq!(taken_for(&c.weights(1 << 18), effort), numbers, "round {round}, {effort:?}");
+        }
+        // a real one with the same numbers in it, but what is constant stands at another place in every number
+        let mut records = c.weights(1 << 18);
+        records.chunks_exact_mut(16).for_each(|r| [r[1], r[6], r[11]] = [77, 3, 200]);
+        assert!(taken_for(&records, effort).is_disjoint(&numbers), "{effort:?}");
     }
 }
 
@@ -304,4 +402,51 @@ fn lengths_and_distances() {
         let borders = if cut == 0 || cut == n { vec![0, n] } else { vec![0, cut, n] };
         x.round_trip(&b, &borders, EFFORTS[i % 4], "lengths");
     }
+}
+
+/// Archives have such blocks in them: they can be read for ever, whatever becomes of the search. Text, records, and what is neither, as every part of a block says what it was taken for.
+#[test]
+fn frozen_matches() {
+    // by whole numbers alone
+    let mut rng = Rng::from(23);
+    let mut text = Vec::new();
+    while text.len() < 90_000 {
+        let (a, b) = (rng.below(50), rng.below(12));
+        text.extend(format!("{a} times {}, and that makes {}. ", b * 7, a * b * 7).into_bytes());
+    }
+    // every column has numbers of its own, and nothing repeats as a whole
+    let base: Vec<u8> = (0..28).map(|_| rng.number() as u8).collect();
+    let mut records: Vec<u8> = (0..90_000).map(|i| base[i % 28].wrapping_add(rng.below(5) as u8)).collect();
+    // something else in the middle, and some of the records once more
+    records.splice(40_000..40_000, text[..9000].iter().copied());
+    records.extend_from_within(1000..5000);
+    let other = copies(90_000, &mut rng);
+    let all = [(text, Contents::Text), (records, Contents::Other), (other, Contents::Other)];
+
+    let (file, mut space) = ("tests/codecs/frozen-matches.bin", Workspace::default());
+    if std::env::var("FURL_FREEZE").is_ok() {
+        let mut frozen = Vec::new();
+        for (data, of) in &all {
+            let (n, input) = (data.len(), [&data[..], &[0; SLACK]].concat());
+            let mut out = Buffer::<u8>::with_size(bound(n));
+            let size = unsafe { encode(input.as_ptr(), 0, n, *of, &[], Effort::Normal, out.mut_ptr(), &mut space) };
+            frozen.extend((size as u32).to_le_bytes());
+            frozen.extend_from_slice(&out[..size]);
+        }
+        std::fs::write(file, frozen).unwrap();
+    }
+    let frozen = std::fs::read(file).unwrap();
+    let (mut rest, mut ways) = (&frozen[..], BTreeSet::new());
+    for (data, of) in &all {
+        let (size, more) = rest.split_at(4);
+        let (block, more) = more.split_at(u32::from_le_bytes(size.try_into().unwrap()) as usize);
+        rest = more;
+        ways.extend(ways_in(block));
+        let (from, mut back) = (Guarded::of(block, SLACK), Guarded::new(data.len(), 0));
+        let (mut copies, mut open) = (Vec::new(), false);
+        let (to, n, latest) = (back.mut_ptr(), data.len(), Vintage::Latest);
+        let good = unsafe { decode(from.ptr(), block.len(), to, n, 0, latest, &mut copies, &mut open, &mut space) };
+        assert!(good && !open && back.intact("decoder") == *data, "{of:?}");
+    }
+    assert_eq!(ways, BTreeSet::from([BY_FOUR, BY_NOTHING, BY_RECORD, ALL_BY_RECORD].map(|x| x as u8)));
 }

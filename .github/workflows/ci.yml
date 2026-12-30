@@ -13,7 +13,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       # pinned to the commit of its major tag
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -36,13 +36,15 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           New-Item -ItemType Directory -Force target/sizes | Out-Null
           Copy-Item target/extractor/sizes/FurlApp.exe target/sizes/Furl.sfx
-          cargo test --locked --profile sizes
+          cargo test --locked --no-fail-fast --profile sizes
           if ($LASTEXITCODE) { exit 1 }
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
 
+      # whatever fails, the others have to say what they have found as well
       - name: Fuzzer
+        if: ${{ !cancelled() }}
         run: cargo --locked fuzz --quick
         env:
           TEMP: ${{ runner.temp }}
@@ -50,6 +52,7 @@ jobs:
 
       # The second time with the app's fake engine and the fuzzer, which are not built otherwise.
       - name: Lints
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           cargo fmt --all --check
@@ -61,10 +64,14 @@ jobs:
           cargo clippy --locked -p furl-app --all-targets --features extractor -- -D warnings
           if ($LASTEXITCODE) { exit 1 }
 
-  # Everything but the app, which is for Windows only.
+  # Everything but the app, which is for Windows only: on x86-64 and on ARM64.
   linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 90
     steps:
       # pinned to the commit of its major tag
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -74,7 +81,7 @@ jobs:
       - name: Install Rust
         run: |
           channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --profile minimal --component clippy --target x86_64-unknown-linux-gnu
+          rustup toolchain install "$channel" --profile minimal --component clippy
 
       # Furl opens the archives of others with them.
       - name: Install libarchive and 7-Zip
@@ -83,14 +90,18 @@ jobs:
           sudo apt-get install -yq libarchive13t64 7zip
 
       - name: Tests
-        run: cargo test --locked --profile sizes -p furl-engine -p furl-cli -p furl-tests
+        run: cargo test --locked --no-fail-fast --profile sizes -p furl-engine -p furl-cli -p furl-tests
 
+      # whatever fails, the others have to say what they have found as well
       - name: Fuzzer
+        if: ${{ !cancelled() }}
         run: cargo --locked fuzz --quick
 
       - name: Lints
+        if: ${{ !cancelled() }}
         run: cargo clippy --locked -p furl-engine -p furl-cli -p furl-tests --all-targets --features furl-tests/fuzz -- -D warnings
 
       # What people get. It is not kept.
       - name: Package
-        run: ./build-linux.sh
+        if: ${{ !cancelled() }}
+        run: ./build-linux.sh $([ "$(uname -m)" = aarch64 ] && echo --arm64)

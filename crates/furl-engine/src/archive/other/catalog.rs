@@ -19,7 +19,7 @@ use crate::archive::progress::Status;
 use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::pool::{Pool, Priority, lock, wait};
 use crate::base::{Fault, Res};
-use crate::{Error, MethodShare, extension_length};
+use crate::{Errc, Error, MethodShare, extension_length};
 
 /// Which item an entry of the archive belongs to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -218,6 +218,12 @@ pub fn name_without_ending(path: &Path) -> String {
     file[..file.len() - extension_length(&file)].to_string()
 }
 
+/// Whoever takes a folder out of an archive that is damaged itself does not see what was in there. Who wants all of it gets the damage as an error.
+pub fn may_lack(damage: &Option<Error>) -> Option<Error> {
+    let detail = "The archive is damaged, so something may be missing.";
+    damage.as_ref().map(|e| Error::new(Errc::NotFound, detail, &e.path))
+}
+
 /// Reports what went wrong with single items, or keeps the first one if nobody else keeps a list.
 pub struct Outcome<'a> {
     target: &'a dyn Target,
@@ -255,9 +261,15 @@ impl<'a> Outcome<'a> {
     }
     /// Nothing is wrong with a link: it just cannot be extracted.
     pub fn link(&self, item: u32, why: Error) -> Res {
-        self.target.refuse(item, why)?;
+        if !self.target.is_a_test() {
+            self.target.refuse(item, why)?;
+        }
         self.done();
         Ok(())
+    }
+    /// Whether nothing is wrong with any of them so far.
+    pub fn is_good(&self) -> bool {
+        lock(&self.first).is_none()
     }
     pub fn result(self) -> Res {
         let first = self.first.into_inner().unwrap_or_else(|e| e.into_inner());

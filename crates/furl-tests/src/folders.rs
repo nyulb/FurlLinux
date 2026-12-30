@@ -185,7 +185,9 @@ impl Quietly for dyn Archive + '_ {
         self.extract(&[], to, &ExtractOptions::default(), NO_PROGRESS, &never())
     }
     fn check(&self) -> Result<Stats> {
-        self.test(NO_PROGRESS, &never())
+        // whoever only wants to know whether all of it is good need not look at the list
+        let mut r = self.test(NO_PROGRESS, &never())?;
+        if r.skipped.is_empty() { Ok(r) } else { Err(r.skipped.swap_remove(0).reason) }
     }
     fn whole(&self, entry: usize) -> Result<Vec<u8>> {
         self.read(entry as u32, u64::MAX)

@@ -7,30 +7,35 @@ use std::time::{Duration, Instant};
 
 use furl_engine::{Format, StopToken, find_format};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::*;
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetPriorityClass, GetProcessTimes, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    GetCurrentProcess, GetCurrentThread, GetPriorityClass, GetProcessTimes, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
     PROCESS_CREATION_FLAGS, SetPriorityClass,
 };
 use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, BSTR, w};
 
 use super::pretend_updates::PretendUpdates;
-use super::selftest::Report;
+use super::selftest::{Report, photograph};
 use crate::base::format;
 use crate::base::geom::*;
 use crate::core::app::App;
 use crate::core::archive_model::{ArchiveModel, Column, Node, Sort};
+use crate::core::job::wait_for_all;
 use crate::core::names::{Query, compare_names};
 use crate::core::settings::ThemeChoice;
 use crate::shell::drag_drop::{DropCalls, drag_data, drop_target, dropped_files};
+use crate::shell::platform;
 use crate::shell::window::{Options, Window};
 use crate::ui::host::{DragOut, Host};
 use crate::ui::list::List;
@@ -70,7 +75,9 @@ fn together<'a>() -> Vec<(&'static str, fn(&Test<'a>))> {
         ("scales", Test::scales),
         ("accessibility", Test::accessibility),
         ("million", Test::million),
+        ("pace", Test::pace),
         ("idling", Test::idling),
+        ("slips", Test::slips),
         ("closing", Test::closing),
     ];
     let real: &[(&str, fn(&Test<'a>))] = &[
@@ -740,6 +747,25 @@ impl<'a> Test<'a> {
             "closes the question, and returns to the archive",
         );
 
+        // It says what was asked for before, and gets that back.
+        let awake = || unsafe {
+            let before = SetThreadExecutionState(ES_CONTINUOUS);
+            SetThreadExecutionState(before);
+            before.contains(ES_SYSTEM_REQUIRED)
+        };
+        let rests = !awake();
+        app.test_archive();
+        self.until(6.0, awake);
+        r.check(rests && awake() && self.working(), "the PC stays awake while a job is at work");
+        app.pause_job(true, 0.1);
+        self.pause(0.3);
+        r.check(!awake() && self.working(), "but not while it is paused");
+        app.pause_job(false, 0.1);
+        r.check(awake(), "again when it goes on");
+        app.cancel_job();
+        r.check(self.until(3.0, || !self.working()) && !awake(), "and afterwards it may sleep");
+        self.pause(0.3);
+
         let priority = || unsafe { GetPriorityClass(GetCurrentProcess()) };
         let set = |class: u32| _ = unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_CREATION_FLAGS(class)) };
         let given = priority(); // whoever has started this may have a low one
@@ -984,23 +1010,25 @@ impl<'a> Test<'a> {
             move || {
                 std::fs::create_dir_all(out.join("docs")).unwrap();
                 std::fs::write(out.join("README.md"), "x").unwrap();
+                std::fs::write(out.join("aux_.md"), "y").unwrap(); // Windows does not take the name that it has in the archive
                 extracted.set(extracted.get() + 1);
                 Some(out)
             }
         };
-        let names = ["docs", "damaged.txt", "README.md"].map(String::from).into();
+        let names = ["docs", "damaged.txt", "README.md", "aux.md"].map(String::from).into();
         let (data, released) = drag_data(DragOut { names, extract: Box::new(extract) });
         let early = dropped_files(Some(&data));
-        r.check(early.len() == 3 && extracted.get() == 0, "dragging out offers names without extracting anything");
+        r.check(early.len() == 4 && extracted.get() == 0, "dragging out offers names without extracting anything");
         released.set(true);
         let late = dropped_files(Some(&data));
         dropped_files(Some(&data));
         r.check(
-            extracted.get() == 1 && late == [out.join("docs"), out.join("README.md")],
+            extracted.get() == 1 && late == [out.join("docs"), out.join("README.md"), out.join("aux_.md")],
             "after the drop the files are extracted, once, and what could not be read is left out",
         );
         drop(data);
         _ = std::fs::remove_file(out.join("README.md"));
+        _ = std::fs::remove_file(out.join("aux_.md"));
         _ = std::fs::remove_dir(out.join("docs"));
         _ = std::fs::remove_dir(&out);
 
@@ -1082,13 +1110,32 @@ impl<'a> Test<'a> {
     fn device_loss(&self) {
         let (r, window) = (self.r, self.window());
         r.section("Losing the graphics device");
+        self.until(5.0, || window.gfx().generation() > 1); // the first one was that of the processor
+        self.pause(0.3);
+        // How much there is to see for others. An empty window has one colour and a border.
+        let ink = || {
+            photograph(self.hwnd()).map_or(0, |image| {
+                let empty = image.pixels[(image.width * (image.height - 20) + image.width / 2) as usize];
+                image.pixels.iter().filter(|&&p| p != empty).count()
+            })
+        };
+        let usual = ink();
         for i in 1..=3 {
             let (generation, frames) = (window.gfx().generation(), window.frames());
+            window.hold_still(true); // whoever takes a picture asks for a new one first
             window.lose_device();
+            (0..3).for_each(|_| _ = unsafe { DwmFlush() });
+            let meanwhile = ink();
+            window.hold_still(false);
+            window.invalidate();
+            r.check(
+                usual > 10_000 && meanwhile > usual / 2 && window.frames() == frames,
+                format!("loss {i}: the last picture stands until there is a new one, {meanwhile} of {usual} dots"),
+            );
             self.until(5.0, || window.frames() > frames);
             r.check(
                 window.gfx().generation() > generation && window.frames() > frames,
-                format!("loss {i} is repaired and drawing goes on"),
+                "it is repaired and drawing goes on",
             );
         }
     }
@@ -1183,6 +1230,86 @@ impl<'a> Test<'a> {
         self.pause(0.3);
     }
 
+    /// What the thread of the window has to do for one step of what people do all the time, in milliseconds of the processor:
+    /// input, layout and drawing together. Waiting for the monitor does not count, nor do other programs.
+    fn cost(&self, steps: u32, step: impl Fn(u32)) -> f64 {
+        let cycles = || {
+            let mut n = 0;
+            _ = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) };
+            n as f64
+        };
+        // How many cycles there are in a millisecond: the most of several tries, as others may interrupt.
+        let speed = (0..40).map(|_| {
+            let (before, start) = (cycles(), Instant::now());
+            while start.elapsed() < Duration::from_micros(500) {}
+            (cycles() - before) / start.elapsed().as_secs_f64() / 1000.0
+        });
+        let speed = speed.fold(1.0, f64::max);
+        let before = cycles();
+        for i in 0..steps {
+            let drawn = self.window().frames();
+            step(i);
+            self.until(0.2, || self.window().frames() > drawn);
+        }
+        (cycles() - before) / speed / f64::from(steps)
+    }
+    fn pace(&self) {
+        let (r, app) = (self.r, self.app());
+        r.section("Pace");
+        // Half of what a monitor with 144 Hz leaves for each frame, but this has to hold on a busy PC as well.
+        let report = |what: &str, ms: f64| r.check(ms < 7.0, format!("{what}: {ms:.2} ms"));
+        let start = Instant::now();
+        // in a process of its own, as after a double click
+        let begin = || {
+            let mut own = std::process::Command::new(platform::own_path());
+            let done = own.args(["--first-picture", "D:\\Backups\\Harbour.furl"]).output().ok()?;
+            done.status.success().then(|| String::from_utf8_lossy(&done.stdout).trim().parse::<f64>().ok()).flatten()
+        };
+        let starts: Vec<f64> = (0..5).filter_map(|_| begin()).collect();
+        let best = starts.iter().copied().fold(f64::INFINITY, f64::min);
+        r.check(
+            starts.len() == 5 && best < 500.0,
+            format!("{best:.0} ms after the start an archive can be seen, in the first picture"),
+        );
+        // the pictures of the processor are none that anybody sees for long
+        let has_card = self.until(5.0, || self.window().gfx().generation() > 1);
+        r.note(if has_card { "from the graphics card:" } else { "without a graphics card:" });
+        app.show_home();
+        self.pause(0.5);
+        let mouse = |x: f32, y: f32| _ = self.send(WM_MOUSEMOVE, 0, self.pixels(point(x, y)));
+        report(
+            "the mouse over the start page",
+            self.cost(60, |i| mouse(100.0 + 10.0 * i as f32, 420.0 + (i % 40) as f32)),
+        );
+        self.open_within("D:\\Backups\\huge.furl", 60.0);
+        let archive = self.archive();
+        archive.browse("frames", true);
+        self.until(5.0, || archive.list().count() > 100_000);
+        self.pause(0.5);
+        let list = archive.list();
+        report("the mouse over a list", self.cost(60, |i| mouse(300.0, 250.0 + (i * 7 % 400) as f32)));
+        report("the wheel in a list", self.cost(60, |_| list.scroll_to(list.scroll_offset() + 40.0, true)));
+        report("a page further in a list", self.cost(60, |_| list.scroll_to(list.scroll_offset() + 4000.0, true)));
+        report("the arrow keys in a list", self.cost(60, |_| self.key(VK_DOWN.0)));
+        self.open("D:\\Backups\\Harbour.furl");
+        self.archive().browse("", true);
+        self.pause(0.5);
+        let word = ["l", "la", "lan", "lant", "lante", "lanter", "lantern", ""];
+        report("a letter in the search", self.cost(40, |i| self.archive().search(word[i as usize % word.len()])));
+        self.send(WM_ENTERSIZEMOVE, 0, LPARAM(0));
+        report("a new size of the window", self.cost(60, |i| self.set_size(900 + 4 * i as i32, 640 + 2 * i as i32)));
+        self.send(WM_EXITSIZEMOVE, 0, LPARAM(0));
+        self.set_size(1096, 728);
+        self.extract("D:\\Nowhere", "Harbour.furl");
+        self.pause(0.4);
+        report("a frame of a running job", self.cost(60, |_| ()));
+        app.cancel_job();
+        self.until(5.0, || !self.working());
+        app.show_home();
+        self.pause(0.3);
+        r.note(format!("all of that took {:.1} s", start.elapsed().as_secs_f64()));
+    }
+
     fn million(&self) {
         let (r, app, window) = (self.r, self.app(), self.window());
         r.section("A million entries");
@@ -1266,6 +1393,29 @@ impl<'a> Test<'a> {
         r.note(format!("closed in {:.0} ms", (since(start) - 0.4) * 1000.0));
     }
 
+    /// A mistake in one thing that the window has to do does not take along what comes after it.
+    fn slips(&self) {
+        let r = self.r;
+        r.section("Mistakes in the window");
+        let (seen, ui) = (std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), &self.app().ui);
+        let see = |i: u32| {
+            let seen = seen.clone();
+            move || {
+                assert!(i != 1, "this one is on purpose");
+                seen.lock().unwrap().push(i);
+            }
+        };
+        let post = self.window().post();
+        (0..4).for_each(|i| post(Box::new(see(i))));
+        self.until(2.0, || seen.lock().unwrap().len() == 3);
+        r.check(*seen.lock().unwrap() == [0, 2, 3], "news from other threads still arrive, in their order");
+        seen.lock().unwrap().clear();
+        (0..4).for_each(|i| ui.after(0.0, crate::ui::widget::next_id(), see(i)));
+        self.until(2.0, || seen.lock().unwrap().len() == 3);
+        let mut all = seen.lock().unwrap().clone();
+        all.sort();
+        r.check(all == [0, 2, 3], "and so does what was to happen later");
+    }
     fn closing(&self) {
         let r = self.r;
         r.section("Closing");
@@ -1279,6 +1429,23 @@ impl<'a> Test<'a> {
         self.key(key::ESCAPE);
         self.pause(0.3);
         r.check(!gone() && self.working() && !self.modal(), "Escape keeps the job going");
+        self.post(WM_CLOSE, 0, LPARAM(0));
+        self.pause(0.4);
+        // Windows ends, and only waits for as long as this message takes
+        self.key(key::ESCAPE);
+        self.pause(0.3);
+        r.check(
+            self.send(WM_QUERYENDSESSION, 0, LPARAM(0)) == 1,
+            "whoever wants to shut down the PC is not kept from it",
+        );
+        let start = Instant::now();
+        self.send(WM_ENDSESSION, 1, LPARAM(0));
+        wait_for_all(Duration::ZERO);
+        let took = start.elapsed().as_secs_f64();
+        self.until(1.0, || !self.working());
+        r.check(!self.working() && took < 1.0, format!("but the job clears up first, within {took:.2} s"));
+        self.extract("D:\\Nowhere", "Harbour.furl");
+        self.pause(0.2);
         self.post(WM_CLOSE, 0, LPARAM(0));
         self.pause(0.4);
         self.click("yes");
@@ -2037,7 +2204,7 @@ fn desktop_window(r: &Report, options: Options) {
 
     // The small one: in the middle, only as large as it has to be, and nobody can change that.
     let Some(window) = Window::create(Options::default()) else { return };
-    window.app().run_command_line(&["--extract-here".into(), "D:\\Backups\\locked.furl".into()]);
+    window.app().run_command_line(&["--extract-here".into(), "D:\\Backups\\Harbour.furl".into()]);
     window.show(SW_SHOWNORMAL);
     let hwnd = window.handle();
     let small = rect_of_window(hwnd);
@@ -2052,6 +2219,17 @@ fn desktop_window(r: &Report, options: Options) {
     let high = |r: RECT| r.bottom - r.top;
     let grown = wait_for(&window, 3.0, || high(rect_of_window(hwnd)) > high(small) + 40);
     r.check(grown, "it grows when it has to ask something");
+    window.close_window();
+    window.app().close();
+    drop(window);
+
+    // What is there to be asked from the beginning is in the first picture, unless this PC is very busy.
+    let Some(window) = Window::create(Options::default()) else { return };
+    window.app().run_command_line(&["--extract-here".into(), "D:\\Backups\\locked.furl".into()]);
+    window.show(SW_SHOWNORMAL);
+    let asks = wait_for(&window, 10.0, || window.app().ui.modal());
+    let large = wait_for(&window, 3.0, || high(rect_of_window(window.handle())) > high(small) + 40);
+    r.check(asks && large, "one that asks for a password has room for that");
     window.close_window();
     window.app().close();
 }

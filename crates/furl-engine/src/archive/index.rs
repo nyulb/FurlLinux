@@ -11,7 +11,8 @@ use crate::base::Buffer;
 use crate::base::bytes::{ByteReader, ByteWriter};
 use crate::base::heap::{self, Roomy};
 pub use crate::codec::Vintage;
-use crate::codec::{bwt, jpeg, lz, quick, replay, samples};
+use crate::codec::lines::{Lines, MOST_STEP};
+use crate::codec::{bwt, columns, foretell, jpeg, lz, mix, quick, replay, samples};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(u8)]
@@ -44,10 +45,38 @@ pub enum Codec {
     Quick,
     /// Parts of JPEG pictures, each a piece. From the latest version on.
     Photos,
+    /// Text foretold by many contexts; every block stands alone. From the latest version on.
+    Mixed,
+    /// Records of numbers, column by column; always a single piece. From the latest version on.
+    Columns,
+    /// Programs and tables foretold bit by bit. Such a block refers to no other, but belongs to the stream of LZ blocks of its lane, and those may refer
+    /// to it. From the latest version on.
+    Foretold,
+    /// A block sort like `Sorted`, but with the coder behind it that weighs opinions. From the latest version on.
+    Weighed,
 }
 impl Codec {
-    pub const ALL: [Codec; 7] =
-        [Codec::Stored, Codec::Sorted, Codec::Lz, Codec::Dictionary, Codec::Samples, Codec::Quick, Codec::Photos];
+    pub const ALL: [Codec; 11] = [
+        Codec::Stored,
+        Codec::Sorted,
+        Codec::Lz,
+        Codec::Dictionary,
+        Codec::Samples,
+        Codec::Quick,
+        Codec::Photos,
+        Codec::Mixed,
+        Codec::Columns,
+        Codec::Foretold,
+        Codec::Weighed,
+    ];
+    /// Whether blocks of a lane that have it form one stream.
+    pub const fn is_in_stream(self) -> bool {
+        matches!(self, Codec::Lz | Codec::Foretold)
+    }
+    /// Whether a block has been sorted.
+    pub const fn is_sorted(self) -> bool {
+        matches!(self, Codec::Sorted | Codec::Weighed)
+    }
 }
 
 // Transforms of a piece. When encoding, text is first made narrow, then its words are replaced, then repeats are removed;
@@ -62,6 +91,12 @@ pub const REPEATS: u8 = 4;
 pub const CODE: u8 = 8;
 /// UTF-16 turned into UTF-8.
 pub const NARROW: u8 = 16;
+/// Programs for ARM64: whom calls lead to, and not how far away that is. From the latest version on. Takes as many bytes as before.
+pub const TARGETS: u8 = 32;
+/// Pieces with these alone have as many bytes in the block as elsewhere.
+pub const SAME_SIZE: u8 = REVERSED | TARGETS;
+/// These have a stream beside the piece that says where something was changed.
+pub const WITH_SIDE: u8 = CODE | TARGETS;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Piece {
@@ -143,11 +178,26 @@ pub struct Remake {
     /// Where the notes about the packer lie in the group.
     pub notes: u64,
     pub notes_size: u64,
+    /// If the stream is a PNG picture whose line filters have been undone. The positions of the content are those from before.
+    pub picture: Option<Picture>,
+}
+/// All of the content of a stream that is a picture.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Picture {
+    /// Where it lies in the group: the filters of all lines, then the dots.
+    pub at: u64,
+    pub lines: Lines,
+}
+impl Picture {
+    /// Longer lines are left as they are: whoever makes a unit again needs memory for whole ones.
+    pub const MOST_LINE: u64 = 1 << 20;
+    pub fn end(&self) -> u64 {
+        self.at + self.lines.whole() as u64
+    }
 }
 /// Bytes of content that one of them may have. To make them again can take hundreds of times as long as to unpack anything else.
 pub const MOST_CONTENT: u64 = 16 << 20;
-/// Checksum of a slice, size and name of the next one.
-pub const BETWEEN: u64 = 12;
+pub use crate::codec::replay::BETWEEN;
 impl Remake {
     pub fn end(&self) -> u64 {
         self.to.wrapping_add(self.size).wrapping_add(self.slices.len() as u64 * BETWEEN)
@@ -164,6 +214,14 @@ impl Remake {
     }
     pub fn holes(&self) -> impl Iterator<Item = Repeat> {
         self.places().map(|(to, size)| Repeat { to, from: to as i64, size })
+    }
+    /// What it takes of the contents in the group to make it again: positions and sizes, which can be zero.
+    pub fn needs(&self) -> [(u64, u64); 2] {
+        let begin = self.from - self.window;
+        let size = self.window + self.content;
+        let Some(p) = &self.picture else { return [(begin, size), (begin, 0)] };
+        let lines = p.lines.with((begin - p.at) as usize..(begin - p.at + size) as usize);
+        p.lines.needed(&lines).map(|r| (p.at + r.start as u64, r.len() as u64))
     }
 }
 
@@ -298,8 +356,22 @@ pub struct Group {
     pub vintage: Vintage,
 }
 impl Group {
+    /// `clone()` for whoever has to deal with a refusal: these lists can become large.
+    pub fn copy(&self) -> Self {
+        let block = |b: &Block| Block { pieces: heap::copy_of(&b.pieces), ..*b };
+        Self {
+            cuts: heap::copy_of(&self.cuts),
+            blocks: heap::gather(self.blocks.iter().map(block)),
+            repeats: heap::copy_of(&self.repeats),
+            remakes: heap::gather(self.remakes.iter().map(|x| Remake { slices: heap::copy_of(&x.slices), ..*x })),
+            ..*self
+        }
+    }
     pub fn end(&self) -> u64 {
         self.start + self.raw_size
+    }
+    fn has_pictures(&self) -> bool {
+        self.remakes.iter().any(|x| x.picture.is_some())
     }
     /// Everything it has in memory.
     pub fn whole(&self) -> u64 {
@@ -371,14 +443,26 @@ pub const FIRST_VERSION: u8 = 1;
 pub const WITH_FAR_COPIES: u8 = 2;
 /// What was packed in files is opened and made again, from Furl 1.4 on.
 pub const WITH_REMAKES: u8 = 3;
-/// From Furl 1.5 on. Groups say of which vintage the codecs were.
-pub const LATEST_VERSION: u8 = 4;
+/// Groups say of which vintage the codecs were, from Furl 1.5 on. Archives may keep versions, and photographs have a codec of their own.
+pub const WITH_VINTAGES: u8 = 4;
+/// Text foretold by many contexts, programs bit by bit, tables column by column, pictures without the filters of their lines, other models for LZ, and
+/// more that is authenticated along with what is encrypted.
+pub const WITH_FORETELLING: u8 = 5;
+/// The one that is written. Whatever a version has brought asks for the name of that version, never for this: the next one has it as well.
+pub const LATEST_VERSION: u8 = WITH_FORETELLING;
+/// Together with the vintage of a group: some of what has been opened are pictures whose lines have lost their filters.
+const WITH_PICTURES: u8 = 0x80;
 /// Furl 1.5.0 has made archives of this version in which copies overlap, see `cut_overlaps()`.
 const WITH_OVERLAPS: u8 = 4;
 /// The oldest one in which these groups can be written down, for tests: Furl made such archives up to version 1.4.
 pub fn oldest_version_for(groups: &[Group]) -> u8 {
-    if groups.iter().any(|g| g.vintage != Vintage::First) {
-        LATEST_VERSION
+    let is_new = |g: &Group| {
+        g.blocks.iter().any(|b| matches!(b.codec, Codec::Mixed | Codec::Columns | Codec::Foretold | Codec::Weighed))
+    };
+    if groups.iter().any(|g| g.vintage == Vintage::Latest || g.has_pictures() || is_new(g)) {
+        WITH_FORETELLING
+    } else if groups.iter().any(|g| g.vintage != Vintage::First) {
+        WITH_VINTAGES
     } else if groups.iter().any(|g| g.opened != 0 || g.held != g.start) {
         WITH_REMAKES
     } else if groups.iter().any(|g| g.far_copies().next().is_some()) {
@@ -463,12 +547,12 @@ impl Index {
                 out.number(g.held.wrapping_sub(held));
                 held = g.held.wrapping_add(g.raw_size).wrapping_add(g.opened);
             }
-            if version >= LATEST_VERSION {
-                out.byte(g.vintage as u32);
+            if version >= WITH_VINTAGES {
+                out.byte(g.vintage as u32 | if g.has_pictures() { WITH_PICTURES.into() } else { 0 });
             }
             out.number(g.at);
             out.number(g.size);
-            if version >= LATEST_VERSION {
+            if version >= WITH_VINTAGES {
                 out.number(g.cuts.len() as u64);
                 for &(from, at) in &g.cuts {
                     out.number(from);
@@ -499,7 +583,7 @@ impl Index {
             for p in pieces() {
                 out.number(p.size.into());
             }
-            for p in pieces().filter(|p| p.transform & !REVERSED != 0) {
+            for p in pieces().filter(|p| p.transform & !SAME_SIZE != 0) {
                 out.number(p.coded.into());
                 if p.transform & NARROW != 0 {
                     out.number(p.narrow.into());
@@ -554,6 +638,25 @@ impl Index {
             for &s in g.remakes.iter().flat_map(|r| &r.slices) {
                 out.number_signed(i64::from(s) - i64::from(last));
                 last = s;
+            }
+            if version < WITH_FORETELLING || !g.has_pictures() {
+                continue;
+            }
+            let mut last = None;
+            for r in &g.remakes {
+                let Some(p) = &r.picture else {
+                    out.byte(0);
+                    continue;
+                };
+                if last == r.picture {
+                    out.byte(SAME_PICTURE.into());
+                    continue;
+                }
+                last = r.picture;
+                out.byte(p.lines.step as u32);
+                out.number(p.lines.size as u64);
+                out.number(p.lines.count as u64);
+                out.number(r.from.wrapping_sub(p.at));
             }
         }
     }
@@ -611,6 +714,7 @@ impl Index {
     fn parse_groups(&mut self, data: &[u8], payload_end: u64, version: u8, overlaps: bool) -> Option<()> {
         let mut r = ByteReader::new(data);
         self.level = *Level::ALL.get(usize::from(r.byte()))?;
+        (self.level < Level::Ultra || version >= WITH_FORETELLING).then_some(())?;
         self.created = r.fixed64();
         self.comment = String::from_utf8_lossy(r.sized()).into_owned();
         r.ok().then_some(())?;
@@ -639,8 +743,12 @@ impl Index {
                 check(g.held <= MOST_RAW && g.held >= *held_end)?;
             }
             g.vintage = Vintage::First;
-            if version >= LATEST_VERSION {
-                g.vintage = *Vintage::ALL.get(usize::from(r.byte()))?;
+            let mut with_pictures = false;
+            if version >= WITH_VINTAGES {
+                let x = r.byte();
+                with_pictures = x & WITH_PICTURES != 0;
+                g.vintage = *Vintage::ALL.get(usize::from(x & !WITH_PICTURES))?;
+                check(version >= WITH_FORETELLING || !with_pictures && g.vintage != Vintage::Latest)?;
             }
             *held_end = g.held_end();
             let whole = g.whole();
@@ -650,7 +758,7 @@ impl Index {
             check(g.start >= *stream_end && (*anywhere || g.at >= *payloads))?;
             *stream_end = g.start + g.raw_size;
             *payloads = g.at + g.size;
-            if version >= LATEST_VERSION {
+            if version >= WITH_VINTAGES {
                 let count = r.number_up_to(if *anywhere { r.left() as u64 / 2 } else { 0 });
                 let mut last = 0;
                 for _ in 0..count {
@@ -704,21 +812,26 @@ impl Index {
                 dictionaries += u32::from(b.codec == Codec::Dictionary);
                 // blocks that restore nothing, or that no lane would look at
                 check(b.pieces.is_empty() == (b.codec == Codec::Dictionary))?;
-                check(b.codec != Codec::Lz || matches!(b.lane, Lane::Text | Lane::Code))?;
+                check(!b.codec.is_in_stream() || matches!(b.lane, Lane::Text | Lane::Code))?;
+                check(b.codec != Codec::Mixed || b.lane == Lane::Text)?;
                 let allowed = match b.codec {
-                    Codec::Sorted => REVERSED | WORDS | REPEATS | NARROW,
+                    Codec::Sorted | Codec::Weighed => REVERSED | WORDS | REPEATS | NARROW,
+                    Codec::Lz | Codec::Quick | Codec::Foretold if version >= WITH_FORETELLING => {
+                        CODE | WORDS | NARROW | TARGETS
+                    }
                     Codec::Lz | Codec::Quick => CODE | WORDS | NARROW,
+                    Codec::Mixed => WORDS | NARROW,
                     _ => 0,
                 };
                 let mut content = 0;
                 for p in &mut b.pieces {
-                    let shorter = p.transform & !REVERSED != 0;
+                    let shorter = p.transform & !SAME_SIZE != 0;
                     p.coded = if shorter { r.number_up_to(0x7fff_ffff) as u32 } else { p.size };
                     check(p.coded <= p.size)?; // transforms that make a piece larger are not used
                     content += p.coded as usize;
                     check(p.transform & !allowed == 0)?;
                     // only text has words, and it is neither turned around nor full of instructions
-                    check(p.transform & (WORDS | NARROW) == 0 || p.transform & (REVERSED | CODE) == 0)?;
+                    check(p.transform & (WORDS | NARROW) == 0 || p.transform & (REVERSED | WITH_SIDE) == 0)?;
                     if p.transform & NARROW != 0 {
                         p.narrow = r.number_up_to(p.size.into()) as u32;
                         check(p.narrow >= p.size / 2)?; // a byte becomes two at most
@@ -726,12 +839,21 @@ impl Index {
                 }
                 check(match b.codec {
                     Codec::Sorted => content <= bwt::MAX_BLOCK,
+                    Codec::Weighed => version >= WITH_FORETELLING && content <= bwt::MAX_BLOCK,
                     Codec::Lz => content <= lz::MAX_BLOCK,
                     Codec::Quick => content <= quick::MAX_BLOCK,
                     Codec::Stored => content == b.size as usize,
                     Codec::Dictionary => true,
                     Codec::Samples => b.pieces.len() == 1 && content != 0 && content <= samples::MAX_BLOCK,
-                    Codec::Photos => version >= LATEST_VERSION && content <= jpeg::MAX_BLOCK,
+                    Codec::Photos => version >= WITH_VINTAGES && content <= jpeg::MAX_BLOCK,
+                    Codec::Mixed => version >= WITH_FORETELLING && content <= mix::MAX_BLOCK,
+                    Codec::Foretold => version >= WITH_FORETELLING && content <= foretell::MAX_BLOCK,
+                    Codec::Columns => {
+                        version >= WITH_FORETELLING
+                            && b.pieces.len() == 1
+                            && content != 0
+                            && content <= columns::MAX_BLOCK
+                    }
                 })?;
             }
             check(dictionaries <= 1)?;
@@ -757,6 +879,10 @@ impl Index {
             }
             if version >= WITH_REMAKES {
                 parse_remakes(&mut r, &mut g)?;
+            }
+            if with_pictures {
+                parse_pictures(&mut r, &mut g)?;
+                check(g.has_pictures())?;
             }
             // Nobody may refer to what is made again: `far` is what copies in here must not begin in.
             let mut far: Vec<(u64, u64)> =
@@ -921,8 +1047,45 @@ fn parse_remakes(r: &mut ByteReader, g: &mut Group) -> Option<()> {
     Some(())
 }
 
+/// In place of the step of the lines: the same picture as that of the last unit that has one.
+const SAME_PICTURE: u8 = 255;
+/// Whoever makes a unit again needs whole lines for it, and the units of a picture may have as little as a byte each. So all of them together may take so many times
+/// what there is of contents. Furl's own have a megabyte or more but for the last one of a picture, and lines have no more than that: five times and a bit is the most that they come to.
+const MOST_OF_LINES: u64 = 8;
+
+/// Which of the streams have pictures in them whose filters have been undone.
+fn parse_pictures(r: &mut ByteReader, g: &mut Group) -> Option<()> {
+    let check = |b: bool| b.then_some(());
+    let (begin_of_contents, end) = (g.raw_size, g.remakes.first().map_or(g.raw_size, |x| x.notes));
+    let mut last: Option<Picture> = None;
+    let mut lines = 0;
+    for x in &mut g.remakes {
+        x.picture = match r.byte() {
+            0 => continue,
+            SAME_PICTURE => last,
+            step => {
+                check(usize::from(step) <= MOST_STEP)?;
+                let size = r.number_up_to(Picture::MOST_LINE);
+                let count = r.number_up_to(end - begin_of_contents);
+                check(size != 0 && count != 0 && count.checked_mul(size + 1)? <= end - begin_of_contents)?;
+                let lines = Lines { count: count as usize, size: size as usize, step: step.into() };
+                Some(Picture { at: x.from - r.number_up_to(x.from - begin_of_contents), lines })
+            }
+        };
+        last = x.picture;
+        // everything that this unit is made of belongs to the picture
+        let p = x.picture?;
+        check(p.at <= x.from - x.window && x.from + x.content <= p.end() && p.end() <= end)?;
+        let begin = (x.from - x.window - p.at) as usize;
+        let needed = p.lines.with(begin..begin + (x.window + x.content) as usize);
+        lines += needed.len() as u64 * (p.lines.size as u64 + 1);
+        check(lines <= MOST_OF_LINES * (end - begin_of_contents))?;
+    }
+    check(r.ok())
+}
+
 /// The pieces of a group must cover its live bytes exactly once.
-fn pieces_fit(g: &Group) -> bool {
+pub fn pieces_fit(g: &Group) -> bool {
     let pieces = g.blocks.iter().flat_map(|b| &b.pieces);
     let mut all: Vec<(u64, u64)> = heap::gather(pieces.map(|p| (p.offset, p.offset + u64::from(p.size))));
     all.sort_unstable();
@@ -997,6 +1160,18 @@ mod tests {
             let back = read(&near, version).unwrap();
             assert!(back.iter().zip(&near).all(|(a, b)| a.repeats == b.repeats && a.raw_size == b.raw_size));
             assert!(back.iter().all(|g| g.vintage == Vintage::First));
+        }
+        for version in FIRST_VERSION..=LATEST_VERSION {
+            let index = Index { level: Level::Ultra, ..Default::default() };
+            let (mut first, mut second) = (ByteWriter::new(), ByteWriter::new());
+            index.serialize_groups(&mut first, version);
+            index.serialize_items(&mut second);
+            let back = Index::parse(first.data(), second.data(), 1 << 40, 1000, version, false);
+            assert_eq!(
+                back.map(|x| x.level),
+                (version == LATEST_VERSION).then_some(Level::Ultra),
+                "older ones had no Ultra"
+            );
         }
         let mut new = near.clone();
         new[1].vintage = Vintage::Latest;

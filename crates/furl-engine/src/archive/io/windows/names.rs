@@ -11,6 +11,10 @@ const BACKSLASH: u16 = b'\\' as u16;
 /// For functions of the system.
 pub type Name = Vec<u16>;
 
+/// As disks count it.
+pub fn name_length(name: &OsStr) -> usize {
+    name.encode_wide().count()
+}
 /// For functions of Windows: UTF-16 with a zero at the end.
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     heap::gather(s.as_ref().encode_wide().chain([0]))

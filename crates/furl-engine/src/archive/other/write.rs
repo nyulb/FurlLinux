@@ -7,10 +7,11 @@ use std::sync::Mutex;
 
 use super::catalog::Belongs;
 use super::library::{FILE, FOLDER, LINK, OK};
-use super::pack::{Method, ParallelPacker, Written as LibraryArchive, Zstd};
+use super::pack::{Written as LibraryArchive, can_make};
 use super::reader::password_strings;
 use super::seven_zip_writer::SevenZipWriter;
-use super::zip::{ZipDirectory, crc32};
+use super::tar_writer::TarWriter;
+use super::zip::ZipDirectory;
 use super::zip_writer::ZipWriter;
 use super::{Receiver, open};
 use crate::archive::attributes::{self, ARCHIVE, HAS_MODE, HIDDEN, READ_ONLY, SYSTEM, is_link, mode_of};
@@ -43,8 +44,23 @@ pub trait Writer: Send {
     fn finish(&mut self) -> Res<u64>;
 }
 
-/// ZIP archives with a password and TAR archives, written by the system's library. What makes TAR archives smaller is done
-/// here where the library has only one thread for it.
+/// The rights that an entry gets where files have some.
+pub fn mode_for(new: &New) -> u32 {
+    let mode = mode_of(new.attributes).unwrap_or(match (new.folder, new.attributes & READ_ONLY != 0) {
+        (true, _) => 0o755,
+        (_, true) => 0o444,
+        _ => 0o644,
+    });
+    mode & 0o7777
+}
+/// Seconds since 1970, and billionths of one. None if nobody knows.
+pub fn unix_time(modified: u64) -> Option<(i64, u32)> {
+    const UNTIL_1970: i64 = 11_644_473_600; // seconds since 1601
+    let (seconds, parts) = ((modified / 10_000_000) as i64, (modified % 10_000_000) as u32);
+    (modified != 0).then_some((seconds - UNTIL_1970, parts * 100))
+}
+
+/// ZIP archives with a password, written by the system's library.
 struct LibraryWriter<'a> {
     w: LibraryArchive,
     rest: Rest<'a>,
@@ -57,117 +73,38 @@ struct Rest<'a> {
     status: &'a Status,
     stop: &'a StopToken,
     at: u64,
-    zstd: Option<Zstd>,
-    packer: Option<ParallelPacker<'a>>,
-    /// Bytes of files so far.
-    content: u64,
-    gzip: bool,
-    crc: u32,
-    size: u32,
 }
 impl Rest<'_> {
-    fn sink(&mut self) -> impl FnMut(&[u8]) -> Res {
-        let (file, status, at) = (self.file, self.status, &mut self.at);
-        move |data| {
-            file.write_at(*at, data)?;
-            *at += data.len() as u64;
-            // there can be several at a time
-            status.bytes_packed.fetch_add(data.len() as u64, Ordering::Relaxed);
-            Ok(())
-        }
-    }
     fn arrived(&mut self, data: &[u8]) -> Res {
-        let (mut zstd, mut packer) = (self.zstd.take(), self.packer.take());
-        if self.gzip {
-            self.crc = crc32(self.crc, data);
-            self.size = self.size.wrapping_add(data.len() as u32);
-        }
-        let (stop, content) = (self.stop, self.content);
-        let r = match (&mut zstd, &mut packer) {
-            (Some(zstd), _) => zstd.put(data, stop, &mut self.sink()),
-            (_, Some(packer)) => packer.put(data, content, &mut self.sink()),
-            _ => self.sink()(data),
-        };
-        (self.zstd, self.packer) = (zstd, packer);
-        r
-    }
-    fn came(&mut self, bytes: usize) {
-        self.content += bytes as u64;
-        if self.packer.is_none() {
-            self.status.bytes_done.fetch_add(bytes as u64, Ordering::Relaxed);
-        }
-    }
-    fn finish(&mut self) -> Res<u64> {
-        if let Some(mut zstd) = self.zstd.take() {
-            zstd.finish(&mut self.sink())?;
-        }
-        if let Some(mut packer) = self.packer.take() {
-            packer.finish(&mut self.sink())?;
-        }
-        if self.gzip {
-            let mut tail = self.crc.to_le_bytes().to_vec();
-            tail.extend_from_slice(&self.size.to_le_bytes());
-            self.sink()(&tail)?;
-        }
-        Ok(self.at)
+        self.file.write_at(self.at, data)?;
+        self.at += data.len() as u64;
+        // there can be several at a time
+        self.status.bytes_packed.fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 }
 impl<'a> LibraryWriter<'a> {
-    fn new(
-        file: &'a File, format: Format, options: &CreateOptions, pool: &'a Pool, status: &'a Status,
-        stop: &'a StopToken,
-    ) -> Res<Self> {
+    fn new(file: &'a File, options: &CreateOptions, status: &'a Status, stop: &'a StopToken) -> Res<Self> {
         let mut w = LibraryArchive::new()?;
         let (lib, a) = (w.lib, w.a);
-        let level = |fast: u32, balanced: u32, maximum: u32| match options.level {
-            Level::Balanced => balanced,
-            Level::Maximum => maximum,
-            _ => fast,
+        let level = match options.level {
+            Level::Balanced => 6,
+            Level::Maximum | Level::Ultra => 9,
+            _ => 1,
         };
-        let (mut zstd, mut packer, mut gzip) = (None, None, false);
-        if format == Format::Zip {
-            unsafe { (lib.write_set_format_zip)(a) };
-            w.set("zip:hdrcharset=UTF-8");
-            w.set(&format!("zip:compression-level={}", level(1, 6, 9)));
-            if options.level == Level::Store {
-                w.set("zip:compression=store");
-            }
-            let password = password_strings(&options.password).swap_remove(0);
-            if !w.set("zip:encryption=aes256")
-                || unsafe { (lib.write_set_passphrase)(a, password.as_ptr().cast()) } != OK
-            {
-                let detail = "The library of this system cannot encrypt ZIP archives.";
-                return Err(Error::new(Errc::Unsupported, detail, "").into());
-            }
-        } else {
-            unsafe { (lib.write_set_format_pax_restricted)(a) };
-            w.set("hdrcharset=UTF-8");
-            let method = match format {
-                Format::TarGz => Some(Method::Deflate),
-                Format::TarBz2 => Some(Method::Bzip2),
-                Format::TarXz => Some(Method::Xz),
-                _ => None,
-            };
-            if format == Format::TarZst {
-                let options = format!("zstd:compression-level={},zstd:threads={}", level(3, 9, 17), pool.size());
-                zstd = Some(Zstd::new(&options)?);
-            }
-            packer = method.map(|method| ParallelPacker::new(method, options.level, pool, status, stop));
-            gzip = format == Format::TarGz;
+        unsafe { (lib.write_set_format_zip)(a) };
+        w.set("zip:hdrcharset=UTF-8");
+        w.set(&format!("zip:compression-level={level}"));
+        if options.level == Level::Store {
+            w.set("zip:compression=store");
         }
-        let (at, content, crc, size) = (0, 0, 0, 0);
-        let mut rest = Rest { file, status, stop, at, zstd, packer, content, gzip, crc, size };
-        if gzip {
-            // no time in it: the same files give the same archive
-            rest.sink()(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 11])?;
+        let password = password_strings(&options.password).swap_remove(0);
+        if !w.set("zip:encryption=aes256") || unsafe { (lib.write_set_passphrase)(a, password.as_ptr().cast()) } != OK {
+            let detail = "The library of this system cannot encrypt ZIP archives.";
+            return Err(Error::new(Errc::Unsupported, detail, "").into());
         }
         w.open(1 << 20)?;
-        Ok(Self { w, rest, link: None })
-    }
-    /// A piece of a TAR archive as it is, before anything else.
-    fn copy(&mut self, data: &[u8]) -> Res {
-        self.rest.came(data.len());
-        self.rest.arrived(data)
+        Ok(Self { w, rest: Rest { file, status, stop, at: 0 }, link: None })
     }
 }
 impl Writer for LibraryWriter<'_> {
@@ -183,17 +120,10 @@ impl Writer for LibraryWriter<'_> {
             let name = if new.folder { format!("{}/", new.name) } else { new.name.into() };
             (lib.entry_copy_pathname_w)(e, to_wide(&name).as_ptr());
             (lib.entry_set_filetype)(e, if new.folder { FOLDER } else { FILE });
-            let mode = mode_of(new.attributes).unwrap_or(match (new.folder, new.attributes & READ_ONLY != 0) {
-                (true, _) => 0o755,
-                (_, true) => 0o444,
-                _ => 0o644,
-            });
-            (lib.entry_set_perm)(e, (mode & 0o7777) as Mode);
+            (lib.entry_set_perm)(e, mode_for(new) as Mode);
             (lib.entry_set_size)(e, if new.folder { 0 } else { new.size as i64 });
-            const UNTIL_1970: i64 = 11_644_473_600; // seconds since 1601
-            if new.modified != 0 {
-                let (seconds, parts) = ((new.modified / 10_000_000) as i64, new.modified % 10_000_000);
-                (lib.entry_set_mtime)(e, seconds - UNTIL_1970, parts as c_long * 100);
+            if let Some((seconds, parts)) = unix_time(new.modified) {
+                (lib.entry_set_mtime)(e, seconds, parts as c_long);
             }
             if !io::HAS_MODES {
                 (lib.entry_set_fflags)(e, (new.attributes & (READ_ONLY | HIDDEN | SYSTEM)).into(), 0);
@@ -208,7 +138,7 @@ impl Writer for LibraryWriter<'_> {
     }
     fn put(&mut self, data: &[u8]) -> Res {
         let Self { w, rest, link } = self;
-        rest.came(data.len());
+        rest.status.bytes_done.fetch_add(data.len() as u64, Ordering::Relaxed);
         if let Some(to) = link {
             to.add_all(data);
             return Ok(());
@@ -233,7 +163,7 @@ impl Writer for LibraryWriter<'_> {
     fn finish(&mut self) -> Res<u64> {
         let Self { w, rest, .. } = self;
         w.finish(&mut |data| rest.arrived(data))?;
-        rest.finish()
+        Ok(rest.at)
     }
 }
 
@@ -305,6 +235,7 @@ fn add_files(out: &mut dyn Writer, found: &[Found], task: &Task) -> Res {
             if let Some(data) = data {
                 out.begin(&new(data.len() as u64))?;
                 out.put(&data)?;
+                status.bytes_read.fetch_add(data.len() as u64, Ordering::Relaxed);
             } else {
                 // nobody else may change it while it is read: its size stands in front of its content
                 let opened = File::open_still(&f.source).or_else(|_| f.open());
@@ -328,6 +259,7 @@ fn add_files(out: &mut dyn Writer, found: &[Found], task: &Task) -> Res {
                     out.put(&buffer[..want])?;
                     at += want as u64;
                 }
+                status.bytes_read.fetch_add(size, Ordering::Relaxed);
             }
             out.end()?;
             if !f.folder {
@@ -357,7 +289,7 @@ fn add_encrypted(zip: &ZipWriter, task: &Task) -> Res {
     let mut files: Vec<Option<NewFile>> = (0..parts).map(|_| None).collect();
     pool.each_of(&mut files, Priority::Normal, |k, to| {
         let new = NewFile::new(task.target)?;
-        let mut out = LibraryWriter::new(new.file(), Format::Zip, task.options, pool, task.status, task.stop)?;
+        let mut out = LibraryWriter::new(new.file(), task.options, task.status, task.stop)?;
         add_files(&mut out, &found[borders[k]..borders[k + 1]], task)?;
         out.finish()?;
         drop(out);
@@ -365,7 +297,7 @@ fn add_encrypted(zip: &ZipWriter, task: &Task) -> Res {
         Ok(())
     })?;
     for new in files.iter().flatten() {
-        let directory = ZipDirectory::read(new.file()).ok_or(Fault::Damaged)?;
+        let directory = ZipDirectory::read(&**new.file()).ok_or(Fault::Damaged)?;
         for e in &directory.entries {
             zip.copy(new.file(), e, directory.record(e), false)?;
         }
@@ -411,7 +343,7 @@ impl Written {
     /// Which items of an old archive stay.
     fn wanted_of(&mut self, list: &Listing, names: &[String], going: &Going) -> Vec<bool> {
         let stays = |(item, name): (&crate::archive::index::Item, &String)| {
-            let stays = !going.takes(&item.path, if name.is_empty() { &item.path } else { name });
+            let stays = !going.takes(item.folder, &item.path, if name.is_empty() { &item.path } else { name });
             if stays {
                 self.count(item.size, item.folder);
             }
@@ -449,6 +381,10 @@ impl Receiver for Copying<'_> {
 /// Writes a new archive with these files. With `update`, what is already in the archive at `target` comes first, without
 /// what goes. Replaces the target when everything is there.
 pub fn write(mut task: Task) -> Res<Written> {
+    // before anything is read or written
+    if task.format != Format::SevenZip || task.options.level != Level::Store {
+        can_make(task.format)?;
+    }
     let new = NewFile::new(task.target)?;
     let mut w = Written::default();
     // the old content comes from where it came from
@@ -507,7 +443,8 @@ pub fn write(mut task: Task) -> Res<Written> {
         add_files(&mut out, &task.found, &task)?;
         w.size = out.finish()?;
     } else {
-        let mut out = LibraryWriter::new(new.file(), task.format, task.options, task.pool, task.status, task.stop)?;
+        let (level, status) = (task.options.level, task.status);
+        let mut out = TarWriter::new(new.file(), task.format, level, task.pool, status, task.stop)?;
         if let Some((listed, going)) = &listed {
             let wanted = w.wanted_of(&listed.list, &listed.kind.originals().names, going);
             listed.kind.copy_tar(&listed.list, &wanted, task.stop, &mut |data| out.copy(data))?;
@@ -522,14 +459,13 @@ pub fn write(mut task: Task) -> Res<Written> {
         missing.make_room();
         missing.insert(&s.path);
     }
-    let (mut bytes, mut files, mut folders) = (0, 0, 0);
+    let (mut files, mut folders) = (0, 0);
     for f in task.found.iter().filter(|f| !missing.contains(f.source.as_path())) {
-        bytes += f.size;
         files += u32::from(!f.folder);
         folders += u32::from(f.folder);
     }
     drop(missing);
-    w.bytes_in += bytes;
+    w.bytes_in += task.status.bytes_read.load(Ordering::Relaxed);
     w.files += files;
     w.folders += folders;
     if task.stop.stopped() {

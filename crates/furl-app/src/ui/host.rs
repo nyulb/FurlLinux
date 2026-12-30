@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::base::geom::Rect;
 use crate::core::settings::ThemeChoice;
 use crate::shell::explorer::ExplorerWish;
+use crate::shell::selection::Selection;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TaskbarState {
@@ -47,6 +48,8 @@ pub struct Load {
 
 /// Runs something in the thread of the window; can be called from any other.
 pub type Post = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
+/// For another thread, as nobody knows how long that takes.
+pub type AskExplorer = Box<dyn FnOnce() -> Option<Selection> + Send>;
 
 pub trait Host {
     // ---- frames and time
@@ -88,6 +91,7 @@ pub trait Host {
     fn in_foreground(&self) -> bool {
         true
     }
+    /// As long as something goes on there the PC stays awake.
     fn taskbar(&self, _: TaskbarState, _progress: f64) {}
     fn load(&self) -> Load {
         Load::default()
@@ -134,6 +138,10 @@ pub trait Host {
     fn drag_out(&self, _: DragOut) {}
     /// Keeps the window alive and painting until `done()` says so. Only for callers that must not return earlier.
     fn run_until(&self, _done: &dyn Fn() -> bool) {}
+    /// What is selected in the window of Explorer that somebody has just worked with. Only before this window is there.
+    fn selection(&self) -> AskExplorer {
+        Box::new(|| None)
+    }
     /// What is switched on there.
     fn explorer(&self) -> ExplorerWish {
         ExplorerWish::default()

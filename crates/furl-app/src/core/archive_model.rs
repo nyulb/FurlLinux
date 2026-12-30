@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use furl_engine::{Archive, ArchiveInfo, Entry, StopToken};
+use furl_engine::{Archive, ArchiveInfo, Entry, StopToken, key_of};
 
 use super::names::{Query, compare_names, name_key};
 use crate::base::kinds::{KINDS, Kind, KindTotals, kind_of, type_name};
@@ -104,6 +104,22 @@ fn sort_fast<T: Copy + Send + Sync>(items: &mut [T], less: impl Fn(&T, &T) -> st
     }
 }
 
+/// A list of what is made for each number, by several threads if that is worth it.
+fn make_fast<T: Send>(count: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    if count < PARALLEL_FROM || threads < 2 {
+        return (0..count).map(make).collect();
+    }
+    let (size, make) = (count.div_ceil(threads), &make);
+    std::thread::scope(|s| {
+        let part = |i: usize| (i * size).min(count)..((i + 1) * size).min(count);
+        let parts: Vec<_> = (0..threads).map(|i| s.spawn(move || part(i).map(make).collect::<Vec<_>>())).collect();
+        let mut all = Vec::with_capacity(count);
+        parts.into_iter().for_each(|made| all.append(&mut made.join().unwrap()));
+        all
+    })
+}
+
 impl ArchiveModel {
     /// None when stopped.
     pub fn build(archive: Box<dyn Archive>, stop: &StopToken) -> Option<Arc<Self>> {
@@ -175,9 +191,13 @@ impl ArchiveModel {
     pub fn find_folder(&self, path: &str) -> NodeId {
         let mut at = ROOT;
         for part in path.split('/').filter(|part| !part.is_empty()) {
-            let fits = |&&id: &&NodeId| self.node(id).folder && self.name(id) == part;
-            match self.children(at).iter().find(fits) {
-                Some(&id) => at = id,
+            let folders = || self.children(at).iter().copied().filter(|&id| self.node(id).folder);
+            let alike = || {
+                let key = key_of(part);
+                folders().find(|&id| key_of(self.name(id)) == key)
+            };
+            match folders().find(|&id| self.name(id) == part).or_else(alike) {
+                Some(id) => at = id,
                 None => break,
             }
         }
@@ -197,6 +217,8 @@ impl ArchiveModel {
         nodes.push(Node { folder: true, ..Default::default() });
         // By parent and name. Whole paths would have to be read again for each of their levels.
         let mut folders: HashMap<(NodeId, &str), NodeId> = HashMap::new();
+        // "Docs/a" and "docs/b" lie in one folder on Windows. The engine extracts and deletes them together, so they are shown that way.
+        let mut alike: HashMap<(NodeId, String), NodeId> = HashMap::new();
         // Entries come sorted by path, so the folder of one entry is nearly always the folder of the one before it.
         let mut last: (&str, NodeId) = ("", ROOT);
         for (i, e) in entries.iter().enumerate().filter(|(_, e)| !e.path.is_empty()) {
@@ -208,15 +230,17 @@ impl ArchiveModel {
                 for part in folder.split('/').take_while(|_| !folder.is_empty()) {
                     let end = from + part.len();
                     at = *folders.entry((at, part)).or_insert_with(|| {
-                        nodes.push(Node {
-                            from: i,
-                            path_end: end as u32,
-                            name_at: from as u32,
-                            parent: at,
-                            folder: true,
-                            ..Default::default()
-                        });
-                        nodes.len() as u32 - 1
+                        *alike.entry((at, key_of(part))).or_insert_with(|| {
+                            nodes.push(Node {
+                                from: i,
+                                path_end: end as u32,
+                                name_at: from as u32,
+                                parent: at,
+                                folder: true,
+                                ..Default::default()
+                            });
+                            nodes.len() as u32 - 1
+                        })
                     });
                     from = end + 1;
                 }
@@ -233,12 +257,14 @@ impl ArchiveModel {
             };
             let name = &e.path[name_at..];
             if !e.is_folder() {
-                nodes.push(Node { size: e.size, packed: e.packed, kind: kind_of(name), ..node });
+                nodes.push(Node { size: e.size, packed: e.packed, ..node });
                 continue;
             }
             let id = *folders.entry((last.1, name)).or_insert_with(|| {
-                nodes.push(Node { folder: true, ..node });
-                nodes.len() as u32 - 1
+                *alike.entry((last.1, key_of(name))).or_insert_with(|| {
+                    nodes.push(Node { folder: true, ..node });
+                    nodes.len() as u32 - 1
+                })
             });
             let known = &mut nodes[id as usize];
             known.entry = Some(i);
@@ -262,6 +288,11 @@ impl ArchiveModel {
             parent.count += 1;
         }
         self.nodes = nodes;
+        let kinds = make_fast(self.nodes.len(), |i| {
+            let id = i as NodeId;
+            if self.node(id).folder { Kind::default() } else { kind_of(self.name(id)) }
+        });
+        self.nodes.iter_mut().zip(kinds).for_each(|(node, kind)| node.kind = kind);
     }
     fn build_totals(&mut self) {
         let mut stripes = StripeBuilder::default();
@@ -283,8 +314,8 @@ impl ArchiveModel {
         }
     }
     fn build_ranks(&mut self) {
-        let mut items: Vec<(u64, NodeId)> =
-            (0..self.nodes.len() as NodeId).map(|i| (name_key(self.name(i)), i)).collect();
+        let mut items: Vec<(u128, NodeId)> =
+            make_fast(self.nodes.len(), |i| (name_key(self.name(i as NodeId)), i as NodeId));
         sort_fast(&mut items, |a, b| {
             a.0.cmp(&b.0).then_with(|| compare_names(self.name(a.1), self.name(b.1))).then(a.1.cmp(&b.1))
         });

@@ -18,13 +18,14 @@ from outside: check every claim, also for whether it fits the project, and read 
 
 ## What decides
 
-**What was packed comes out again, byte for byte, in every later version as well.** Nothing is worth an archive that cannot be opened. Then, for the three levels:
+**What was packed comes out again, byte for byte, in every later version as well.** Nothing is worth an archive that cannot be opened. Then, for the levels:
 
 | Level | Aim |
 |---|---|
 | `-1` Fast | always smaller than zstd at its default, and quicker in both directions |
 | `-2` Balanced, the default | smaller than 7-Zip `-mx9`, and no slower than zstd at its default in either direction |
-| `-3` Maximum | much smaller than 7-Zip `-mx9`, and still many times as quick; it may be slower than zstd |
+| `-3` Maximum | much smaller than 7-Zip `-mx9`, still many times as quick to pack, and quick to unpack; it may be slower than zstd |
+| `-4` Ultra, an experiment that the app only offers to those who ask for it | smallest of all; it may take many times as long as `-3`, also to unpack |
 
 Where a level is far ahead on one side, that lead is spent on the other. In the app and in Explorer, 7-Zip is the measure for what people expect.
 
@@ -38,6 +39,7 @@ Before you change something, read every `CLAUDE.md` on the way down to it. Some 
 | `crates/furl-engine/src/archive` | packing, unpacking, the index, versions, other kinds of archives, files on disk | [CLAUDE.md](crates/furl-engine/src/archive/CLAUDE.md) |
 | `crates/furl-engine/src/codec` | the methods of compression | [CLAUDE.md](crates/furl-engine/src/codec/CLAUDE.md) |
 | `crates/furl-app` | the app, the updater, what self-extracting archives begin with | [CLAUDE.md](crates/furl-app/CLAUDE.md) |
+| `crates/furl-menu` | Furl in the right-click menu of Windows 11: a library that Explorer asks | [CLAUDE.md](crates/furl-menu/CLAUDE.md) |
 | `crates/furl-cli` | the command line tool; `tests/cli.rs` runs the real program | |
 | `crates/furl-tests` | tests that look at the engine from outside, the fuzzer, made-up contents | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) |
 | `tools`, `bench`, `installer`, `*.ps1` | checks, measuring, benchmarks, releases | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) |
@@ -50,7 +52,7 @@ and their results, including what did not help. Look there before you try an ide
 ```
 python tools/check.py                         the round before every commit: format, all lints, all tests; says only what is wrong. Two minutes
 python tools/check.py --fuzz                  the same and the fuzzer, after changes to anything that reads archives
-python tools/suite.py --only NAME,...         some tests: unit, codecs, formats, inside, archives, versions, images, cli, app, or a part of a test's name
+python tools/suite.py --only NAME,...         some tests: unit, codecs, formats, inside, archives, versions, images, cli, app, menu, or a part of a test's name
 cargo sizes -p furl-cli                       target\sizes\furl.exe, seconds after a change. For everything but timing
 cargo build --profile quick -p furl-cli       target\quick\furl.exe, for timing
 .\build.ps1 -ProgramsOnly                     the programs as people get them, in target\release; takes minutes
@@ -88,12 +90,20 @@ The dev profile is too slow for the codecs. TEMP has to lie on an ordinary disk.
 
 | Whoever changes | brings up to date |
 |---|---|
-| what people notice | `CHANGELOG.md`, which the app shows |
+| what people notice | `CHANGELOG.md`, which the app shows: see below how to write it |
 | the format | `docs/FORMAT.md`, the checks in the reader, a mutation in the fuzzer |
 | size, speed or memory | the benchmarks, see `docs/DEVELOPMENT.md` |
 | what the engine or a level does, a limit, or a number of the benchmarks | `docs/HOW-IT-WORKS.md`, wherever it speaks of that |
 | look, words or behaviour of the app | `docs/DESIGN.md` |
 | how things fit together, or a rule | the `CLAUDE.md` of that folder |
+
+**The changelog is for people who use Furl, not for those who write it.** Somebody has to see within half a minute what a release means for them.
+
+- One change, one item: one or two short sentences, what it did or could not do, and what it does now. No inner workings, no names from the code, no story of how it was found.
+- Everyday words, and the whole thing said: "Adding a file with `-p` to an archive without a password stored it unprotected. Furl now refuses." Not "refuse_password() checks the header".
+- In this order, under headings that are left out if there is nothing: `### Important` (lost data, passwords, whatever somebody has to do something about, and what), `### New`, `### Better`, `### Fixed`. What concerns the most people comes first.
+- The app shows the items without the headings, so each has to make sense by itself, and one that is important says so in its first word.
+- What concerns hardly anybody goes into one item together, or stays in the commit. Before a release, read all of it once from the top as somebody who has never seen the code, and shorten it.
 
 A commit says in its first line what is different now, in words that somebody who uses Furl understands, and below that why. When you are done, say plainly what you
 have tried and what you have not.

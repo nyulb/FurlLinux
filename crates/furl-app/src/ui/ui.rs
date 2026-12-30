@@ -702,8 +702,18 @@ impl Ui {
         let at = self.now() + 0.001;
         let (due, later): (Vec<_>, Vec<_>) = self.timers.take().into_iter().partition(|t| t.when <= at);
         self.timers.borrow_mut().extend(later);
-        due.into_iter().for_each(|t| (t.run)());
-        self.schedule();
+        /// What is left comes soon if there is a mistake in one of them, or it would never come.
+        struct Rest<'a>(&'a Ui, std::vec::IntoIter<Timer>);
+        impl Drop for Rest<'_> {
+            fn drop(&mut self) {
+                self.0.timers.borrow_mut().extend(&mut self.1);
+                self.0.schedule();
+            }
+        }
+        let mut rest = Rest(self, due.into_iter());
+        for t in rest.1.by_ref() {
+            (t.run)();
+        }
     }
 
     // ---- tooltip and toast

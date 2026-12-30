@@ -1,0 +1,1158 @@
+{
+ "1": {
+  "enwik8": {
+   "bytes": 100000000,
+   "files": 1,
+   "furl": "furl 1.6.0",
+   "day": "2026-12-29",
+   "threads": 24,
+   "scanner": "off",
+   "tools": {
+    "Furl -1": {
+     "size": 31650775,
+     "pack": [
+      0.658,
+      0.669
+     ],
+     "unpack": [
+      0.336,
+      0.337
+     ],
+     "memory": [
+      49,
+      105
+     ],
+     "runs": 3,
+     "cpu": 0.65625,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -1 -t 1 {o}.furl {i}"
+    },
+    "Furl -2 (default)": {
+     "size": 26057630,
+     "pack": [
+      1.91,
+      1.922
+     ],
+     "unpack": [
+      1.204,
+      1.207
+     ],
+     "memory": [
+      56,
+      94
+     ],
+     "runs": 3,
+     "cpu": 1.921875,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -2 -t 1 {o}.furl {i}"
+    },
+    "Furl -3": {
+     "size": 23176485,
+     "pack": [
+      3.94,
+      3.948
+     ],
+     "unpack": [
+      1.487,
+      1.492
+     ],
+     "memory": [
+      186,
+      141
+     ],
+     "runs": 2,
+     "cpu": 3.90625,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -3 -t 1 {o}.furl {i}"
+    },
+    "Furl -4": {
+     "size": 24452001,
+     "pack": [
+      12.09,
+      12.264
+     ],
+     "unpack": [
+      8.11,
+      8.151
+     ],
+     "memory": [
+      183,
+      111
+     ],
+     "runs": 2,
+     "cpu": 12.09375,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -4 -t 1 {o}.furl {i}"
+    },
+    "zstd (default, -3)": {
+     "size": 35445335,
+     "pack": [
+      0.505,
+      0.507
+     ],
+     "unpack": [
+      0.13,
+      0.131
+     ],
+     "memory": [
+      48,
+      10
+     ],
+     "runs": 3,
+     "cpu": 0.53125,
+     "version": "Zstandard CLI (64-bit) v1.5.7",
+     "command": "zstd.exe -q -f -T1 {i} -o {o}.zst"
+    },
+    "7-Zip (default, -mx5)": {
+     "size": 25399882,
+     "pack": [
+      66.711,
+      66.711
+     ],
+     "unpack": [
+      0.86,
+      0.86
+     ],
+     "memory": [
+      394,
+      42
+     ],
+     "runs": 1,
+     "cpu": 66.359375,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx5 -mmt=1 -bso0 -bsp0 -y {o}.7z {i}"
+    },
+    "7-Zip -mx9": {
+     "size": 24799182,
+     "pack": [
+      74.895,
+      74.895
+     ],
+     "unpack": [
+      0.889,
+      0.889
+     ],
+     "memory": [
+      1044,
+      109
+     ],
+     "runs": 1,
+     "cpu": 74.625,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx9 -mmt=1 -bso0 -bsp0 -y {o}.7z {i}"
+    }
+   },
+   "limit": 1
+  },
+  "vlc-3.0.21": {
+   "bytes": 189355723,
+   "files": 591,
+   "furl": "furl 1.6.0",
+   "day": "2026-12-29",
+   "threads": 24,
+   "scanner": "off",
+   "tools": {
+    "Furl -1": {
+     "size": 46519133,
+     "pack": [
+      1.968,
+      1.976
+     ],
+     "unpack": [
+      1.327,
+      1.334
+     ],
+     "memory": [
+      286,
+      282
+     ],
+     "runs": 3,
+     "cpu": 1.96875,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -1 -t 1 {o}.furl {i}"
+    },
+    "Furl -2 (default)": {
+     "size": 40929822,
+     "pack": [
+      4.177,
+      4.18
+     ],
+     "unpack": [
+      2.5,
+      2.512
+     ],
+     "memory": [
+      311,
+      391
+     ],
+     "runs": 3,
+     "cpu": 4.203125,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -2 -t 1 {o}.furl {i}"
+    },
+    "Furl -3": {
+     "size": 33237780,
+     "pack": [
+      11.658,
+      11.749
+     ],
+     "unpack": [
+      2.314,
+      2.325
+     ],
+     "memory": [
+      793,
+      447
+     ],
+     "runs": 2,
+     "cpu": 11.671875,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -3 -t 1 {o}.furl {i}"
+    },
+    "Furl -4": {
+     "size": 32234217,
+     "pack": [
+      28.085,
+      28.226
+     ],
+     "unpack": [
+      8.85,
+      8.924
+     ],
+     "memory": [
+      784,
+      412
+     ],
+     "runs": 2,
+     "cpu": 28.171875,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -4 -t 1 {o}.furl {i}"
+    },
+    "tar + zstd (default, -3)": {
+     "size": 66036579,
+     "pack": [
+      0.717,
+      0.768
+     ],
+     "unpack": [
+      0.699,
+      0.751
+     ],
+     "memory": [
+      56,
+      16
+     ],
+     "runs": 3,
+     "cpu": 1.21875,
+     "version": "Zstandard CLI (64-bit) v1.5.7",
+     "command": "tar.exe -cf - -C {p} {n} | zstd.exe -q -f -T1 - -o {o}.zst"
+    },
+    "7-Zip (default, -mx5)": {
+     "size": 40523910,
+     "pack": [
+      53.972,
+      53.972
+     ],
+     "unpack": [
+      2.221,
+      2.221
+     ],
+     "memory": [
+      397,
+      43
+     ],
+     "runs": 1,
+     "cpu": 53.921875,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx5 -mmt=1 -bso0 -bsp0 -y {o}.7z {i}"
+    },
+    "7-Zip -mx9": {
+     "size": 35669111,
+     "pack": [
+      54.774,
+      54.774
+     ],
+     "unpack": [
+      1.719,
+      1.719
+     ],
+     "memory": [
+      1516,
+      149
+     ],
+     "runs": 1,
+     "cpu": 56.96875,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx9 -mmt=1 -bso0 -bsp0 -y {o}.7z {i}"
+    }
+   },
+   "limit": 1
+  },
+  "ubuntu-24.04.3.tar": {
+   "bytes": 84101120,
+   "files": 1,
+   "furl": "furl 1.6.0",
+   "day": "2026-12-29",
+   "threads": 24,
+   "scanner": "off",
+   "tools": {
+    "Furl -1": {
+     "size": 22559395,
+     "pack": [
+      0.765,
+      0.776
+     ],
+     "unpack": [
+      0.387,
+      0.391
+     ],
+     "memory": [
+      49,
+      95
+     ],
+     "runs": 3,
+     "cpu": 0.8125,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -1 -t 1 {o}.furl {i}"
+    },
+    "Furl -2 (default)": {
+     "size": 19374617,
+     "pack": [
+      1.585,
+      1.602
+     ],
+     "unpack": [
+      0.82,
+      0.826
+     ],
+     "memory": [
+      65,
+      174
+     ],
+     "runs": 3,
+     "cpu": 1.609375,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -2 -t 1 {o}.furl {i}"
+    },
+    "Furl -3": {
+     "size": 16017654,
+     "pack": [
+      4.907,
+      4.915
+     ],
+     "unpack": [
+      0.851,
+      0.851
+     ],
+     "memory": [
+      524,
+      269
+     ],
+     "runs": 2,
+     "cpu": 4.90625,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -3 -t 1 {o}.furl {i}"
+    },
+    "Furl -4": {
+     "size": 14914076,
+     "pack": [
+      12.848,
+      13.071
+     ],
+     "unpack": [
+      7.557,
+      7.577
+     ],
+     "memory": [
+      369,
+      254
+     ],
+     "runs": 2,
+     "cpu": 12.765625,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -4 -t 1 {o}.furl {i}"
+    },
+    "zstd (default, -3)": {
+     "size": 26732619,
+     "pack": [
+      0.297,
+      0.3
+     ],
+     "unpack": [
+      0.091,
+      0.091
+     ],
+     "memory": [
+      50,
+      11
+     ],
+     "runs": 3,
+     "cpu": 0.328125,
+     "version": "Zstandard CLI (64-bit) v1.5.7",
+     "command": "zstd.exe -q -f -T1 {i} -o {o}.zst"
+    },
+    "7-Zip (default, -mx5)": {
+     "size": 19661058,
+     "pack": [
+      23.511,
+      23.511
+     ],
+     "unpack": [
+      0.664,
+      0.664
+     ],
+     "memory": [
+      394,
+      42
+     ],
+     "runs": 1,
+     "cpu": 23.4375,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx5 -mmt=1 -bso0 -bsp0 -y {o}.7z {i}"
+    },
+    "7-Zip -mx9": {
+     "size": 19182632,
+     "pack": [
+      27.252,
+      27.252
+     ],
+     "unpack": [
+      0.655,
+      0.655
+     ],
+     "memory": [
+      901,
+      93
+     ],
+     "runs": 1,
+     "cpu": 27.109375,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx9 -mmt=1 -bso0 -bsp0 -y {o}.7z {i}"
+    }
+   },
+   "limit": 1
+  },
+  "covertype": {
+   "bytes": 75188774,
+   "files": 3,
+   "furl": "furl 1.6.0",
+   "day": "2026-12-29",
+   "threads": 24,
+   "scanner": "off",
+   "tools": {
+    "Furl -1": {
+     "size": 10069226,
+     "pack": [
+      1.417,
+      1.455
+     ],
+     "unpack": [
+      0.112,
+      0.113
+     ],
+     "memory": [
+      562,
+      116
+     ],
+     "runs": 3,
+     "cpu": 1.40625,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -1 -t 1 {o}.furl {i}"
+    },
+    "Furl -2 (default)": {
+     "size": 7518119,
+     "pack": [
+      1.961,
+      1.966
+     ],
+     "unpack": [
+      0.653,
+      0.666
+     ],
+     "memory": [
+      561,
+      114
+     ],
+     "runs": 3,
+     "cpu": 1.953125,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -2 -t 1 {o}.furl {i}"
+    },
+    "Furl -3": {
+     "size": 6955216,
+     "pack": [
+      11.105,
+      11.137
+     ],
+     "unpack": [
+      1.024,
+      1.036
+     ],
+     "memory": [
+      755,
+      178
+     ],
+     "runs": 2,
+     "cpu": 11.203125,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -3 -t 1 {o}.furl {i}"
+    },
+    "Furl -4": {
+     "size": 5264349,
+     "pack": [
+      6.568,
+      6.58
+     ],
+     "unpack": [
+      4.942,
+      4.947
+     ],
+     "memory": [
+      561,
+      111
+     ],
+     "runs": 2,
+     "cpu": 6.5625,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -4 -t 1 {o}.furl {i}"
+    },
+    "tar + zstd (default, -3)": {
+     "size": 12109272,
+     "pack": [
+      0.209,
+      0.212
+     ],
+     "unpack": [
+      0.112,
+      0.113
+     ],
+     "memory": [
+      50,
+      16
+     ],
+     "runs": 3,
+     "cpu": 0.3125,
+     "version": "Zstandard CLI (64-bit) v1.5.7",
+     "command": "tar.exe -cf - -C {p} {n} | zstd.exe -q -f -T1 - -o {o}.zst"
+    },
+    "7-Zip (default, -mx5)": {
+     "size": 8666740,
+     "pack": [
+      20.146,
+      20.146
+     ],
+     "unpack": [
+      0.417,
+      0.417
+     ],
+     "memory": [
+      394,
+      42
+     ],
+     "runs": 1,
+     "cpu": 20.046875,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx5 -mmt=1 -bso0 -bsp0 -y {o}.7z {i}"
+    },
+    "7-Zip -mx9": {
+     "size": 8380452,
+     "pack": [
+      26.426,
+      26.426
+     ],
+     "unpack": [
+      0.413,
+      0.413
+     ],
+     "memory": [
+      820,
+      84
+     ],
+     "runs": 1,
+     "cpu": 26.328125,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx9 -mmt=1 -bso0 -bsp0 -y {o}.7z {i}"
+    }
+   },
+   "limit": 1
+  }
+ },
+ "4": {
+  "enwik8": {
+   "bytes": 100000000,
+   "files": 1,
+   "furl": "furl 1.6.0",
+   "day": "2026-12-29",
+   "threads": 24,
+   "scanner": "off",
+   "tools": {
+    "Furl -1": {
+     "size": 31650777,
+     "pack": [
+      0.188,
+      0.19
+     ],
+     "unpack": [
+      0.101,
+      0.101
+     ],
+     "memory": [
+      56,
+      111
+     ],
+     "runs": 3,
+     "cpu": 0.734375,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -1 -t 4 {o}.furl {i}"
+    },
+    "Furl -2 (default)": {
+     "size": 26057628,
+     "pack": [
+      0.515,
+      0.515
+     ],
+     "unpack": [
+      0.333,
+      0.339
+     ],
+     "memory": [
+      91,
+      110
+     ],
+     "runs": 3,
+     "cpu": 2.03125,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -2 -t 4 {o}.furl {i}"
+    },
+    "Furl -3": {
+     "size": 23176485,
+     "pack": [
+      1.192,
+      1.198
+     ],
+     "unpack": [
+      0.42,
+      0.426
+     ],
+     "memory": [
+      217,
+      187
+     ],
+     "runs": 2,
+     "cpu": 4.25,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -3 -t 4 {o}.furl {i}"
+    },
+    "Furl -4": {
+     "size": 24452005,
+     "pack": [
+      3.272,
+      3.283
+     ],
+     "unpack": [
+      2.121,
+      2.123
+     ],
+     "memory": [
+      205,
+      126
+     ],
+     "runs": 2,
+     "cpu": 12.703125,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -4 -t 4 {o}.furl {i}"
+    },
+    "zstd (default, -3)": {
+     "size": 35445335,
+     "pack": [
+      0.156,
+      0.157
+     ],
+     "unpack": [
+      0.129,
+      0.129
+     ],
+     "memory": [
+      87,
+      10
+     ],
+     "runs": 3,
+     "cpu": 0.59375,
+     "version": "Zstandard CLI (64-bit) v1.5.7",
+     "command": "zstd.exe -q -f -T4 {i} -o {o}.zst"
+    },
+    "7-Zip (default, -mx5)": {
+     "size": 25399244,
+     "pack": [
+      47.966,
+      47.966
+     ],
+     "unpack": [
+      0.836,
+      0.836
+     ],
+     "memory": [
+      402,
+      133
+     ],
+     "runs": 1,
+     "cpu": 60.546875,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx5 -mmt=4 -bso0 -bsp0 -y {o}.7z {i}"
+    },
+    "7-Zip -mx9": {
+     "size": 24799463,
+     "pack": [
+      55.038,
+      55.038
+     ],
+     "unpack": [
+      0.853,
+      0.853
+     ],
+     "memory": [
+      1049,
+      133
+     ],
+     "runs": 1,
+     "cpu": 69.421875,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx9 -mmt=4 -bso0 -bsp0 -y {o}.7z {i}"
+    }
+   },
+   "limit": 4
+  },
+  "vlc-3.0.21": {
+   "bytes": 189355723,
+   "files": 591,
+   "furl": "furl 1.6.0",
+   "day": "2026-12-29",
+   "threads": 24,
+   "scanner": "off",
+   "tools": {
+    "Furl -1": {
+     "size": 46519131,
+     "pack": [
+      0.556,
+      0.562
+     ],
+     "unpack": [
+      0.474,
+      0.475
+     ],
+     "memory": [
+      320,
+      299
+     ],
+     "runs": 3,
+     "cpu": 2.203125,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -1 -t 4 {o}.furl {i}"
+    },
+    "Furl -2 (default)": {
+     "size": 40929812,
+     "pack": [
+      1.171,
+      1.181
+     ],
+     "unpack": [
+      0.795,
+      0.801
+     ],
+     "memory": [
+      392,
+      415
+     ],
+     "runs": 3,
+     "cpu": 4.578125,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -2 -t 4 {o}.furl {i}"
+    },
+    "Furl -3": {
+     "size": 33237780,
+     "pack": [
+      3.199,
+      3.204
+     ],
+     "unpack": [
+      0.724,
+      0.729
+     ],
+     "memory": [
+      810,
+      499
+     ],
+     "runs": 2,
+     "cpu": 12.546875,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -3 -t 4 {o}.furl {i}"
+    },
+    "Furl -4": {
+     "size": 32234203,
+     "pack": [
+      7.564,
+      7.595
+     ],
+     "unpack": [
+      2.459,
+      2.464
+     ],
+     "memory": [
+      807,
+      479
+     ],
+     "runs": 2,
+     "cpu": 29.390625,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -4 -t 4 {o}.furl {i}"
+    },
+    "tar + zstd (default, -3)": {
+     "size": 66036579,
+     "pack": [
+      0.357,
+      0.395
+     ],
+     "unpack": [
+      0.713,
+      0.724
+     ],
+     "memory": [
+      93,
+      16
+     ],
+     "runs": 3,
+     "cpu": 1.046875,
+     "version": "Zstandard CLI (64-bit) v1.5.7",
+     "command": "tar.exe -cf - -C {p} {n} | zstd.exe -q -f -T4 - -o {o}.zst"
+    },
+    "7-Zip (default, -mx5)": {
+     "size": 40829264,
+     "pack": [
+      28.326,
+      28.326
+     ],
+     "unpack": [
+      2.105,
+      2.105
+     ],
+     "memory": [
+      653,
+      187
+     ],
+     "runs": 1,
+     "cpu": 42.890625,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx5 -mmt=4 -bso0 -bsp0 -y {o}.7z {i}"
+    },
+    "7-Zip -mx9": {
+     "size": 35672124,
+     "pack": [
+      31.124,
+      31.124
+     ],
+     "unpack": [
+      2.053,
+      2.053
+     ],
+     "memory": [
+      1521,
+      174
+     ],
+     "runs": 1,
+     "cpu": 47.984375,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx9 -mmt=4 -bso0 -bsp0 -y {o}.7z {i}"
+    }
+   },
+   "limit": 4
+  },
+  "ubuntu-24.04.3.tar": {
+   "bytes": 84101120,
+   "files": 1,
+   "furl": "furl 1.6.0",
+   "day": "2026-12-29",
+   "threads": 24,
+   "scanner": "off",
+   "tools": {
+    "Furl -1": {
+     "size": 22559397,
+     "pack": [
+      0.22,
+      0.221
+     ],
+     "unpack": [
+      0.116,
+      0.116
+     ],
+     "memory": [
+      67,
+      110
+     ],
+     "runs": 3,
+     "cpu": 0.859375,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -1 -t 4 {o}.furl {i}"
+    },
+    "Furl -2 (default)": {
+     "size": 19374617,
+     "pack": [
+      0.437,
+      0.438
+     ],
+     "unpack": [
+      0.23,
+      0.234
+     ],
+     "memory": [
+      87,
+      192
+     ],
+     "runs": 3,
+     "cpu": 1.65625,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -2 -t 4 {o}.furl {i}"
+    },
+    "Furl -3": {
+     "size": 16017654,
+     "pack": [
+      1.392,
+      1.407
+     ],
+     "unpack": [
+      0.246,
+      0.248
+     ],
+     "memory": [
+      582,
+      294
+     ],
+     "runs": 2,
+     "cpu": 5.265625,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -3 -t 4 {o}.furl {i}"
+    },
+    "Furl -4": {
+     "size": 14914074,
+     "pack": [
+      3.584,
+      3.598
+     ],
+     "unpack": [
+      2.015,
+      2.024
+     ],
+     "memory": [
+      396,
+      290
+     ],
+     "runs": 2,
+     "cpu": 13.71875,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -4 -t 4 {o}.furl {i}"
+    },
+    "zstd (default, -3)": {
+     "size": 26732619,
+     "pack": [
+      0.106,
+      0.109
+     ],
+     "unpack": [
+      0.089,
+      0.09
+     ],
+     "memory": [
+      87,
+      11
+     ],
+     "runs": 3,
+     "cpu": 0.40625,
+     "version": "Zstandard CLI (64-bit) v1.5.7",
+     "command": "zstd.exe -q -f -T4 {i} -o {o}.zst"
+    },
+    "7-Zip (default, -mx5)": {
+     "size": 19662102,
+     "pack": [
+      12.987,
+      12.987
+     ],
+     "unpack": [
+      0.666,
+      0.666
+     ],
+     "memory": [
+      402,
+      112
+     ],
+     "runs": 1,
+     "cpu": 20.234375,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx5 -mmt=4 -bso0 -bsp0 -y {o}.7z {i}"
+    },
+    "7-Zip -mx9": {
+     "size": 19183459,
+     "pack": [
+      15.004,
+      15.004
+     ],
+     "unpack": [
+      0.66,
+      0.66
+     ],
+     "memory": [
+      906,
+      111
+     ],
+     "runs": 1,
+     "cpu": 23.328125,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx9 -mmt=4 -bso0 -bsp0 -y {o}.7z {i}"
+    }
+   },
+   "limit": 4
+  },
+  "covertype": {
+   "bytes": 75188774,
+   "files": 3,
+   "furl": "furl 1.6.0",
+   "day": "2026-12-29",
+   "threads": 24,
+   "scanner": "off",
+   "tools": {
+    "Furl -1": {
+     "size": 10069226,
+     "pack": [
+      0.477,
+      0.494
+     ],
+     "unpack": [
+      0.044,
+      0.044
+     ],
+     "memory": [
+      656,
+      125
+     ],
+     "runs": 3,
+     "cpu": 1.671875,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -1 -t 4 {o}.furl {i}"
+    },
+    "Furl -2 (default)": {
+     "size": 7518121,
+     "pack": [
+      0.633,
+      0.634
+     ],
+     "unpack": [
+      0.185,
+      0.19
+     ],
+     "memory": [
+      660,
+      129
+     ],
+     "runs": 3,
+     "cpu": 2.34375,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -2 -t 4 {o}.furl {i}"
+    },
+    "Furl -3": {
+     "size": 6955216,
+     "pack": [
+      11.206,
+      11.226
+     ],
+     "unpack": [
+      0.367,
+      0.373
+     ],
+     "memory": [
+      835,
+      256
+     ],
+     "runs": 2,
+     "cpu": 14.359375,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -3 -t 4 {o}.furl {i}"
+    },
+    "Furl -4": {
+     "size": 5264353,
+     "pack": [
+      1.821,
+      1.827
+     ],
+     "unpack": [
+      1.286,
+      1.288
+     ],
+     "memory": [
+      660,
+      127
+     ],
+     "runs": 2,
+     "cpu": 7.0625,
+     "version": "furl 1.6.0",
+     "command": "furl.exe a -q -4 -t 4 {o}.furl {i}"
+    },
+    "tar + zstd (default, -3)": {
+     "size": 12109272,
+     "pack": [
+      0.139,
+      0.141
+     ],
+     "unpack": [
+      0.108,
+      0.114
+     ],
+     "memory": [
+      80,
+      16
+     ],
+     "runs": 3,
+     "cpu": 0.375,
+     "version": "Zstandard CLI (64-bit) v1.5.7",
+     "command": "tar.exe -cf - -C {p} {n} | zstd.exe -q -f -T4 - -o {o}.zst"
+    },
+    "7-Zip (default, -mx5)": {
+     "size": 8666740,
+     "pack": [
+      15.337,
+      15.337
+     ],
+     "unpack": [
+      0.423,
+      0.423
+     ],
+     "memory": [
+      402,
+      92
+     ],
+     "runs": 1,
+     "cpu": 19.703125,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx5 -mmt=4 -bso0 -bsp0 -y {o}.7z {i}"
+    },
+    "7-Zip -mx9": {
+     "size": 8380452,
+     "pack": [
+      20.77,
+      20.77
+     ],
+     "unpack": [
+      0.412,
+      0.412
+     ],
+     "memory": [
+      826,
+      91
+     ],
+     "runs": 1,
+     "cpu": 25.71875,
+     "version": "7-Zip 26.06 (x64)",
+     "command": "7z.exe a -mx9 -mmt=4 -bso0 -bsp0 -y {o}.7z {i}"
+    }
+   },
+   "limit": 4
+  }
+ }
+}

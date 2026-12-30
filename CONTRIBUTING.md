@@ -8,6 +8,7 @@ For people and for AI agents. Both are welcome; Furl itself is developed with th
 2. **Data where Furl misses its aim** (see the table in [CLAUDE.md](CLAUDE.md#what-decides)): larger than 7-Zip or slower than zstd. Say what kind of data it is, and give the numbers.
 3. **Trying it where nobody has:** Linux on a real PC and in several distributions, unusual disks, screen readers, other languages of Windows.
 4. **A small correction with a test.**
+5. **A better translation.** The Chinese texts lie in [one plain file](crates/furl-app/languages/zh-CN.txt), two lines for each. Ask first about a new language: somebody has to keep it up to date.
 
 **Ask first, in an issue,** before you write more than a small correction, and always for: a change to the archive format, a new dependency, a new setting or command, another look, anything about the installer or the updater. Look into
 the [roadmap](docs/ROADMAP.md) and [research notes](docs/RESEARCH.md) first. The work may be under way or have been tried and measured.
@@ -31,7 +32,7 @@ tables from projects whose licence does not allow it.
 - **Show that it is real:** a command and its output with the released program, or a test. "This could overflow" is a question until there is an input that does it.
 - **A test that fails without your change** and passes with it. Try both.
 - **The smallest change that removes the cause.** Follow the rules in [CLAUDE.md](CLAUDE.md) and in the `CLAUDE.md` of every folder on the way to the files that you change.
-- **Everything passes:** `python tools/check.py`, or without Python the commands in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#testing). If you change the engine, also pack a folder of your own with `-1`, `-2` and `-3`, test it, extract it, compare the files,
+- **Everything passes:** `python tools/check.py`, or without Python the commands in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#testing). If you change the engine, also pack a folder of your own with `-1`, `-2`, `-3` and `-4`, test it, extract it, compare the files,
   and say by how much the sizes have changed.
 - **Leave alone:** the version, `CHANGELOG.md` (suggest a line in the text instead), the benchmarks, and everything that [CLAUDE.md](CLAUDE.md#rules-for-every-change) says must never change.
 
@@ -73,7 +74,8 @@ These have all been reported before:
 - **Equal names in an archive.** Furl 1.1 could write such ones, and they have to open.
 - **`7z.dll` beside the program comes before that of an installed 7-Zip.** It is the one that Furl was tested with.
 - **Archives with copies that overlap a little are opened** (`cut_overlaps`). Furl 1.5.0 has made some. It never makes new ones.
-- **The header is not covered by the password.** Whoever changes it without the password can keep the archive from opening, or at most lead to an earlier index that is still in the file, see [issue 9](https://github.com/rockenrooster/Furl/issues/9).
+- **Up to Furl 1.5, the header is not covered by the password.** Whoever changes it without the password can keep the archive from opening, or at most lead to an earlier index that is still in the file, see [issue 9](https://github.com/rockenrooster/Furl/issues/9). Since 1.6 Furl notices.
+- **The updater does not check from which path the installer runs.** Profiles can lie on a network path. What counts is the signature.
 - **`--below` in the released app.** `installer/test.ps1` needs it.
 
 ## Licence

@@ -276,3 +276,58 @@ fn blocks_from_the_card() {
         }
     }
 }
+
+/// A thread that has never unwound before can do it when there is no memory left at all. In a process of its own, because that one is of no use afterwards.
+#[cfg(windows)]
+#[test]
+fn unwinding_without_memory() {
+    use windows_sys::Win32::System::JobObjects::*;
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapAlloc};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const NAME: &str = "FURL_USES_UP_MEMORY";
+    if std::env::var_os(NAME).is_none() {
+        for _ in 0..3 {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = c.args(["--exact", "unwinding_without_memory", "--nocapture"]).env(NAME, "1").output().unwrap();
+            assert_eq!(out.status.code(), Some(7), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        return;
+    }
+    let (tell, hears) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (its_tell, its_hears) = (tell.clone(), hears.clone());
+    let thread = std::thread::spawn(move || {
+        // as threads of the pool do: first something that goes well
+        attempt(|| Ok(())).unwrap();
+        its_hears.store(1, SeqCst);
+        while its_tell.load(SeqCst) == 0 {
+            std::hint::spin_loop();
+        }
+        let r: Res = attempt(|| memory::no_memory());
+        its_hears.store(if matches!(r, Err(Fault::NoMemory)) { 2 } else { 3 }, SeqCst);
+        loop {
+            std::hint::spin_loop();
+        }
+    });
+    while hears.load(SeqCst) == 0 {
+        std::hint::spin_loop();
+    }
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.ProcessMemoryLimit = 100 << 20;
+        let size = size_of_val(&limits) as u32;
+        let set = SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size);
+        assert!(set != 0 && AssignProcessToJobObject(job, GetCurrentProcess()) != 0, "no limit");
+        // down to the last bytes
+        for size in [1 << 20, 1 << 16, 4096, 512, 128, 64, 32, 16] {
+            while !HeapAlloc(GetProcessHeap(), 0, size).is_null() {}
+        }
+    }
+    tell.store(1, SeqCst);
+    while hears.load(SeqCst) == 1 && !thread.is_finished() {
+        std::hint::spin_loop();
+    }
+    // without a word, which would take memory
+    std::process::exit(if hears.load(SeqCst) == 2 { 7 } else { 8 });
+}

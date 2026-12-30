@@ -6,7 +6,7 @@ Furl {version} for Linux: rolls files up tight
 
 There is nothing to install. To have it everywhere, copy "furl" to ~/.local/bin or /usr/local/bin.
 
-It needs a processor with AVX2 (Intel since 2013, AMD since 2015) and a distribution with glibc 2.17 or newer, that is nearly every one since 2014 but
+It needs {processor} and a distribution with glibc 2.17 or newer, that is nearly every one since 2014 but
 Alpine.
 
 .furl works without anything else, and .zip can be opened. To make .zip, and for .tar.gz, .7z, .rar, .iso and others, Furl uses libraries if they are

@@ -4,8 +4,8 @@
     Tries the installer on this PC under a name of its own ("Furl Test"), beside whatever is installed here.
 
 .DESCRIPTION
-    Nothing of the real Furl is touched: AppId, folder, shortcuts and all places in the registry are others, and everything is
-    gone in the end. Windows of Furl open and close a few times. Run build.ps1 first.
+    Nothing of the real Furl is touched: AppId, folder, shortcuts, the package for the menu of Windows 11 and all places in the registry are others, and
+    everything is gone in the end. Windows of Furl open and close a few times. Run build.ps1 first.
 
     .\installer\test.ps1                everything, takes about three minutes
     .\installer\test.ps1 -Only move     only the cases with this in their names
@@ -22,6 +22,9 @@ $oldDesktop = "$([Environment]::GetFolderPath('Desktop'))\Furl Test.lnk"
 $menu = "$([Environment]::GetFolderPath('CommonPrograms'))\Furl Test.lnk"
 $work = Join-Path ([IO.Path]::GetTempPath()) "furl-setup-test-$PID"
 $settings = "$work\settings.json"
+# The menu without "Show more options" is there from Windows 11 on.
+$package, $class = 'Furl.Menu.Test', '59fe793d-b3ce-485b-80c0-c2784b1e6439'
+$hasNewMenu = [Environment]::OSVersion.Version.Build -ge 22000
 
 function Wait-Until([int]$seconds, [scriptblock]$test) {
     for ($w = [Diagnostics.Stopwatch]::StartNew(); $w.Elapsed.TotalSeconds -lt $seconds; Start-Sleep -Milliseconds 100) {
@@ -87,7 +90,16 @@ function Check([string]$what, [bool]$good, $seen) {
     if (!$good) { $script:bad++ }
     '  {0}  {1}{2}' -f $(if ($good) { 'ok    ' } else { 'WRONG ' }), $what, $(if (!$good -and $null -ne $seen) { ": $seen" })
 }
+# The package as Windows has it: for everybody, with all its files where the installer has put them, and without a signature.
+function Find-Package([string]$which = 'FindProvisionedPackages') {
+    # only Windows PowerShell knows these functions
+    powershell.exe -NoProfile -Command "[void][Windows.Management.Deployment.PackageManager, Windows.Management.Deployment, ContentType = WindowsRuntime]
+        foreach (`$p in [Windows.Management.Deployment.PackageManager]::new().$which()) {
+            if (`$p.Id.Name -eq '$package') { `$p.EffectiveExternalPath + ', signature: ' + `$p.SignatureKind + ', good: ' + `$p.Status.VerifyIsOK() }
+        }"
+}
 function Test-Gone($copy) {
+    if ($hasNewMenu) { Check 'the package is gone, for everybody' (!(Find-Package) -and !(Find-Package 'FindPackages')) (Find-Package 'FindPackages') }
     $left = @($copy.App, $copy.Entry, $desktop, $menu, "$($copy.Registry)\Classes", "$($copy.Registry)\Furl", "$($copy.Registry)\RegisteredApplications" |
         Where-Object { Test-Path -LiteralPath $_ })
     Check 'nothing stays behind' (!$left) ($left -join ', ')
@@ -122,7 +134,18 @@ function Write-FormerMenu {
         $c.Dispose(); $k.Dispose()
     }
 }
-# What Explorer shows of Furl: a single entry everywhere, with these commands in it.
+# Explorer has the library run in a process of its own. This does the same, and leaves it in use until Stop-Using. Windows does not show such classes to programs with
+# administrator rights, so the Explorer of the desktop starts one without.
+function Use-Library {
+    New-Item "$work\use" -ItemType File -Force | Out-Null
+    $script = "`$it = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('$class')); if (`$it) { New-Item '$work\used' }; while (Test-Path '$work\use') { Start-Sleep -Milliseconds 100 }"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+    $desktop = (New-Object -ComObject Shell.Application).Windows().Item([uint32]8) # SWC_DESKTOP
+    $desktop.Document.Application.ShellExecute("$PSHOME\pwsh.exe", "-NoProfile -EncodedCommand $encoded", '', 'open', 0)
+    Wait-Until 20 { Test-Path "$work\used" }
+}
+function Stop-Using { Remove-Item "$work\use", "$work\used" -ErrorAction SilentlyContinue }
+# What Explorer shows of Furl: a single entry everywhere, with these commands in it, and the same in the menu of Windows 11.
 function Test-Menu {
     $create = 'Furl here', 'Furl into an archive...'
     $extract = 'Unfurl here', 'Unfurl to...'
@@ -134,10 +157,12 @@ function Test-Menu {
     $cases[(1..120 | ForEach-Object { "folder $_" }) -join ','] = $create
     foreach ($case in $cases.Keys) {
         $files = ($case -split ',' | ForEach-Object { "'$work\menu\$_'" }) -join ','
-        $lines = @(pwsh -NoProfile -STA -Command "& '$PSScriptRoot\menu.ps1' '$($new.Registry)\Classes' $files")
-        $ours = @($lines | Where-Object { $_ -match 'furl|Test archive' })
+        $library = if ($hasNewMenu) { "$($new.App)\FurlMenu.dll" }
+        $lines = @(pwsh -NoProfile -STA -Command "& '$PSScriptRoot\menu.ps1' '$($new.Registry)\Classes' $files '$library'")
+        $ours = @($lines | Where-Object { $_ -match 'furl|Test archive|^Windows 11$' })
         $what = if ($case.Length -gt 100) { "$(@($case -split ',').Count) folders" } else { $case }
-        Check "one entry on $what" (($ours -join '|') -ceq ((@('Furl') + ($cases[$case] | ForEach-Object { "    $_" })) -join '|')) ($lines -join '|')
+        $entry = @('Furl') + ($cases[$case] | ForEach-Object { "    $_" })
+        Check "one entry on $what" (($ours -join '|') -ceq (($entry + $(if ($hasNewMenu) { @('Windows 11') + $entry })) -join '|')) ($lines -join '|')
     }
 }
 
@@ -179,6 +204,18 @@ $tests = [ordered]@{
         Check 'Windows knows where' ((Get-ItemProperty $new.Entry).InstallLocation.TrimEnd('\') -eq $new.App)
         Check 'Explorer has everything' ((Read-State) -eq 14) (Read-State)
         Test-Menu
+        if ($hasNewMenu) {
+            Check 'Windows 11 has the package, for everybody' ((Find-Package) -eq "$($new.App), signature: None, good: True") (Find-Package)
+            Check 'and its picture' (Test-Path "$($new.App)\Furl.png")
+            Check 'and starts its library' (Use-Library)
+            Install
+            Check 'an update replaces it while it is in use' (Test-Path "$($new.App)\FurlMenu.*.old")
+            Check 'and leaves the package' ((Find-Package) -eq "$($new.App), signature: None, good: True") (Find-Package)
+            Stop-Using
+        } else {
+            $parts = 'FurlMenu.dll', 'Furl.msix', 'Furl.png' | Where-Object { Test-Path "$($new.App)\$_" }
+            Check 'Windows 10 has nothing of the package' (!$parts) ($parts -join ', ')
+        }
         $about = Get-ItemProperty "$($new.Registry)\Furl\Capabilities\FileAssociations"
         Check 'and offers Furl for other archives' ($about.'.furl' -eq 'Furl.Archive' -and $about.'.zip' -eq 'Furl.OtherArchive')
         Check 'PATH has it, the desktop does not' ((Read-Path $new) -eq "C:\Tools;$($new.App)" -and !(Test-Path $desktop))
@@ -187,6 +224,7 @@ $tests = [ordered]@{
         Set-Path $new 'C:\Tools'
         Install
         Check 'an update leaves it switched off' ((Read-State) -eq 2 -and (Read-Path $new) -eq 'C:\Tools') "$(Read-State), $(Read-Path $new)"
+        if ($hasNewMenu) { Check 'the package as well' (!(Find-Package)) (Find-Package) }
         Install '/TASKS="menu,desktopicon"'
         Check 'the boxes count when they are there' ((Read-State) -eq 4 -and (Test-Path $desktop)) (Read-State)
         $app = Start-App $new
@@ -194,8 +232,12 @@ $tests = [ordered]@{
         Check 'an update closes the app' $app.HasExited
         $app = Find-App $new
         Check 'and opens it again' ($null -ne $app)
+        if ($hasNewMenu) { Check 'the library is in use again' (Use-Library) }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
         Uninstall $new
         Check 'the uninstaller does, too' $app.HasExited
+        Check 'and does not wait for Explorer' ($clock.Elapsed.TotalSeconds -lt 20) $clock.Elapsed
+        Stop-Using
         Test-Gone $new
     }
     'menu of 1.3'       = {
@@ -246,6 +288,7 @@ $iscc = Get-ChildItem "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env
     Select-Object -First 1
 New-Item -ItemType Directory $work | Out-Null
 try {
+    & "$PSScriptRoot\package\pack.ps1" "$work\Furl.msix" $package $class
     foreach ($script in 'Furl.iss', 'old.iss') {
         & $iscc.FullName /Q "/DAppVersion=$version" "/DTest=$work" "/DSourceDir=$root\dist\Furl-$version" "/DOutputDir=$work" (Join-Path $PSScriptRoot $script)
         if ($LASTEXITCODE) { throw "$script does not compile. Has build.ps1 been run?" }
@@ -255,6 +298,7 @@ try {
         & $tests[$name]
     }
 } finally {
+    Stop-Using
     Get-Process FurlApp -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$($new.App)\*" -or $_.Path -like "$($old.App)\*" } | Stop-Process
     Uninstall $old
     Uninstall $new

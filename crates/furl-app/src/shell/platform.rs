@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use furl_engine::ARCHIVE_EXTENSIONS;
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::*;
 use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
@@ -18,11 +19,12 @@ use windows::Win32::System::Threading::{
     WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
+use crate::base::words::Language;
 use crate::ui::host::Load;
 
 // ---- pickers
@@ -38,13 +40,13 @@ fn path_of(item: &IShellItem) -> Option<PathBuf> {
 
 struct Picker(IFileOpenDialog);
 impl Picker {
-    fn new(title: &str, ok: Option<PCWSTR>, options: FILEOPENDIALOGOPTIONS) -> Result<Self> {
+    fn new(title: &str, ok: Option<&str>, options: FILEOPENDIALOGOPTIONS) -> Result<Self> {
         unsafe {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             dialog.SetOptions(dialog.GetOptions()? | options | FOS_FORCEFILESYSTEM)?;
             dialog.SetTitle(&HSTRING::from(title))?;
             if let Some(ok) = ok {
-                dialog.SetOkButtonLabel(ok)?;
+                dialog.SetOkButtonLabel(&HSTRING::from(ok))?;
             }
             Ok(Self(dialog))
         }
@@ -60,11 +62,11 @@ impl Picker {
 }
 pub fn pick_files(owner: HWND) -> Vec<PathBuf> {
     let options = FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST;
-    Picker::new("Add files", Some(w!("Add")), options).and_then(|p| p.run(owner)).unwrap_or_default()
+    Picker::new(t!("Add files"), Some(t!("Add")), options).and_then(|p| p.run(owner)).unwrap_or_default()
 }
 pub fn pick_folders(owner: HWND) -> Vec<PathBuf> {
     let options = FOS_ALLOWMULTISELECT | FOS_PICKFOLDERS;
-    Picker::new("Add folders", Some(w!("Add")), options).and_then(|p| p.run(owner)).unwrap_or_default()
+    Picker::new(t!("Add folders"), Some(t!("Add")), options).and_then(|p| p.run(owner)).unwrap_or_default()
 }
 fn pick_one(owner: HWND, picker: Result<Picker>, start: &Path) -> Option<PathBuf> {
     let picker = picker.ok()?;
@@ -77,10 +79,10 @@ fn pick_one(owner: HWND, picker: Result<Picker>, start: &Path) -> Option<PathBuf
     picker.run(owner).ok()?.pop()
 }
 pub fn pick_folder(owner: HWND, title: &str, start: &Path) -> Option<PathBuf> {
-    pick_one(owner, Picker::new(title, Some(w!("Select folder")), FOS_PICKFOLDERS), start)
+    pick_one(owner, Picker::new(title, Some(t!("Select folder")), FOS_PICKFOLDERS), start)
 }
 pub fn pick_file(owner: HWND, title: &str, start: &Path) -> Option<PathBuf> {
-    pick_one(owner, Picker::new(title, Some(w!("Select")), FOS_FILEMUSTEXIST), start)
+    pick_one(owner, Picker::new(title, Some(t!("Select")), FOS_FILEMUSTEXIST), start)
 }
 /// What the picker for archives shows at first: "*.furl;*.zip;..."
 pub fn archive_patterns() -> String {
@@ -91,12 +93,14 @@ pub fn archive_patterns() -> String {
     patterns.join(";")
 }
 pub fn pick_archive(owner: HWND) -> Option<PathBuf> {
-    let picker = Picker::new("Open archive", None, FOS_FILEMUSTEXIST).ok()?;
+    let picker = Picker::new(t!("Open archive"), None, FOS_FILEMUSTEXIST).ok()?;
     let patterns = HSTRING::from(archive_patterns());
+    let names = [t!("Archives"), t!("Self-extracting archives"), t!("All files")].map(HSTRING::from);
+    let name = |i: usize| PCWSTR(names[i].as_ptr());
     let kinds = [
-        COMDLG_FILTERSPEC { pszName: w!("Archives"), pszSpec: PCWSTR(patterns.as_ptr()) },
-        COMDLG_FILTERSPEC { pszName: w!("Self-extracting archives"), pszSpec: w!("*.exe") },
-        COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
+        COMDLG_FILTERSPEC { pszName: name(0), pszSpec: PCWSTR(patterns.as_ptr()) },
+        COMDLG_FILTERSPEC { pszName: name(1), pszSpec: w!("*.exe") },
+        COMDLG_FILTERSPEC { pszName: name(2), pszSpec: w!("*.*") },
     ];
     _ = unsafe { picker.0.SetFileTypes(&kinds) };
     picker.run(owner).ok()?.pop()
@@ -107,17 +111,40 @@ pub fn pick_archive(owner: HWND) -> Option<PathBuf> {
 fn open(owner: HWND, what: &HSTRING) {
     unsafe { ShellExecuteW(Some(owner), w!("open"), what, None, None, SW_SHOWNORMAL) };
 }
-pub fn reveal_in_explorer(owner: HWND, path: &Path) {
-    let name = HSTRING::from(path);
-    if path.is_dir() {
-        return open(owner, &name);
+/// If a name has no ending, Windows first looks for a program of that name beside it, with `.com` or `.exe`, also if there is a folder or a file that is called just
+/// that. Whoever got `Harbour.zip` and `Harbour.exe` in one download, extracted the archive and wanted to see the folder started the program. With a
+/// backslash at its end only a folder can be meant.
+fn as_folder(path: &Path) -> HSTRING {
+    let mut name = path.as_os_str().to_os_string();
+    if !name.as_encoded_bytes().ends_with(b"\\") {
+        name.push("\\");
     }
-    unsafe {
+    name.into()
+}
+/// Whether Windows could take another file for this one, see `as_folder`.
+fn is_ambiguous(file: &Path) -> bool {
+    file.file_name().is_none_or(|name| !name.to_string_lossy().trim_end_matches(['.', ' ']).contains('.'))
+}
+/// The thing itself for Explorer, and no name that somebody looks up.
+struct ShellItem(*mut ITEMIDLIST);
+impl ShellItem {
+    fn of(path: &Path) -> Option<Self> {
         let mut item = std::ptr::null_mut();
-        if SHParseDisplayName(&name, None, &mut item, 0, None).is_ok() {
-            _ = SHOpenFolderAndSelectItems(item, None, 0);
-            CoTaskMemFree(Some(item.cast()));
-        }
+        unsafe { SHParseDisplayName(&HSTRING::from(path), None, &mut item, 0, None) }.ok()?;
+        Some(Self(item))
+    }
+}
+impl Drop for ShellItem {
+    fn drop(&mut self) {
+        unsafe { CoTaskMemFree(Some(self.0.cast())) };
+    }
+}
+pub fn reveal_in_explorer(owner: HWND, path: &Path) {
+    if path.is_dir() {
+        return open(owner, &as_folder(path));
+    }
+    if let Some(item) = ShellItem::of(path) {
+        _ = unsafe { SHOpenFolderAndSelectItems(item.0, None, 0) };
     }
 }
 pub fn open_with_windows(owner: HWND, file: &Path) -> bool {
@@ -134,6 +161,13 @@ pub fn open_with_windows(owner: HWND, file: &Path) -> bool {
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
+        let item = if is_ambiguous(file) { ShellItem::of(file) } else { None };
+        if let Some(item) = &item {
+            (info.lpFile, info.lpIDList) = (PCWSTR::null(), item.0.cast());
+            info.fMask |= SEE_MASK_IDLIST;
+        } else if is_ambiguous(file) {
+            return false;
+        }
         if ShellExecuteExW(&mut info).is_ok() || GetLastError() == ERROR_CANCELLED {
             return true;
         }
@@ -222,6 +256,12 @@ fn personal(name: PCWSTR, otherwise: u32) -> u32 {
     let to = Some((&raw mut value).cast());
     let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, None, to, Some(&mut size)) };
     if read == ERROR_SUCCESS { value } else { otherwise }
+}
+/// The one that Windows speaks to this user.
+pub fn language() -> Language {
+    let mut name = [0; 85];
+    let n = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage().into(), Some(&mut name), 0) };
+    Language::of_code(&String::from_utf16_lossy(&name[..(n - 1).max(0) as usize]))
 }
 /// The "app mode" colour setting.
 pub fn uses_dark() -> bool {
@@ -329,6 +369,17 @@ mod tests {
         assert!(after.memory >= before.memory + (48 << 20), "{before:?} {after:?}");
         assert!(after.worked > before.worked + 0.05 && after.processors >= 1, "{before:?} {after:?}");
         assert!(after.memory < after.memory_total);
+    }
+
+    #[test]
+    fn nothing_else_of_that_name() {
+        let folder = |path: &str| as_folder(Path::new(path)).to_string_lossy();
+        assert_eq!(folder("C:\\x\\Harbour"), "C:\\x\\Harbour\\");
+        assert_eq!(folder("C:\\x\\Harbour\\"), "C:\\x\\Harbour\\");
+        assert_eq!(folder("C:\\"), "C:\\");
+        let ambiguous = |path: &str| is_ambiguous(Path::new(path));
+        assert!(ambiguous("C:\\x.y\\readme") && ambiguous("C:\\x\\readme.") && ambiguous("C:\\x\\readme. "));
+        assert!(!ambiguous("C:\\x\\readme.txt") && !ambiguous("C:\\x\\.profile"));
     }
 
     #[test]

@@ -157,6 +157,10 @@ pub struct Used {
     pub clusters: u64,
 }
 impl Used {
+    /// Nobody needs any of them.
+    pub fn nothing(clusters: u64) -> Self {
+        Self { bits: heap::filled(0, clusters.div_ceil(8) as usize), clusters }
+    }
     pub fn has(&self, cluster: u64) -> bool {
         self.bits[(cluster / 8) as usize] >> (cluster % 8) & 1 != 0
     }
@@ -174,6 +178,11 @@ impl Used {
             }
         }
         c.min(end) - cluster
+    }
+    pub fn set(&mut self, from: u64, count: u64) {
+        for c in from..from + count {
+            self.bits[(c / 8) as usize] |= 1 << (c % 8);
+        }
     }
     fn clear(&mut self, from: u64, count: u64) {
         for c in from..from + count {

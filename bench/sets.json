@@ -37,6 +37,10 @@
   "e-py": {"path": "everyday/py", "role": "check", "lab": true},
   "e-svg": {"path": "everyday/svg", "role": "check", "lab": true},
   "e-xml": {"path": "everyday/xml", "role": "check", "lab": true},
-  "wav": {"path": "everyday-wav", "role": "check", "lab": true}
+  "wav": {"path": "everyday-wav", "role": "check", "lab": true},
+  "wide": {"path": "wide", "role": "tune", "each": true},
+  "micro": {"path": "micro", "role": "tune", "each": true, "small": true},
+  "tables": {"path": "tables", "role": "tune", "each": true},
+  "blind": {"path": "blind", "role": "blind", "each": true}
  }
 }

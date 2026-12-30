@@ -53,7 +53,7 @@ pub fn run(seconds: f64) {
         let mut files = a_folder(&mut content);
         put(&folder, &files);
         // photos are for the highest level alone
-        let level = if rng.one_in(2) { Level::Maximum } else { *rng.pick(&Level::ALL) };
+        let level = if rng.one_in(2) { *rng.pick(&[Level::Maximum, Level::Ultra]) } else { *rng.pick(&Level::ALL) };
         let megabytes = *rng.pick(&[0, 0, 1, 2]);
         let _small = (megabytes != 0).then(|| SmallGroups::of(megabytes));
         // as for large files, and as for large folders

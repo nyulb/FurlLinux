@@ -144,9 +144,108 @@ impl Glide {
     }
 }
 
+/// A number on a spring: it keeps its speed when the target moves, so what comes in steps (the progress of a job) goes on
+/// evenly. The way it takes is the same at every refresh rate.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Spring {
+    value: f64,
+    /// Per second.
+    speed: f64,
+    target: f64,
+    time: f64,
+}
+impl Spring {
+    pub fn to(&mut self, target: f64) {
+        self.target = target;
+    }
+    pub fn snap(&mut self, v: f64) {
+        *self = Self { value: v, target: v, ..Self::default() };
+    }
+    pub fn push(&mut self, speed: f64) {
+        self.speed += speed;
+    }
+    pub fn value(&self) -> f64 {
+        self.value
+    }
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+    pub fn target(&self) -> f64 {
+        self.target
+    }
+    /// Moves to `now`; returns true while still under way. `rate` says how hard it pulls. With a `damping` of 1 it never swings
+    /// past a target that stays where it is, below that it does, and comes back.
+    pub fn step(&mut self, now: f64, rate: f64, damping: f64, close_enough: f64) -> bool {
+        let dt = if self.time > 0.0 { (now - self.time).clamp(0.0, 0.1) } else { 1.0 / 60.0 };
+        self.time = now;
+        if !motion_enabled() {
+            self.snap(self.target);
+            return false;
+        }
+        // The exact solution, not steps of an approximation: x'' = -rate^2 x - 2 damping rate x'
+        let (x, v, fall) = (self.value - self.target, self.speed, (-damping * rate * dt).exp());
+        let (x, v) = if damping >= 1.0 {
+            let b = v + rate * x;
+            ((x + b * dt) * fall, (v - rate * b * dt) * fall)
+        } else {
+            let turn = rate * (1.0 - damping * damping).sqrt();
+            let b = (v + damping * rate * x) / turn;
+            let (sin, cos) = (turn * dt).sin_cos();
+            (
+                (x * cos + b * sin) * fall,
+                ((b * turn - damping * rate * x) * cos - (x * turn + damping * rate * b) * sin) * fall,
+            )
+        };
+        (self.value, self.speed) = (self.target + x, v);
+        if x.abs() > close_enough || v.abs() > close_enough * rate {
+            return true;
+        }
+        self.snap(self.target);
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn springs() {
+        // where it is after a quarter of a second, and how far it has been at most
+        let run = |rate: f64, damping: f64| {
+            let (mut s, mut most, mut frame) = (Spring::default(), 0f64, 0.0);
+            s.to(1.0);
+            s.step(1.0, 10.0, damping, 1e-4);
+            let mut quarter = 0.0;
+            while s.step(1.0 + frame / rate, 10.0, damping, 1e-4) {
+                most = most.max(s.value());
+                if frame / rate <= 0.25 {
+                    quarter = s.value();
+                }
+                frame += 1.0;
+                assert!(frame < 10.0 * rate, "it never comes to rest");
+            }
+            assert_eq!((s.value(), s.speed()), (1.0, 0.0));
+            (quarter, most)
+        };
+        for damping in [1.0, 0.6] {
+            let (slow, fast) = (run(60.0, damping), run(240.0, damping));
+            assert!((slow.0 - fast.0).abs() < 1e-9 && (slow.1 - fast.1).abs() < 0.01, "{slow:?} {fast:?}");
+            assert!(if damping < 1.0 { fast.1 > 1.05 && fast.1 < 1.15 } else { fast.1 <= 1.0 }, "{fast:?}");
+        }
+        // Progress that comes in steps: it goes on evenly in between, while a glide starts anew each time.
+        let (mut s, mut speeds) = (Spring::default(), Vec::new());
+        for frame in 0..180 {
+            if frame % 6 == 0 {
+                s.to(f64::from(frame) / 180.0);
+            }
+            s.step(1.0 + f64::from(frame) / 60.0, 9.0, 1.0, 1e-4);
+            speeds.push(s.speed());
+        }
+        let steady = &speeds[90..];
+        let (least, most) = steady.iter().fold((f64::MAX, 0f64), |(l, m), &v| (l.min(v), m.max(v)));
+        assert!(least > 0.7 * most, "{least} to {most}");
+    }
 
     #[test]
     fn fades() {

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -35,18 +35,22 @@ use super::drag_drop::{DropCalls, drop_target, run_drag};
 use super::explorer::{self, ExplorerWish, Software};
 use super::old_copy;
 use super::platform;
+use super::selection::{selection_in, window_in_front};
 use crate::EXTRACTOR;
 use crate::base::geom::*;
+use crate::base::words::Language;
 use crate::core::app::App;
+use crate::core::job::wait_for_all;
 use crate::core::settings::{Settings, ThemeChoice};
 use crate::core::worker::Inbox;
 use crate::gfx::canvas::Canvas;
-use crate::gfx::device::{Gfx, WindowSurface, render_offscreen};
+use crate::gfx::density;
+use crate::gfx::device::{Gfx, Handed, WindowSurface, render_offscreen};
 use crate::gfx::text::{TextEngine, Type};
 use crate::gfx::theme::{Color, Tok};
 use crate::ui::anim::enable_motion;
 use crate::ui::controls::{DRAG_LABEL_HEIGHT, DRAG_LABEL_ROOM, draw_drag_label};
-use crate::ui::host::{Command, DragOut, Host, Load, Post, TaskbarState};
+use crate::ui::host::{AskExplorer, Command, DragOut, Host, Load, Post, TaskbarState};
 use crate::ui::widget::{Cursor, KeyEvent, Mods, MouseEvent, Role, WheelEvent, key, when, when_told};
 use crate::update::Updates;
 use crate::update::installer::{ENTRY, is_installed_copy};
@@ -63,6 +67,8 @@ const LEAST: Size = Size { w: 760.0, h: 520.0 };
 const DEFAULT: Size = Size { w: 1080.0, h: 720.0 };
 /// Along the top edge, where the client area reaches the border.
 const RESIZE_BAND: f32 = 6.0;
+/// How long the window waits for what is to be seen in it.
+const CONTENTS_PATIENCE: Duration = Duration::from_millis(60);
 /// Where tests put their windows.
 const AWAY: i32 = -20000;
 pub const CLASS: PCWSTR = if EXTRACTOR { w!("FurlExtractorWindow") } else { w!("FurlWindow") };
@@ -130,9 +136,27 @@ impl Mailbox {
     }
     fn post(&self, work: Work) {
         self.queue().push_back(work);
+        self.knock();
+    }
+    fn knock(&self) {
         let window = self.window.load(Ordering::Acquire);
         if window != 0 {
             _ = unsafe { PostMessageW(Some(HWND(window as _)), POSTED, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+/// What is still to be done of some work. A mistake in one piece of it does not take the others along: one of them may say that a
+/// job is done, and nobody would ever hear of it.
+struct Rest<'a>(&'a Mailbox, VecDeque<Work>);
+impl Drop for Rest<'_> {
+    fn drop(&mut self) {
+        if !self.1.is_empty() {
+            let mut queue = self.0.queue();
+            self.1.append(&mut queue);
+            std::mem::swap(&mut self.1, &mut queue);
+            drop(queue);
+            self.0.knock();
         }
     }
 }
@@ -175,18 +199,26 @@ pub struct Window {
     look: u32,
     mailbox: Arc<Mailbox>,
     taskbar: RefCell<Option<ITaskbarList3>>,
+    /// A job is at work.
+    goes_on: Cell<bool>,
     accessibility: RefCell<Option<Rc<Accessibility>>>,
     news: OnceCell<Inbox<()>>,
+    /// For the driver of the graphics card, which comes after the first picture.
+    card: OnceCell<Inbox<Handed>>,
     // to look at
     files_arrived: Cell<u32>,
+    /// Of the last picture, in pixels.
+    drawn_size: Cell<(u32, u32)>,
     frames: Cell<u64>,
     last_frame: Cell<f64>,
+    /// What frames have cost lately, in seconds.
+    usual_frame: Cell<f64>,
 }
 
 impl Window {
     /// Still hidden: give the app something to show first. None when Windows does not play along.
     pub fn create(options: Options) -> Option<Rc<Self>> {
-        let (gfx, text) = (Gfx::new(options.software).ok()?, Rc::new(TextEngine::new().ok()?));
+        let (gfx, text) = (Gfx::quick(options.software).ok()?, Rc::new(TextEngine::new().ok()?));
         let window = Rc::new_cyclic(|me| Self {
             me: me.clone(),
             options,
@@ -213,11 +245,15 @@ impl Window {
             look: if EXTRACTOR { 0 } else { unsafe { RegisterWindowMessageW(w!("Furl: look")) } },
             mailbox: Arc::default(),
             taskbar: RefCell::default(),
+            goes_on: Cell::default(),
             accessibility: RefCell::default(),
             news: OnceCell::new(),
+            card: OnceCell::new(),
             files_arrived: Cell::default(),
+            drawn_size: Cell::default(),
             frames: Cell::default(),
             last_frame: Cell::default(),
+            usual_frame: Cell::default(),
         });
         window.open_hidden().then_some(window)
     }
@@ -264,6 +300,9 @@ impl Window {
         self.read_scale();
         let host: Weak<dyn Host> = self.me.clone();
         let mut settings = if EXTRACTOR { Settings::default() } else { Settings::load(o.settings.as_deref()) };
+        if o.test {
+            settings.language = Some(Language::English); // whatever this Windows speaks
+        }
         let old = settings.old_records.iter().any(|r| !r.is_empty());
         if !o.test && !EXTRACTOR && old && explorer::are_free(&settings.old_records, &platform::own_path()) {
             self.renew_explorer(&mut settings);
@@ -391,8 +430,13 @@ impl Window {
         self.forget_device();
         self.invalidate();
     }
+    /// Draws nothing for a while, whoever asks for it. For tests that look at what is shown meanwhile.
+    #[cfg(feature = "dev")]
+    pub fn hold_still(&self, on: bool) {
+        self.painting.set(on);
+    }
     fn forget_device(&self) {
-        self.surface.borrow_mut().reset();
+        self.surface.borrow_mut().forget();
         self.gfx.drop_device();
     }
 
@@ -442,6 +486,7 @@ impl Window {
     }
     /// Where it was last time, or in the middle.
     pub fn show(&self, mut how: SHOW_WINDOW_CMD) {
+        self.wait_for_contents();
         let (hwnd, app) = (self.hwnd.get(), self.app());
         let saved = app.settings.borrow().window;
         let small = app.is_small();
@@ -516,10 +561,42 @@ impl Window {
             }
         }
         _ = unsafe { ShowWindow(hwnd, how) };
+        self.fetch_card();
+    }
+    /// An archive that is being opened is nearly always there within moments, sooner than Windows shows a picture. Then the first one has it already, instead of nothing.
+    fn wait_for_contents(&self) {
+        let (hwnd, end) = (self.hwnd.get(), Instant::now() + CONTENTS_PATIENCE);
+        let mut m = MSG::default();
+        while self.app().is_opening() {
+            while unsafe { PeekMessageW(&mut m, Some(hwnd), POSTED, POSTED, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&m) };
+            }
+            let left = end.saturating_duration_since(Instant::now()).as_millis() as u32;
+            if left == 0 {
+                return;
+            }
+            if self.app().is_opening() {
+                unsafe { MsgWaitForMultipleObjectsEx(None, left, QS_POSTMESSAGE, Default::default()) };
+            }
+        }
+    }
+    /// There is something to see now, and time for the driver of the graphics card.
+    fn fetch_card(&self) {
+        let me = self.me.clone();
+        let inbox = Inbox::new(move |made: Handed| {
+            if let Some(window) = me.upgrade() {
+                window.gfx.use_card(made);
+                window.invalidate();
+            }
+        });
+        let sender = inbox.sender(self);
+        if self.card.set(inbox).is_ok() {
+            self.gfx.fetch_card(move |made| sender.send(made));
+        }
     }
     /// A width is there for words.
     fn roomy(&self, s: Size) -> Size {
-        size(s.w * self.text.room(), s.h)
+        size(s.w * if self.text.room() > 1.0 { density::NARROWEST } else { 1.0 }, s.h)
     }
     /// The window stays as large as it is, unless the new look needs more. The small one fits itself around its contents.
     fn rescale(&self) {
@@ -633,14 +710,19 @@ impl Window {
             app.ui.paint(&canvas);
             dc.EndDraw(None, None)
         };
+        self.drawn_size.set(client);
         self.last_frame.set(self.now() - started);
-        // While a job runs every core is wanted elsewhere: half the rate of a fast monitor is smooth enough.
+        let usual = self.usual_frame.get();
+        self.usual_frame.set(usual + (self.last_frame.get() - usual) * 0.1);
+        // While a job runs the cores are wanted elsewhere. If frames would take more than a tenth of one, half the rate of a
+        // fast monitor is smooth enough.
+        let fast = f64::from(self.refresh_rate.get());
         let interval = match () {
             _ if self.sizing.get() => 0,
-            _ if app.working() && self.refresh_rate.get() >= 110 => 2,
+            _ if app.working() && fast >= 110.0 && self.usual_frame.get() * fast > 0.1 => 2,
             _ => 1,
         };
-        let shown = self.surface.borrow().present(&self.gfx, interval);
+        let shown = self.surface.borrow_mut().present(&self.gfx, interval);
         self.frames.set(self.frames.get() + 1);
         if canvas.frame_wanted() {
             self.invalidate();
@@ -716,7 +798,12 @@ impl Window {
                 if let Some(app) = app.filter(|_| w.0 as u32 != SIZE_MINIMIZED) {
                     app.title_bar().set_maximized(w.0 as u32 == SIZE_MAXIMIZED);
                     app.ui.resize(self.client_dips(), self.scale.get());
-                    self.render(); // in step with the frame, not a message later
+                    // Windows also says so when it shows the window, whose picture is ready by then
+                    if self.drawn_size.get() == self.client() {
+                        self.invalidate();
+                    } else {
+                        self.render(); // in step with the frame, not a message later
+                    }
                 }
                 DONE
             }
@@ -770,8 +857,10 @@ impl Window {
             }
             POSTED => {
                 // Only what is there now: work posted by this work comes with a message of its own.
-                let work = std::mem::take(&mut *self.mailbox.queue());
-                work.into_iter().for_each(|f| f());
+                let mut rest = Rest(&self.mailbox, std::mem::take(&mut *self.mailbox.queue()));
+                while let Some(f) = rest.1.pop_front() {
+                    f();
+                }
                 DONE
             }
             FIT => {
@@ -818,7 +907,12 @@ impl Window {
                 match app {
                     Some(_) if w.0 == 0 => {}
                     Some(_) if l.0 as u32 & ENDSESSION_CLOSEAPP != 0 => self.close_window(), // saves as well
-                    Some(_) => self.save_place(),
+                    Some(app) => {
+                        self.save_place();
+                        // The program ends as soon as this returns. A job must not leave behind what it has begun.
+                        app.cancel_job();
+                        wait_for_all(Duration::from_secs(4)); // Windows itself waits for five
+                    }
                     None => {}
                 }
                 DONE
@@ -829,7 +923,7 @@ impl Window {
                 if let Some(listener) = listener {
                     listener.disconnect();
                 }
-                self.surface.borrow_mut().reset();
+                self.surface.borrow_mut().close();
                 self.mailbox.window.store(0, Ordering::Release);
                 unsafe { PostQuitMessage(0) };
                 DONE
@@ -1316,6 +1410,11 @@ impl Host for Window {
         unsafe { GetForegroundWindow() == self.hwnd.get() }
     }
     fn taskbar(&self, state: TaskbarState, value: f64) {
+        // not while it is paused or waits for an answer
+        let goes_on = matches!(state, TaskbarState::Busy | TaskbarState::Normal);
+        if self.goes_on.replace(goes_on) != goes_on {
+            furl_engine::stay_awake(goes_on);
+        }
         let mut taskbar = self.taskbar.borrow_mut();
         if self.options.test || (taskbar.is_none() && state == TaskbarState::None) {
             return;
@@ -1403,7 +1502,7 @@ impl Host for Window {
         // A small label under the pointer: what is being dragged.
         let text = match &drag.names[..] {
             [name] => name.rsplit('/').next().unwrap_or(name).to_string(),
-            names => format!("{} items", names.len()),
+            names => t!("{} items", names.len()),
         };
         let wide = self.text.measure(&text, Type::RowStrong).w.min(260.0) + DRAG_LABEL_ROOM;
         let (w, h, scale) = (self.px(wide) as u32, self.px(DRAG_LABEL_HEIGHT) as u32, self.scale.get());
@@ -1430,6 +1529,11 @@ impl Host for Window {
         }
     }
 
+    fn selection(&self) -> AskExplorer {
+        let window = window_in_front();
+        // tests must not depend on what the Explorer of this PC shows
+        if self.options.test || EXTRACTOR { Box::new(|| None) } else { Box::new(move || selection_in(window)) }
+    }
     fn explorer(&self) -> ExplorerWish {
         if self.options.test || EXTRACTOR {
             return ExplorerWish::default();

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use cosmic_text::fontdb::{ID, Source};
+use cosmic_text::fontdb::{Database, ID, Source};
 use cosmic_text::{
     Attrs, Buffer, CacheKey, CacheKeyFlags, Family, FeatureTag, FontFeatures, FontSystem, LayoutGlyph, Metrics,
     Shaping, SwashCache, SwashContent, Weight, Wrap,
@@ -17,6 +17,7 @@ use super::icons::Icon;
 pub use super::style::{Align, TextStyle, Type};
 use super::theme::Color;
 use crate::base::geom::{Size, size};
+use crate::base::words::{self, Language};
 
 /// Those that look like the original come first.
 const FAMILIES: [&str; 8] =
@@ -30,14 +31,14 @@ const BASELINE: f32 = 1.079;
 /// Weight, size, and size in the compact look.
 const RAMP: [(Weight, f32, f32); Type::COUNT] = [
     (Weight::LIGHT, 56.0, 46.0),
-    (Weight::SEMIBOLD, 28.0, 23.0),
-    (Weight::SEMIBOLD, 18.0, 16.0),
-    (Weight::NORMAL, 14.0, 13.0),
-    (Weight::SEMIBOLD, 14.0, 13.0),
-    (Weight::NORMAL, 13.0, 12.0),
-    (Weight::SEMIBOLD, 13.0, 12.0),
-    (Weight::NORMAL, 12.0, 11.0),
-    (Weight::SEMIBOLD, 12.0, 11.0),
+    (Weight::SEMIBOLD, 28.0, 24.0),
+    (Weight::SEMIBOLD, 18.0, 17.0),
+    (Weight::NORMAL, 14.0, 14.0),
+    (Weight::SEMIBOLD, 14.0, 14.0),
+    (Weight::NORMAL, 13.0, 13.0),
+    (Weight::SEMIBOLD, 13.0, 13.0),
+    (Weight::NORMAL, 12.0, 12.0),
+    (Weight::SEMIBOLD, 12.0, 12.0),
 ];
 
 /// Letters that belong together.
@@ -111,6 +112,8 @@ struct Fonts {
 }
 pub struct TextEngine {
     fonts: RefCell<Fonts>,
+    /// The language of the system, for all that the app itself does not say.
+    locale: String,
     family: String,
     /// Many families have nothing between medium and bold.
     has_semibold: bool,
@@ -161,6 +164,7 @@ impl TextEngine {
             Some((id, m.ascent / (m.ascent + m.descent)))
         });
         Ok(Self {
+            locale: system.locale().into(),
             fonts: RefCell::new(Fonts { system, pictures: SwashCache::new() }),
             family,
             has_semibold,
@@ -179,6 +183,17 @@ impl TextEngine {
         if self.compact.replace(on) != on {
             self.cache.borrow_mut().clear();
         }
+    }
+    /// After another language has been chosen. Chinese and Japanese write some characters differently, and the font for them is taken by this.
+    pub fn language_changed(&self) {
+        let locale = if words::spoken() == Language::English { &self.locale } else { words::spoken().code() };
+        let system = &mut self.fonts.borrow_mut().system;
+        if system.locale() != locale {
+            let nothing = FontSystem::new_with_locale_and_db(String::new(), Database::new());
+            let (_, fonts) = std::mem::replace(system, nothing).into_locale_and_db();
+            *system = FontSystem::new_with_locale_and_db(locale.into(), fonts);
+        }
+        self.cache.borrow_mut().clear();
     }
     /// How much more of the layout text needs than in the normal look.
     pub fn room(&self) -> f32 {
@@ -200,6 +215,13 @@ impl TextEngine {
     pub fn shape(&self, text: &str, style: impl Into<TextStyle>, max_width: f32) -> Rc<Shaped> {
         let style = style.into();
         let max_width = ((max_width * 4.0).round() / 4.0).clamp(0.0, UNLIMITED);
+        // Most texts fit. Then it does not matter how much room there is, and nothing is shaped anew when a window or a column gets another width.
+        if style.align == Align::Start && !style.wrap && !style.clip && max_width < UNLIMITED {
+            let natural = self.shape(text, TextStyle { clip: true, ..style }, UNLIMITED);
+            if natural.width <= max_width {
+                return natural;
+            }
+        }
         let mut key = DefaultHasher::new();
         (text, style, max_width.to_bits()).hash(&mut key);
         let key = key.finish();

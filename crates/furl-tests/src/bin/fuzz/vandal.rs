@@ -2,20 +2,22 @@
 use furl_engine::archive::container::Header;
 use furl_engine::archive::group::pack_small;
 use furl_engine::archive::index::{
-    Block, CODE, Codec, Group, Index, Item, LATEST_VERSION, Lane, NARROW, Piece, REPEATS, REVERSED, Repeat, Vintage,
-    WORDS,
+    Block, CODE, Codec, Group, Index, Item, LATEST_VERSION, Lane, NARROW, Picture, Piece, REPEATS, REVERSED, Repeat,
+    SAME_SIZE, TARGETS, Vintage, WORDS,
 };
+use furl_engine::base::Buffer;
+use furl_engine::codec::lines::{Lines, MOST_STEP};
 use furl_engine::codec::quick::odd::odd_block;
-use furl_engine::codec::{bwt, lz, quick};
+use furl_engine::codec::{bwt, foretell, lz, mix, quick};
 use furl_tests::Rng;
 
 use crate::damage::{odd_number, spoil_bytes};
-use crate::model::{Base, Bytes, Matched, Model, Part, odd_sequences, sort_block, write, write_sequences};
+use crate::model::{Base, Bytes, Matched, Model, Part, odd_sequences, sort_block, with_slack, write, write_sequences};
 use crate::watch::note;
 
 /// Numbers to try for codecs and lanes: some do not exist.
 const STRANGE: usize = 8;
-const TRANSFORMS: [u8; 5] = [REVERSED, WORDS, REPEATS, CODE, NARROW];
+const TRANSFORMS: [u8; 6] = [REVERSED, WORDS, REPEATS, CODE, NARROW, TARGETS];
 
 pub struct Vandal<'a> {
     base: &'a Base,
@@ -327,8 +329,11 @@ impl<'a> Vandal<'a> {
         let b = rng.below(m.payloads[g].len());
         note(place(g, b));
         let blocks = &mut m.index.groups[g].blocks;
-        let before: u64 =
-            blocks[..b].iter().filter(|k| k.codec == Codec::Lz && k.lane == blocks[b].lane).map(|k| k.content()).sum();
+        let before: u64 = blocks[..b]
+            .iter()
+            .filter(|k| k.codec.is_in_stream() && k.lane == blocks[b].lane)
+            .map(|k| k.content())
+            .sum();
         let (k, p) = (&mut blocks[b], &mut m.payloads[g][b]);
         // Blocks that were moved or added have nothing prepared.
         let known = base
@@ -347,13 +352,34 @@ impl<'a> Vandal<'a> {
             }
         };
         match k.codec {
-            Codec::Stored | Codec::Samples | Codec::Photos => spoil_bytes(p, rng),
+            Codec::Stored | Codec::Samples | Codec::Photos | Codec::Columns => spoil_bytes(p, rng),
+            Codec::Mixed => {
+                let mut z = Matched::parse(p, inside.len());
+                if rng.one_in(3) {
+                    note("mixed data");
+                    spoil_bytes(&mut z.body, rng);
+                    z.packed = z.body.len();
+                } else {
+                    note("mixed content");
+                    spoil_inside(&mut inside, rng);
+                    if inside.is_empty() || inside.len() > mix::MAX_BLOCK {
+                        return;
+                    }
+                    let (from, mut out) = (with_slack(&inside), Buffer::<u8>::with_size(inside.len()));
+                    let space = &mut mix::Workspace::default();
+                    let size = unsafe { mix::encode(from.ptr(), inside.len(), out.mut_ptr(), space) };
+                    refit(k, inside.len());
+                    // what gets no smaller lies there as it is
+                    (z.packed, z.body) = if size == 0 { (0, inside) } else { (size, out[..size].to_vec()) };
+                }
+                *p = z.join();
+            }
             Codec::Dictionary => {
                 note("words");
                 spoil_inside(&mut inside, rng);
                 *p = pack_small(&inside);
             }
-            Codec::Sorted => {
+            Codec::Sorted | Codec::Weighed => {
                 note("text");
                 if rng.one_in(3) && !k.pieces.is_empty() {
                     spoil_escapes(k, &mut inside, rng);
@@ -366,11 +392,44 @@ impl<'a> Vandal<'a> {
                 refit(k, inside.len());
                 let most = if rng.one_in(2) { bwt::MAX_LANES } else { 4 };
                 let lanes = 1 + rng.below(most);
-                *p = sort_block(&inside, lanes, rng.one_in(2));
+                *p = sort_block(&inside, lanes, if rng.one_in(2) { k.codec } else { Codec::Stored });
                 if rng.one_in(8) {
                     note("sorted text");
                     spoil_bytes(p, rng);
                 }
+            }
+            Codec::Foretold => {
+                let mut z = Matched::parse(p, inside.len());
+                match rng.below(3) {
+                    0 => {
+                        note("foretold data");
+                        spoil_bytes(&mut z.body, rng);
+                        z.packed = z.body.len();
+                    }
+                    1 if !z.sides.is_empty() => {
+                        let i = rng.below(z.sides.len());
+                        note(format!("operands {i}"));
+                        spoil_bytes(&mut z.sides[i], rng);
+                    }
+                    _ => {
+                        note("foretold content");
+                        spoil_inside(&mut inside, rng);
+                        if inside.is_empty() || inside.len() > foretell::MAX_BLOCK {
+                            return;
+                        }
+                        let (from, mut out) = (with_slack(&inside), Buffer::<u8>::with_size(inside.len()));
+                        let space = &mut foretell::Workspace::default();
+                        let size = unsafe {
+                            foretell::encode(from.ptr(), inside.len(), rng.below(foretell::SIZES), out.mut_ptr(), space)
+                        };
+                        if size == 0 {
+                            return;
+                        }
+                        refit(k, inside.len());
+                        (z.packed, z.body) = (size, out[..size].to_vec());
+                    }
+                }
+                *p = z.join();
             }
             Codec::Quick | Codec::Lz => {
                 let mut z = Matched::parse(p, inside.len());
@@ -424,7 +483,7 @@ impl<'a> Vandal<'a> {
 /// The content of a block has another size now: some piece has to take the difference.
 fn refit(b: &mut Block, size: usize) {
     let change = size as i64 - b.content() as i64;
-    for p in b.pieces.iter_mut().filter(|p| p.transform & !REVERSED != 0) {
+    for p in b.pieces.iter_mut().filter(|p| p.transform & !SAME_SIZE != 0) {
         let coded = i64::from(p.coded) + change;
         if coded >= 0 {
             p.coded = coded as u32;
@@ -611,7 +670,32 @@ fn spoil_remake(g: &mut Group, rng: &mut Rng) {
     let other = rng.pick(&g.remakes).clone();
     let (raw_size, whole) = (g.raw_size, g.raw_size.wrapping_add(g.opened));
     let x = &mut g.remakes[i];
-    match rng.below(12) {
+    let which = rng.below(5);
+    if let Some(p) = x.picture.as_mut().filter(|_| rng.one_in(2)) {
+        let mut number = |name: &str, v: &mut usize| {
+            let mut n = *v as u64;
+            odd_u64(name, &mut n, rng);
+            *v = n as usize;
+        };
+        match which {
+            0 => number("lines", &mut p.lines.count),
+            1 => number("size of a line", &mut p.lines.size),
+            2 => number("step of a line", &mut p.lines.step),
+            3 => odd_u64("beginning of a picture", &mut p.at, rng),
+            _ => {
+                x.picture = None;
+                note("a picture with its filters");
+            }
+        }
+        return;
+    }
+    match rng.below(13) {
+        12 => {
+            // everything as if it was a picture
+            let lines = Lines { count: 1 + rng.below(9), size: x.content as usize, step: 1 + rng.below(MOST_STEP) };
+            x.picture = Some(Picture { at: x.from, lines });
+            note("a picture that is none");
+        }
         0 => odd_u64("to", &mut x.to, rng),
         1 => odd_u64("size", &mut x.size, rng),
         2 => odd_u64("from", &mut x.from, rng),

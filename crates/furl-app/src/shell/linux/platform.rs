@@ -14,6 +14,7 @@ use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use super::wayland::{APP_ID, files_of, uri_of};
+use crate::base::words::Language;
 use crate::core::settings::ThemeChoice;
 use crate::ui::host::{Load, TaskbarState};
 
@@ -43,20 +44,20 @@ pub struct Picker {
 }
 impl Picker {
     pub fn files() -> Self {
-        Self { title: "Add files".into(), accept: Some("Add"), many: true, ..Self::default() }
+        Self { title: t!("Add files").into(), accept: Some(t!("Add")), many: true, ..Self::default() }
     }
     pub fn folders() -> Self {
-        Self { title: "Add folders".into(), accept: Some("Add"), many: true, folders: true, ..Self::default() }
+        Self { title: t!("Add folders").into(), accept: Some(t!("Add")), many: true, folders: true, ..Self::default() }
     }
     pub fn folder(title: &str, start: &Path) -> Self {
         let (title, start) = (title.into(), start.into());
-        Self { title, accept: Some("Select folder"), folders: true, start, ..Self::default() }
+        Self { title, accept: Some(t!("Select folder")), folders: true, start, ..Self::default() }
     }
     pub fn file(title: &str, start: &Path) -> Self {
-        Self { title: title.into(), accept: Some("Select"), start: start.into(), ..Self::default() }
+        Self { title: title.into(), accept: Some(t!("Select")), start: start.into(), ..Self::default() }
     }
     pub fn archive() -> Self {
-        Self { title: "Open archive".into(), archives: true, ..Self::default() }
+        Self { title: t!("Open archive").into(), archives: true, ..Self::default() }
     }
 
     /// Shows it and waits. `parent`: the name of the window it belongs to. Nothing when somebody has closed it.
@@ -82,9 +83,9 @@ impl Picker {
         if self.archives {
             type Kind = (&'static str, Vec<(u32, String)>);
             let kinds: [Kind; 3] = [
-                ("Archives", archive_patterns().into_iter().map(|p| (0, p)).collect()),
-                ("Self-extracting archives", vec![(0, "*.exe".into())]),
-                ("All files", vec![(0, "*".into())]),
+                (t!("Archives"), archive_patterns().into_iter().map(|p| (0, p)).collect()),
+                (t!("Self-extracting archives"), vec![(0, "*.exe".into())]),
+                (t!("All files"), vec![(0, "*".into())]),
             ];
             options.insert("filters", Value::from(kinds.to_vec()));
         }
@@ -141,6 +142,16 @@ fn ask(
 }
 
 // ---- how things should look
+
+/// The one that the system speaks to this user.
+pub fn language() -> Language {
+    let named = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(named).unwrap_or_default();
+    // A list of languages goes before, but not if the locale says that there is none.
+    let list = named("LANGUAGE").filter(|_| !matches!(&locale[..], "" | "C" | "POSIX"));
+    let first = list.as_deref().and_then(|list| list.split(':').next()).unwrap_or(&locale);
+    Language::of_code(&first.split(['.', '@']).next().unwrap_or("").replace('_', "-"))
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Look {
@@ -296,6 +307,66 @@ pub fn load() -> Load {
         processors: system(libc::_SC_NPROCESSORS_ONLN).max(1) as u32,
         memory: own.unwrap_or(0) * 1024,
         memory_total: system(libc::_SC_PHYS_PAGES) * system(libc::_SC_PAGE_SIZE),
+    }
+}
+
+// ---- staying awake
+
+/// As long as this is on the computer does not go to sleep by itself. The screen may, and whoever closes the lid or chooses it from a menu still gets it.
+/// The desktop is asked first, as it decides about that, and the system itself where the desktop does not know the question.
+pub fn stay_awake(on: bool) {
+    static SENDER: OnceLock<Mutex<Sender<bool>>> = OnceLock::new();
+    if !on && SENDER.get().is_none() {
+        return;
+    }
+    let sender = SENDER.get_or_init(|| {
+        let (to, from): (_, Receiver<bool>) = channel();
+        std::thread::spawn(move || {
+            let mut awake = None;
+            while let Ok(mut on) = from.recv() {
+                // only the latest counts
+                from.try_iter().for_each(|newer| on = newer);
+                if !on {
+                    awake = None;
+                } else if awake.is_none() {
+                    awake = Awake::ask();
+                }
+            }
+        });
+        Mutex::new(to)
+    });
+    _ = sender.lock().unwrap_or_else(|e| e.into_inner()).send(on);
+}
+/// Both end with the program, whatever ends it.
+enum Awake {
+    /// The number that the desktop has given us.
+    Desktop(u32),
+    /// The system waits until this is closed.
+    System { _held: zbus::zvariant::OwnedFd },
+}
+impl Awake {
+    fn desktop() -> Option<Proxy<'static>> {
+        const NAME: &str = "org.freedesktop.PowerManagement";
+        const PATH: &str = "/org/freedesktop/PowerManagement/Inhibit";
+        Proxy::new(bus()?, NAME, PATH, "org.freedesktop.PowerManagement.Inhibit").ok()
+    }
+    fn ask() -> Option<Self> {
+        let why = t!("An archive is being worked on");
+        let desktop = Self::desktop().and_then(|desktop| desktop.call("Inhibit", &("Furl", why)).ok());
+        desktop.map(Self::Desktop).or_else(|| {
+            const NAME: &str = "org.freedesktop.login1";
+            const MANAGER: &str = "org.freedesktop.login1.Manager";
+            let system = Connection::system().ok()?;
+            let login = Proxy::new(&system, NAME, "/org/freedesktop/login1", MANAGER).ok()?;
+            Some(Self::System { _held: login.call("Inhibit", &("idle", "Furl", why, "block")).ok()? })
+        })
+    }
+}
+impl Drop for Awake {
+    fn drop(&mut self) {
+        if let Self::Desktop(number) = self {
+            _ = Self::desktop().map(|desktop| desktop.call::<_, _, ()>("UnInhibit", &(*number,)));
+        }
     }
 }
 

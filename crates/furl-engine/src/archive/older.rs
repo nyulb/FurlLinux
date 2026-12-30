@@ -482,7 +482,9 @@ impl<'a> Older<'a> {
             each_own(groups, g, a, b, &mut |s| f(Segment { at: x.start + s.at - start, ..s }, false));
             let i = x.remakes.partition_point(|m| m.end() <= a);
             for m in x.remakes[i..].iter().take_while(|m| m.to < b) {
-                each_own(groups, g, m.from, m.from + m.content, &mut |s| f(s, true));
+                for (at, size) in m.needs().into_iter().filter(|x| x.1 != 0) {
+                    each_own(groups, g, at, at + size, &mut |s| f(s, true));
+                }
             }
         }
     }

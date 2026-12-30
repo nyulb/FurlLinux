@@ -6,9 +6,7 @@ use core::mem::{MaybeUninit, zeroed};
 use core::ptr::null;
 use std::sync::OnceLock;
 
-use libc::{
-    BUS_ADRERR, REG_RIP, REG_RSP, SA_ONSTACK, SA_SIGINFO, SIG_DFL, SIG_IGN, SIGBUS, sigaction, siginfo_t, ucontext_t,
-};
+use libc::{BUS_ADRERR, SA_ONSTACK, SA_SIGINFO, SIG_DFL, SIG_IGN, SIGBUS, sigaction, siginfo_t, ucontext_t};
 
 /// Where a thread goes on.
 #[repr(C)]
@@ -20,6 +18,80 @@ thread_local! {
     static WAY_BACK: Cell<*const WayBack> = const { Cell::new(null()) };
 }
 
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".text",
+    ".globl furl_call_with_disk",
+    ".hidden furl_call_with_disk",
+    ".type furl_call_with_disk, %function",
+    ".p2align 4",
+    "furl_call_with_disk:",
+    ".cfi_startproc",
+    "stp x29, x30, [sp, #-160]!",
+    ".cfi_def_cfa_offset 160",
+    ".cfi_offset x29, -160",
+    ".cfi_offset x30, -152",
+    "mov x29, sp",
+    ".cfi_def_cfa_register x29",
+    // what others expect to find unchanged
+    "stp x19, x20, [sp, #16]",
+    ".cfi_offset x19, -144",
+    ".cfi_offset x20, -136",
+    "stp x21, x22, [sp, #32]",
+    ".cfi_offset x21, -128",
+    ".cfi_offset x22, -120",
+    "stp x23, x24, [sp, #48]",
+    ".cfi_offset x23, -112",
+    ".cfi_offset x24, -104",
+    "stp x25, x26, [sp, #64]",
+    ".cfi_offset x25, -96",
+    ".cfi_offset x26, -88",
+    "stp x27, x28, [sp, #80]",
+    ".cfi_offset x27, -80",
+    ".cfi_offset x28, -72",
+    "stp d8, d9, [sp, #96]",
+    ".cfi_offset d8, -64",
+    ".cfi_offset d9, -56",
+    "stp d10, d11, [sp, #112]",
+    ".cfi_offset d10, -48",
+    ".cfi_offset d11, -40",
+    "stp d12, d13, [sp, #128]",
+    ".cfi_offset d12, -32",
+    ".cfi_offset d13, -24",
+    "stp d14, d15, [sp, #144]",
+    ".cfi_offset d14, -16",
+    ".cfi_offset d15, -8",
+    "mov x9, sp",
+    "adr x10, 3f",
+    "stp x9, x10, [x2]",
+    "mov x9, x0",
+    "mov x0, x1",
+    "blr x9",
+    "mov w0, #0",
+    "2:",
+    "mov x29, sp",
+    "ldp x19, x20, [sp, #16]",
+    "ldp x21, x22, [sp, #32]",
+    "ldp x23, x24, [sp, #48]",
+    "ldp x25, x26, [sp, #64]",
+    "ldp x27, x28, [sp, #80]",
+    "ldp d8, d9, [sp, #96]",
+    "ldp d10, d11, [sp, #112]",
+    "ldp d12, d13, [sp, #128]",
+    "ldp d14, d15, [sp, #144]",
+    "ldp x29, x30, [sp], #160",
+    ".cfi_remember_state",
+    ".cfi_def_cfa sp, 0",
+    "ret",
+    // here somebody arrives from the middle of f, with the stack as it was
+    "3:",
+    ".cfi_restore_state",
+    "mov w0, #1",
+    "b 2b",
+    ".cfi_endproc",
+    ".size furl_call_with_disk, . - furl_call_with_disk",
+);
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".text",
     ".globl furl_call_with_disk",
@@ -83,9 +155,17 @@ static BEFORE: OnceLock<sigaction> = OnceLock::new();
 unsafe extern "C" fn on_signal(signal: c_int, info: *mut siginfo_t, context: *mut c_void) {
     let back = WAY_BACK.get();
     if !back.is_null() && (*info).si_code == BUS_ADRERR {
-        let registers = &mut (*context.cast::<ucontext_t>()).uc_mcontext.gregs;
-        registers[REG_RSP as usize] = (*back).stack as i64;
-        registers[REG_RIP as usize] = (*back).place as i64;
+        let registers = &mut (*context.cast::<ucontext_t>()).uc_mcontext;
+        #[cfg(target_arch = "x86_64")]
+        {
+            registers.gregs[libc::REG_RSP as usize] = (*back).stack as i64;
+            registers.gregs[libc::REG_RIP as usize] = (*back).place as i64;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            registers.sp = (*back).stack as u64;
+            registers.pc = (*back).place as u64;
+        }
         return;
     }
     // it is nobody's here

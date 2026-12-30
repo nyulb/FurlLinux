@@ -36,21 +36,21 @@ pub fn is_installed_copy() -> bool {
 pub fn start_installer(file: &Path, size: u64, sha256: &str) -> Result<(Child, File), String> {
     if !running(&own_folder().join("furl.exe")).is_empty() {
         // the installer would end it in the middle of its work
-        return Err("The furl command is still working. Try again when it is done.".into());
+        return Err(t!("The furl command is still working. Try again when it is done.").into());
     }
     // As long as this is open nobody can write to the file or put another one in its place.
     let opened = File::options().read(true).share_mode(FILE_SHARE_READ.0).open(file);
-    let mut held = opened.map_err(|_| "The installer is not there any more. Download it again.")?;
+    let mut held = opened.map_err(|_| t!("The installer is not there any more. Download it again."))?;
     let (mut sha, mut got, mut buffer) = (Sha256::new(), 0, vec![0; 1 << 20]);
     while let Ok(n @ 1..) = held.read(&mut buffer) {
         sha.add(&buffer[..n]);
         got += n as u64;
     }
     if got != size || sha.finish() != sha256 {
-        return Err("The installer is not what it should be. Download it again.".into());
+        return Err(t!("The installer is not what it should be. Download it again.").into());
     }
     match Command::new(file).raw_arg(ARGUMENTS).spawn() {
         Ok(process) => Ok((process, held)),
-        Err(_) => Err("Windows did not allow the installer to start.".into()),
+        Err(_) => Err(t!("Windows did not allow the installer to start.").into()),
     }
 }
