@@ -1,5 +1,7 @@
 package io.github.nyulb.furl
 
+import android.app.StatusBarManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -42,7 +44,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -53,9 +54,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlin.math.roundToInt
 
 const val HOME_OF_FURL = "https://github.com/rockenrooster/Furl"
 
@@ -124,9 +126,15 @@ fun SettingsScreen(furl: Furl, start: (Intent) -> Unit) = LocalColors.current.le
             }
             SwitchRow(stringResource(R.string.remember), stringResource(R.string.remember_note), settings.remember) { furl.rememberArchives(it) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val locale = LocalResources.current.configuration.locales[0]
+                val locale = Locale.forLanguageTag(stringResource(R.string.language_tag))
                 WayRow(stringResource(R.string.language), locale.getDisplayLanguage(locale).replaceFirstChar { it.titlecase(locale) }) {
                     start(Intent(android.provider.Settings.ACTION_APP_LOCALE_SETTINGS, Uri.fromParts("package", context.packageName, null)))
+                }
+            }
+            // before Android 13 only the system itself could add one
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) WayRow(stringResource(R.string.tile), stringResource(R.string.tile_note)) {
+                context.getSystemService(StatusBarManager::class.java).requestAddTileService(ComponentName(context, FurlTile::class.java), context.getString(R.string.new_archive), android.graphics.drawable.Icon.createWithResource(context, R.drawable.furl_note), context.mainExecutor) {
+                    if (it == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) furl.message = context.getString(R.string.tile_is_there)
                 }
             }
             WayRow(stringResource(R.string.notifications), stringResource(R.string.notifications_note)) {

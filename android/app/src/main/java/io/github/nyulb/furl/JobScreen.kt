@@ -2,6 +2,11 @@ package io.github.nyulb.furl
 
 import android.net.Uri
 import android.view.HapticFeedbackConstants
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,8 +33,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -39,11 +46,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlinx.coroutines.delay
 
 private const val RIPPLE = 3.2f
 /** Seconds for the last curl to open, and for the ribbon to come to rest. */
@@ -120,6 +127,15 @@ private fun Carpet(job: Job, progress: () -> Float, modifier: Modifier) {
     }
 }
 
+/** Instead of a number that would stand at 0 while the files are looked at. */
+@Composable
+private fun Preparing(moves: Boolean) = LocalColors.current.let { c ->
+    val breath by rememberInfiniteTransition(label = "breath").animateFloat(1f, 0.45f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "breath")
+    Box(Modifier.heightIn(min = with(LocalDensity.current) { 64.sp.toDp() }), Alignment.Center) {
+        Text(stringResource(R.string.preparing), Modifier.graphicsLayer { alpha = if (moves) breath else 1f }, fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.Light, color = c.text1)
+    }
+}
+
 @Composable
 fun JobScreen(job: Job, leave: () -> Unit, showFolder: (Uri) -> Unit, share: (Uri) -> Unit, askToNotify: () -> Unit) = LocalColors.current.let { c ->
     val context = LocalContext.current
@@ -140,21 +156,33 @@ fun JobScreen(job: Job, leave: () -> Unit, showFolder: (Uri) -> Unit, share: (Ur
         delay(3000)
         if (job.state == JobState.Running) askToNotify()
     }
-    val part = at.part()
+    // it glides where the engine jumps
+    var shown by remember(job) { mutableFloatStateOf(0f) }
+    LaunchedEffect(job, job.state) {
+        var last = 0L
+        while (job.state == JobState.Running) withFrameNanos {
+            val passed = if (last == 0L) 0f else (it - last) / 1e9f
+            last = it
+            shown += (at.part() - shown) * min(passed * 6, 1f)
+            if (at.part() - shown < 0.005f) shown = at.part()
+        }
+    }
+    val moves = motion()
 
     TwoParts({ Carpet(job, { at.part() }, it) }) {
         Column(Modifier.heightIn(min = 230.dp).padding(horizontal = 24.dp).widthIn(max = 560.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             val stats = job.stats
             when (job.state) {
                 JobState.Running -> {
-                    Text("${(part * 100).toInt()}%", fontSize = 60.sp, lineHeight = 64.sp, fontWeight = FontWeight.Light, color = c.text1)
+                    if (at.hasBegun) Text("${(shown * 100).toInt()}%", fontSize = 60.sp, lineHeight = 64.sp, fontWeight = FontWeight.Light, color = c.text1)
+                    else Preparing(moves && !job.paused)
                     Text(stringResource(job.kind.doing, job.what), color = c.text2, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Row(Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 14.dp), Arrangement.SpaceEvenly) {
                         Number(if (speed > 0) size(speed.toLong()) + "/s" else "–", stringResource(R.string.speed))
                         Number(clock(at.seconds), stringResource(R.string.elapsed))
-                        Number(at.left()?.let { clock(it + 0.5) } ?: "–", stringResource(R.string.left))
+                        Number(job.left(at)?.let { clock(it + 0.5) } ?: "–", stringResource(R.string.left))
                     }
-                    Text(at.current.substringAfterLast('/'), color = c.text3, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                    Text(if (at.isFinishing) stringResource(R.string.finishing) else at.current.substringAfterLast('/'), color = c.text3, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                 }
                 JobState.Finished -> {
                     Headline(if (job.kind == JobKind.Test) stringResource(R.string.everything_in_order) else stringResource(job.kind.doneIn, duration(context, job.seconds)))

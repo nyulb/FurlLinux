@@ -1,7 +1,9 @@
 package io.github.nyulb.furl
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -17,6 +19,9 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.io.File
+import java.util.Locale
+import kotlin.concurrent.thread
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,11 +30,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import kotlin.concurrent.thread
 
 class FurlApplication : Application() {
     val furl by lazy { Furl(this) }
+    override fun onCreate() { super.onCreate(); speakOneLanguage() }
+    override fun onConfigurationChanged(newConfig: Configuration) { super.onConfigurationChanged(newConfig); speakOneLanguage() }
+}
+/** The words are those of the system's language, or English if we do not know that one. Dates and numbers follow the words, or there would be a German month in an English sentence. */
+fun Context.speakOneLanguage() {
+    val words = Locale.forLanguageTag(getString(R.string.language_tag))
+    if (Locale.getDefault().language != words.language) Locale.setDefault(words)
 }
 
 class Recent(val source: String, val name: String, val smaller: Int, val packed: Long, val at: Long, val stripes: List<Stripe>)
@@ -97,6 +107,14 @@ class Job(val kind: JobKind, val archive: Archive?, val draft: Draft?, val what:
         carrying = name
     }
     val hasCarried get() = carried > 0
+    private var first: Native.Progress? = null
+    /** Seconds that are left of this, or null as long as nobody can tell. It goes by the pace since the first bytes were done, for the look at the files before that says nothing about it. */
+    @Synchronized fun left(p: Native.Progress): Double? {
+        if (!p.hasBegun) return null
+        val f = first ?: p.also { first = it }
+        val (time, done) = p.seconds - f.seconds to p.done - f.done
+        return if (time > 1 && done > p.total / 50) time * (p.total - p.done) / done else null
+    }
     fun progress(): Native.Progress? {
         val p = runCatching { Native.progress(number) }.getOrNull() ?: return null
         if (toCarry == 0L) return p
@@ -376,6 +394,20 @@ class Furl(private val app: Application) {
     /** Galleries and the like hear of new files. */
     private fun seen(file: File) = MediaScannerConnection.scanFile(app, arrayOf(file.path), null, null)
 
+    /** For somebody who comes from the icon or the tile, wherever the app is. False if there is work to be done first. */
+    fun isFree(): Boolean {
+        job?.let { if (it.state == JobState.Running) { message = text(R.string.busy); return false } else leaveJob(it) }
+        if (screen is Screen.Opening) back()
+        ask = null
+        password = null
+        return true
+    }
+    fun beginArchive() { if (isFree() && screen !is Screen.Create) { leaveArchive(); newArchive() } }
+    fun sortBy(by: By) {
+        settings.order = settings.order.tapped(by)
+        // they begin at the top again
+        lists.clear()
+    }
     fun newArchive() { screen = Screen.Create(Draft(settings.level)) }
     fun addFiles(draft: Draft, uris: List<Uri>) = add(draft) { app.contentResolver.files(uris) }
     fun addFolder(draft: Draft, tree: Uri) = add(draft) {

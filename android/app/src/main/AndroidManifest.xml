@@ -28,6 +28,7 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
             <!-- Files that another app shares: they go into a new archive, but for a single .furl, which is opened. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -67,6 +68,12 @@
                 <data android:pathPattern=".*\\..*\\..*\\..*\\.furl" />
             </intent-filter>
         </activity>
+        <!-- The tile in the quick settings; only the system may ask for it. -->
+        <service android:name=".FurlTile" android:exported="true" android:icon="@drawable/furl_note" android:label="@string/new_archive" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
         <service android:name=".WorkService" android:exported="false" android:foregroundServiceType="dataSync" />
         <provider
             android:name="androidx.core.content.FileProvider"

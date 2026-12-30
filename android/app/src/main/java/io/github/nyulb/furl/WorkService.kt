@@ -72,10 +72,9 @@ class WorkService : Service() {
     private fun noteOf(job: Job?): Notification {
         val b = builder(WORK).setOngoing(true).setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_PROGRESS)
         val p = job?.let { it.progress() } ?: return b.setContentTitle(getString(R.string.app_name)).build()
-        val part = p.part()
-        val left = p.left()?.let { " · " + getString(R.string.time_left, clock(it + 0.5)) }.orEmpty()
+        val left = job.left(p)?.let { " · " + getString(R.string.time_left, clock(it + 0.5)) }.orEmpty()
         val cancel = PendingIntent.getService(this, 1, Intent(this, WorkService::class.java).setAction(CANCEL), PendingIntent.FLAG_IMMUTABLE)
-        return b.setContentTitle(getString(job.kind.doing, job.what)).setContentText("${(part * 100).toInt()}%$left").setProgress(1000, (part * 1000).toInt(), p.total == 0L)
+        return b.setContentTitle(getString(job.kind.doing, job.what)).setContentText(if (p.hasBegun) "${p.percent()}%$left" else getString(R.string.preparing)).setProgress(1000, (p.part() * 1000).toInt(), !p.hasBegun)
             .addAction(Notification.Action.Builder(null, getString(R.string.cancel), cancel).build()).build()
     }
     private fun endOf(job: Job): Notification {

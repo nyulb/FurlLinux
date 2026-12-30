@@ -47,6 +47,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        speakOneLanguage()
         // not again when the window only comes back
         if (savedInstanceState == null) take(intent)
         setContent {
@@ -90,6 +91,8 @@ class MainActivity : ComponentActivity() {
         // from the list of recent apps: that was long ago
         if (from.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         val files = when (from.action) {
+            PACK -> return furl.beginArchive()
+            OPEN -> return if (furl.isFree()) choose.launch(arrayOf("*/*")) else {}
             Intent.ACTION_VIEW -> listOf(from.data)
             Intent.ACTION_SEND -> listOf(runCatching { IntentCompat.getParcelableExtra(from, Intent.EXTRA_STREAM, Uri::class.java) }.getOrNull())
             Intent.ACTION_SEND_MULTIPLE -> runCatching { IntentCompat.getParcelableArrayListExtra(from, Intent.EXTRA_STREAM, Uri::class.java) }.getOrNull().orEmpty()
@@ -134,5 +137,11 @@ class MainActivity : ComponentActivity() {
         furl.message = getString(R.string.no_app)
     } catch (_: SecurityException) {
         furl.message = getString(R.string.no_app)
+    }
+
+    companion object {
+        // from the icon of the app and the tile; `shortcuts.xml` has them as well
+        const val PACK = "io.github.nyulb.furl.PACK"
+        const val OPEN = "io.github.nyulb.furl.OPEN"
     }
 }

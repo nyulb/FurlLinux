@@ -44,6 +44,10 @@ class Settings(private val context: Context) {
     /** How many of them may work, 0 for all. */
     var threads get() = threadsNow
         set(new) { threadsNow = if (new >= processors) 0 else new; kept.edit().putInt("threads", threadsNow).apply() }
+    private var orderNow by mutableStateOf(Order(By.entries.getOrElse(kept.getInt("by", 0)) { By.Name }, kept.getBoolean("down", false)))
+    /** How the contents of archives are sorted. */
+    var order get() = orderNow
+        set(new) { orderNow = new; kept.edit().putInt("by", new.by.ordinal).putBoolean("down", new.down).apply() }
     private fun placesNow() = kept.getString("places", "")!!.split('\n').filter { it.isNotEmpty() }.map(Uri::parse)
     private var placeNow by mutableStateOf(Place.of(kept.getString("place", "")!!.ifEmpty { null }?.let(Uri::parse)))
     /** Where archives go, and what comes out of them. */

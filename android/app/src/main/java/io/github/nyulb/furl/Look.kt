@@ -75,6 +75,8 @@ object Icons {
     val Check by icon("check", "M4.500 12.500L9.800 17.800L19.500 6.800")
     val Next by icon("next", "M9.500 5.500L16 12L9.500 18.500")
     val Down by icon("down", "M5.500 9L12 15.500L18.500 9")
+    val ArrowUp by icon("arrow up", "M12 19.500V5M6 11L12 5L18 11")
+    val ArrowDown by icon("arrow down", "M12 4.500V19M6 13L12 19L18 13")
     val Add by icon("add", "M12 4.500V19.500M4.500 12H19.500")
     val Delete by icon("delete", "M4.500 6.500H19.500M9 6.500V4H15V6.500M6.500 6.500L7.300 20H16.700L17.500 6.500M10.200 10.500V16.500M13.800 10.500V16.500")
     val Folder by icon("folder", "M3.5 18V6.500A1.500 1.500 0 0 1 5 5H9.200L11.700 7.500H19A1.500 1.500 0 0 1 20.500 9V18A1.500 1.500 0 0 1 19 19.500H5A1.500 1.500 0 0 1 3.500 18Z")

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What a long press on the icon of the app offers. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="pack" android:icon="@mipmap/short_furl" android:shortcutShortLabel="@string/new_archive">
+        <intent android:action="io.github.nyulb.furl.PACK" android:targetPackage="io.github.nyulb.furl" android:targetClass="io.github.nyulb.furl.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="open" android:icon="@mipmap/short_open" android:shortcutShortLabel="@string/open" android:shortcutLongLabel="@string/open_archive">
+        <intent android:action="io.github.nyulb.furl.OPEN" android:targetPackage="io.github.nyulb.furl" android:targetClass="io.github.nyulb.furl.MainActivity" />
+    </shortcut>
+</shortcuts>

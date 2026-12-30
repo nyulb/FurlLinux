@@ -145,4 +145,25 @@
     <string name="other_app">Open with…</string>
     <plurals name="versions"><item quantity="one">%s version</item><item quantity="other">%s versions</item></plurals>
     <plurals name="versions_take"><item quantity="one">%1$s version takes %2$s</item><item quantity="other">%1$s versions take %2$s together</item></plurals>
+    <string name="by_name">Name</string>
+    <string name="by_type">Type</string>
+    <string name="by_date">Date</string>
+    <string name="by_size">Size</string>
+    <string name="sorted_by">Sorted by: %s</string>
+    <string name="ascending">ascending</string>
+    <string name="descending">descending</string>
+    <string name="preparing">Getting ready…</string>
+    <string name="finishing">Finishing…</string>
+    <string name="open_archive">Open an archive</string>
+    <string name="delete_this_version">Delete version %s</string>
+    <string name="tile">Tile in the quick settings</string>
+    <string name="tile_note">Starts a new archive from anywhere, and shows how far the work is</string>
+    <string name="tile_is_there">The tile is already there.</string>
+    <string name="kind_text">Text</string>
+    <string name="kind_code">Code</string>
+    <string name="kind_program">Programs</string>
+    <string name="kind_picture">Pictures</string>
+    <string name="kind_media">Audio and video</string>
+    <string name="kind_other">Other</string>
+    <string name="language_tag">en</string>
 </resources>

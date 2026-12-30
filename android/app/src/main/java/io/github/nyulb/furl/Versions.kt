@@ -51,7 +51,7 @@ fun VersionsSheet(archive: Archive, close: () -> Unit, open: (Int) -> Unit, dele
                         Text(filesText(v.files) + " · " + size(v.bytes) + " · " + stringResource(R.string.version_added, size(v.added)), color = c.text2, fontSize = 13.sp, lineHeight = 17.sp)
                     }
                     // one has to stay
-                    if (about.versions.size > 1) IconButton({ delete(v) }) { Icon(Icons.Delete, stringResource(R.string.delete_version, count(v.number)), Modifier.size(20.dp), c.text3) }
+                    if (about.versions.size > 1) IconButton({ delete(v) }) { Icon(Icons.Delete, stringResource(R.string.delete_this_version, count(v.number)), Modifier.size(20.dp), c.text3) }
                 }
             }
         }

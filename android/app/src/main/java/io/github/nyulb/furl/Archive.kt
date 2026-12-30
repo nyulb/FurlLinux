@@ -3,13 +3,15 @@ package io.github.nyulb.furl
 import java.io.File
 
 /** The order is that of `base/kinds.rs`. */
-enum class Kind { Text, Code, Program, Picture, Media, Other }
+enum class Kind(val words: Int) {
+    Text(R.string.kind_text), Code(R.string.kind_code), Program(R.string.kind_program), Picture(R.string.kind_picture), Media(R.string.kind_media), Other(R.string.kind_other)
+}
 
-/** `kind` is null for a folder. Paths have '/' between their parts and none at the end. */
+/** `kind` is null for a folder, and `modified` 0 if the archive does not say. Paths have '/' between their parts and none at the end. */
 class Entry(val index: Int, val path: String, val kind: Kind?, val size: Long, val packed: Long, val modified: Long)
 
-/** What one screen shows of a folder. `index` is that of the entry, or null for a folder that the archive does not list by itself. */
-class Item(val name: String, val path: String, val index: Int?, val kind: Kind?, val size: Long, val files: Int) {
+/** What one screen shows of a folder. A folder that the archive does not list is as old as the latest file in it. `index` is that of the entry, or null for a folder that the archive does not list by itself. */
+class Item(val name: String, val path: String, val index: Int?, val kind: Kind?, val size: Long, val files: Int, val modified: Long) {
     val isFolder get() = kind == null
 }
 
@@ -42,8 +44,15 @@ class Archive(val source: String, val name: String, val about: Native.Opened, va
     }
     fun hasFolder(path: String) = path.isEmpty() || entries.any { it.path.startsWith(path) && (it.path.getOrNull(path.length) == '/' || (it.path.length == path.length && it.kind == null)) }
 
-    private class Sum(var index: Int?, var size: Long = 0, var files: Int = 0)
-    /** What lies in this folder, folders first. `folder` is empty for the top. */
+    private class Sum(var index: Int? = null, var own: Long = 0, var latest: Long = 0, var size: Long = 0, var files: Int = 0) {
+        fun add(e: Entry) {
+            latest = maxOf(latest, e.modified)
+            if (e.kind != null) { size += e.size; files += 1 }
+        }
+        fun isListed(e: Entry) { index = e.index; own = e.modified }
+        fun item(name: String, path: String) = Item(name, path, index, null, size, files, if (index != null) own else latest)
+    }
+    /** What lies in this folder. `folder` is empty for the top. */
     fun itemsIn(folder: String): List<Item> {
         val prefix = if (folder.isEmpty()) "" else "$folder/"
         val folders = HashMap<String, Sum>()
@@ -52,32 +61,27 @@ class Archive(val source: String, val name: String, val about: Native.Opened, va
             if (!e.path.startsWith(prefix) || e.path.length == prefix.length) continue
             val slash = e.path.indexOf('/', prefix.length)
             when {
-                slash >= 0 -> folders.getOrPut(e.path.substring(prefix.length, slash)) { Sum(null) }.let {
-                    if (e.kind != null) { it.size += e.size; it.files += 1 }
-                }
-                e.kind == null -> folders.getOrPut(e.path.substring(prefix.length)) { Sum(null) }.index = e.index
-                else -> files += Item(e.path.substring(prefix.length), e.path, e.index, e.kind, e.size, 1)
+                slash >= 0 -> folders.getOrPut(e.path.substring(prefix.length, slash), ::Sum).add(e)
+                e.kind == null -> folders.getOrPut(e.path.substring(prefix.length), ::Sum).isListed(e)
+                else -> files += Item(e.path.substring(prefix.length), e.path, e.index, e.kind, e.size, 1, e.modified)
             }
         }
-        val byName = compareBy<Item, String>(String.CASE_INSENSITIVE_ORDER) { it.name }.thenBy { it.name }
-        return folders.map { (name, s) -> Item(name, prefix + name, s.index, null, s.size, s.files) }.sortedWith(byName) + files.sortedWith(byName)
+        return folders.map { (name, s) -> s.item(name, prefix + name) } + files
     }
-    /** All files and folders of the archive, folders first. */
+    /** All files and folders of the archive. */
     private val everything: List<Item> by lazy {
         val folders = HashMap<String, Sum>()
         val files = ArrayList<Item>()
         for (e in entries) {
-            if (e.kind == null) folders.getOrPut(e.path) { Sum(null) }.index = e.index
-            else files += Item(e.path.substringAfterLast('/'), e.path, e.index, e.kind, e.size, 1)
+            if (e.kind == null) folders.getOrPut(e.path, ::Sum).isListed(e)
+            else files += Item(e.path.substringAfterLast('/'), e.path, e.index, e.kind, e.size, 1, e.modified)
             var slash = e.path.lastIndexOf('/')
             while (slash > 0) {
-                val sum = folders.getOrPut(e.path.substring(0, slash)) { Sum(null) }
-                if (e.kind != null) { sum.size += e.size; sum.files += 1 }
+                folders.getOrPut(e.path.substring(0, slash), ::Sum).add(e)
                 slash = e.path.lastIndexOf('/', slash - 1)
             }
         }
-        val byName = compareBy<Item, String>(String.CASE_INSENSITIVE_ORDER) { it.name }.thenBy { it.path }
-        folders.map { (path, s) -> Item(path.substringAfterLast('/'), path, s.index, null, s.size, s.files) }.sortedWith(byName) + files.sortedWith(byName)
+        folders.map { (path, s) -> s.item(path.substringAfterLast('/'), path) } + files
     }
     /** Takes a moment in a large archive. */
     fun found(query: Query) = everything.filter { query.matches(it.path, it.path.length - it.name.length) }

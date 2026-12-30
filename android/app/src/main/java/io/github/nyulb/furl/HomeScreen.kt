@@ -88,8 +88,8 @@ private fun SwayingRibbon(modifier: Modifier) {
 @Composable
 fun HomeScreen(furl: Furl, create: () -> Unit, open: () -> Unit) = LocalColors.current.let { c ->
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
-        // a phone that lies on its side has the list beside the rest
         val flat = maxHeight < 480.dp
+        val wide = isWide
         val list = furl.recent.isNotEmpty()
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = if (flat) 0.dp else 4.dp, bottom = if (flat) 0.dp else 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -98,8 +98,8 @@ fun HomeScreen(furl: Furl, create: () -> Unit, open: () -> Unit) = LocalColors.c
                 IconButton({ furl.show(Screen.Settings) }) { Icon(Icons.Settings, stringResource(R.string.settings), tint = c.text2) }
             }
             SwayingRibbon(Modifier.fillMaxWidth().height(if (flat) 48.dp else 72.dp))
-            if (flat && list) Row(Modifier.weight(1f)) {
-                Column(Modifier.weight(1f).fillMaxHeight(), Arrangement.SpaceBetween, Alignment.CenterHorizontally) {
+            if (wide && list) Row(Modifier.weight(1f)) {
+                Column(Modifier.weight(1f).fillMaxHeight(), if (flat) Arrangement.SpaceBetween else Arrangement.Center, Alignment.CenterHorizontally) {
                     Welcome()
                     Actions(create, open)
                 }

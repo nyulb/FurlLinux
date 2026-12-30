@@ -61,7 +61,7 @@ object Native {
         }
 
     fun entries(archive: Long): List<Entry> = ask(2) { long(archive) }.run {
-        List(int) { i -> Entry(i, text(), get().toInt().let { if (it < 0) null else Kind.entries[it] }, long, long, long) }
+        List(int) { i -> Entry(i, text(), get().toInt().let { if (it < 0) null else Kind.entries[it] }, long, long, long.let { if (it == 0L) 0 else millis(it) }) }
     }
     fun close(archive: Long) { ask(3) { long(archive) } }
 
@@ -69,8 +69,10 @@ object Native {
     fun newJob(threads: Int = 0) = ask(4) { int(threads) }.long
     class Progress(val phase: Int, val total: Long, val done: Long, val filesTotal: Int, val filesDone: Int, val seconds: Double, val current: String) {
         fun part() = if (total > 0) (done.toDouble() / total).toFloat().coerceIn(0f, 1f) else 0f
-        /** Seconds, or null as long as nobody can tell. */
-        fun left() = if (part() >= 0.01f && seconds > 1) seconds * (total - done) / done else null
+        fun percent() = (part() * 100).toInt()
+        /** At first the engine only looks at the files, and none of them is done. */
+        val hasBegun get() = done > 0 && total > 0
+        val isFinishing get() = phase == 4
     }
     fun progress(job: Long) = ask(5) { long(job) }.run { Progress(get().toInt(), long, long, int, int, double, text()) }
     fun stop(job: Long) { ask(6) { long(job) } }

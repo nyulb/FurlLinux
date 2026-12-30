@@ -6,10 +6,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
@@ -70,7 +73,7 @@ private const val SHOWN = 5
 fun CreateScreen(draft: Draft, settings: Settings, back: () -> Unit, choosePlace: () -> Unit, addFiles: () -> Unit, addFolder: () -> Unit, create: () -> Unit) = LocalColors.current.let { c ->
     var all by remember(draft) { mutableStateOf(false) }
     var known by remember(draft) { mutableIntStateOf(0) }
-    Column(Modifier.fillMaxSize().safeDrawingPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
+    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) { Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 20.dp, top = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(back) { Icon(Icons.Back, stringResource(R.string.back), tint = c.text1) }
             StillRoll(if (draft.items.isEmpty()) c.brandBands() else c.bandsOf(draft.stripes), 48, Modifier.padding(end = 14.dp))
@@ -84,7 +87,7 @@ fun CreateScreen(draft: Draft, settings: Settings, back: () -> Unit, choosePlace
         val list = rememberLazyListState()
         // else the list holds on to the buttons below, and what is new lies above the screen
         LaunchedEffect(draft.items.size) { if (draft.items.size > known) list.animateScrollToItem(0); known = draft.items.size }
-        LazyColumn(Modifier.weight(1f).widthIn(max = 640.dp).fillMaxWidth(), list) {
+        val what: LazyListScope.() -> Unit = {
             val shown = if (all || draft.items.size <= SHOWN + 1) draft.items else draft.items.subList(0, SHOWN)
             items(shown.toList(), { it.uri.toString() }) { ChosenRow(it, Modifier.animateItem()) { draft.remove(it) } }
             if (shown.size < draft.items.size) item("more") {
@@ -100,13 +103,15 @@ fun CreateScreen(draft: Draft, settings: Settings, back: () -> Unit, choosePlace
                     SideButton(stringResource(R.string.add_folder), Icons.Folder, Modifier.weight(1f), addFolder)
                 }
             }
+            if (draft.items.isNotEmpty()) item("name") {
+                OutlinedTextField(
+                    draft.name, Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp), label = { Text(stringResource(R.string.name)) }, suffix = { Text(".furl", color = c.text2) },
+                    lineLimits = TextFieldLineLimits.SingleLine, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                )
+            }
+        }
+        val how: LazyListScope.() -> Unit = {
             if (draft.items.isNotEmpty()) {
-                item("name") {
-                    OutlinedTextField(
-                        draft.name, Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp), label = { Text(stringResource(R.string.name)) }, suffix = { Text(".furl", color = c.text2) },
-                        lineLimits = TextFieldLineLimits.SingleLine, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    )
-                }
                 item("level") {
                     Text(stringResource(R.string.level), Modifier.padding(horizontal = 20.dp, vertical = 6.dp), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.text2)
                     LEVELS.take(if (settings.ultra) 4 else 3).forEachIndexed { i, words -> LevelCard(words, draft.level == i + 1) { draft.level = i + 1 } }
@@ -115,6 +120,10 @@ fun CreateScreen(draft: Draft, settings: Settings, back: () -> Unit, choosePlace
                 item("versions") { SwitchRow(stringResource(R.string.keep_versions), stringResource(R.string.keep_versions_note), draft.versions) { draft.versions = it } }
             }
         }
+        if (this@BoxWithConstraints.isWide && draft.items.isNotEmpty()) Row(Modifier.weight(1f).widthIn(max = 1100.dp)) {
+            LazyColumn(Modifier.weight(1f).fillMaxHeight(), list, content = what)
+            LazyColumn(Modifier.weight(1f).fillMaxHeight(), content = how)
+        } else LazyColumn(Modifier.weight(1f).widthIn(max = 640.dp).fillMaxWidth(), list) { what(); how() }
         // whoever types needs the room
         if (!WindowInsets.isImeVisible) {
             HorizontalDivider(color = c.line)
@@ -123,7 +132,7 @@ fun CreateScreen(draft: Draft, settings: Settings, back: () -> Unit, choosePlace
                 MainButton(stringResource(R.string.furl), Icons.Furl, Modifier.widthIn(max = 480.dp).fillMaxWidth(), draft.items.isNotEmpty() && draft.looking == 0, create)
             }
         }
-    }
+    } }
 }
 
 @Composable

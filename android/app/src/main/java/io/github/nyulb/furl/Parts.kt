@@ -6,7 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.BoxWithConstraintsScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -16,8 +16,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -70,6 +71,7 @@ fun size(bytes: Long): String {
 }
 fun number(x: Double, digits: Int): String =
     NumberFormat.getInstance().apply { minimumFractionDigits = digits; maximumFractionDigits = digits }.format(x)
+fun percent(n: Int): String = NumberFormat.getPercentInstance().format(n / 100.0)
 fun count(n: Int): String = NumberFormat.getIntegerInstance().format(n)
 @Composable fun filesText(n: Int) = pluralStringResource(R.plurals.files, n, count(n))
 /** 1.3 s, 0:42, 1:02:03 */
@@ -167,6 +169,9 @@ fun PlaceRow(settings: Settings, choose: () -> Unit) = LocalColors.current.let {
         }
     }
 }
+
+/** Whether there is room for two columns: on a tablet, or on a phone that lies on its side. */
+val BoxWithConstraintsScope.isWide get() = maxWidth >= 840.dp || (maxHeight < 480.dp && maxWidth >= 600.dp)
 
 /** One above the other, or side by side on a phone that lies on its side. */
 @Composable

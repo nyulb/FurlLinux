@@ -144,4 +144,25 @@
     <string name="other_app">Megnyitás mással</string>
     <plurals name="versions"><item quantity="one">%s változat</item><item quantity="other">%s változat</item></plurals>
     <plurals name="versions_take"><item quantity="one">%1$s változat, %2$s</item><item quantity="other">%1$s változat, együtt %2$s</item></plurals>
+    <string name="by_name">Név</string>
+    <string name="by_type">Típus</string>
+    <string name="by_date">Dátum</string>
+    <string name="by_size">Méret</string>
+    <string name="sorted_by">Rendezés: %s</string>
+    <string name="ascending">növekvő</string>
+    <string name="descending">csökkenő</string>
+    <string name="preparing">Előkészítés…</string>
+    <string name="finishing">Befejezés…</string>
+    <string name="open_archive">Archívum megnyitása</string>
+    <string name="delete_this_version">%s. változat törlése</string>
+    <string name="tile">Csempe a gyorsbeállítások között</string>
+    <string name="tile_note">Bárhonnan új archívumot kezd, munka közben pedig mutatja a haladást</string>
+    <string name="tile_is_there">A csempe már ott van.</string>
+    <string name="kind_text">Szöveg</string>
+    <string name="kind_code">Kód</string>
+    <string name="kind_program">Programok</string>
+    <string name="kind_picture">Képek</string>
+    <string name="kind_media">Hang és videó</string>
+    <string name="kind_other">Egyéb</string>
+    <string name="language_tag">hu</string>
 </resources>
