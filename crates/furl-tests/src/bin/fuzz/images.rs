@@ -11,7 +11,7 @@ use furl_tests::{Quietly, Rng, open_with};
 
 use crate::damage::odd_number;
 use crate::desk::Desk;
-use crate::watch::{begin_case, check, count, end_case, full, note, options, print_tally, run_cases};
+use crate::watch::{begin_case, check, count, end_case, fail, full, note, options, print_tally, run_cases};
 
 const MB: usize = 1 << 20;
 const KB: usize = 1 << 10;
@@ -222,9 +222,10 @@ pub fn run(seconds: f64) {
                     &StopToken::new(),
                 );
                 judge("archive", &r);
-                if r.is_ok() {
-                    let good = open_with(&desk.archive, "").is_ok_and(|a| a.check().is_ok());
-                    check(good, "the archive with the image is damaged");
+                if r.is_ok()
+                    && let Err(e) = open_with(&desk.archive, "").and_then(|a| a.check())
+                {
+                    fail(format!("the archive with the image cannot be read: {}", full(&e)));
                 }
                 let _ = fs::remove_file(&desk.archive);
             }

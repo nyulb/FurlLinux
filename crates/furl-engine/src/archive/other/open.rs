@@ -1,12 +1,15 @@
 //! Finds out who can read an archive.
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::catalog::{Belongs, Catalog};
+use super::lz4::is_lz4;
 use super::seven_zip::SevenZip;
-use super::volumes::Volumes;
+use super::volumes::{Known, Volumes};
 use super::zip::{Without, ZipDirectory};
 use super::{Originals, Receiver, borrowed, library, seven_zip, system, volumes, zip_archive};
 use crate::archive::contents::{Contents, Kind, Listing, Request};
+use crate::archive::io;
 use crate::archive::program::archive_behind;
 use crate::base::{Fault, Res};
 use crate::{Errc, Error, StopToken};
@@ -47,10 +50,10 @@ impl Other {
             Other::Borrowed(a) => a.walk(list, wanted, receiver, stop),
         }
     }
-    /// The same for TAR archives, byte by byte.
+    /// The same for TAR archives, byte by byte. True if some of that may mean something else now, see `LibraryArchive::copy_tar`.
     pub fn copy_tar(
         &self, list: &Listing, wanted: &[bool], stop: &StopToken, put: &mut dyn FnMut(&[u8]) -> Res,
-    ) -> Res {
+    ) -> Res<bool> {
         match self {
             Other::Library(a) => a.copy_tar(list, wanted, stop, put),
             _ => Err(Errc::Unsupported.into()),
@@ -76,6 +79,9 @@ impl Kind for Other {
     fn may_lack(&self) -> Option<Error> {
         self.kind().may_lack()
     }
+    fn disk_fails(&self) -> bool {
+        self.kind().disk_fails()
+    }
 }
 fn other<K>(c: Contents<K>, which: fn(K) -> Other) -> Contents<Other> {
     Contents { list: c.list, kind: which(c.kind) }
@@ -91,14 +97,21 @@ pub fn open(path: &Path, password: &str, stop: &StopToken) -> Res<Contents<Other
         fault => fault,
     })
 }
+/// The same for whoever is going to change it: what the disk does not read would be missing in the new one.
+pub fn open_to_change(path: &Path, password: &str, stop: &StopToken) -> Res<Contents<Other>> {
+    let old = open(path, password, stop).map_err(io::nothing_was_changed)?;
+    // or it would look like one that cannot be changed at all
+    if old.kind.disk_fails() { Err(io::cannot_be_changed(path).into()) } else { Ok(old) }
+}
 fn open_what_is_there(path: &Path, password: &str, stop: &StopToken) -> Res<Contents<Other>> {
+    let known = &Arc::<Known>::default();
     // All its parts, before anybody looks at how it ends: the first one can end with an archive that lies in this one.
-    let file = Volumes::open(path)?;
+    let file = Volumes::open(path, known)?;
     // takes a few milliseconds to load, which ZIP files hardly ever need
     let seven = SevenZip::get;
     let mut head = [0; 6];
     // programs that unpack themselves are what lies in them
-    file.read_at(archive_behind(&file)?.map_or(0, |b| b.start), &mut head)?;
+    file.read(archive_behind(&file)?.map_or(0, |b| b.start), &mut head, stop)?;
     let mut rare = false;
     let directory = ZipDirectory::look_for(&file);
     let another = matches!(directory, Err(Without::Another));
@@ -110,7 +123,7 @@ fn open_what_is_there(path: &Path, password: &str, stop: &StopToken) -> Res<Cont
     {
         // Windows itself packs large files in a way that its own library cannot unpack, and what unpacks other methods in there is what unpacks
         // files that are packed like that
-        let known = |method: u16| match method {
+        let is_common = |method: u16| match method {
             0 | 8 | 9 | 99 => true,
             12 | 14 | 93 | 95 => library::Library::get().is_ok_and(|lib| match method {
                 12 => lib.read_support_filter_bzip2.is_some(),
@@ -119,15 +132,15 @@ fn open_what_is_there(path: &Path, password: &str, stop: &StopToken) -> Res<Cont
             }),
             _ => false,
         };
-        rare = directory.entries.iter().any(|e| !known(directory.record(e).method()));
+        rare = directory.entries.iter().any(|e| !is_common(directory.record(e).method()));
         if !rare || seven().is_none() {
-            return Ok(other(zip_archive::open(path, file, directory, password, stop)?, Other::Zip));
+            return Ok(other(zip_archive::open(path, file, directory, password, known, stop)?, Other::Zip));
         }
     }
     drop(file);
     // 7-Zip knows its own archives and RAR best, and unpacks them with several threads.
     let first = rare || head == *b"7z\xbc\xaf\x27\x1c" || head == *b"Rar!\x1a\x07";
-    let borrow = |library| Ok(other(borrowed::open(library, path, password, stop)?, Other::Borrowed));
+    let borrow = |library| Ok(other(borrowed::open(library, path, password, known, stop)?, Other::Borrowed));
     if first && let Some(library) = seven() {
         match borrow(library) {
             Err(Fault::Error(e)) if matches!(e.code, Errc::NotAnArchive | Errc::Unsupported) => {}
@@ -136,12 +149,14 @@ fn open_what_is_there(path: &Path, password: &str, stop: &StopToken) -> Res<Cont
     }
     if library::Library::get().is_err() && seven().is_none() {
         // nobody asks for a library because of a file that is no archive
-        let Some(kind) = seven_zip::kind_of(&Volumes::open(path)?, 0) else {
+        let file = Volumes::open(path, known)?;
+        let is_lz4 = is_lz4(|at, to| file.read(at, to, stop))?;
+        let Some(kind) = seven_zip::kind_of(&file, 0).or(is_lz4.then_some("LZ4")) else {
             return Err(Error::new(Errc::NotAnArchive, "", path).into());
         };
         return Err(Error::new(Errc::Unsupported, format!("{kind}: {}", library::no_support().detail), path).into());
     }
-    let why = match system::open(path, password, stop, no_directory, another) {
+    let why = match system::open(path, password, known, stop, no_directory, another) {
         Err(Fault::Error(e)) => e,
         done => return Ok(other(done?, Other::Library)),
     };

@@ -30,6 +30,8 @@ struct Job {
     desk: Arc<Desk>,
     /// How many may work for it, 0 for as many as there are processors.
     threads: u32,
+    /// See `CreateOptions::prove`.
+    prove: bool,
 }
 /// Only the app can open the files that are lent to it, and only from its own side. So its threads wait here until one is wanted, and bring it.
 #[derive(Default)]
@@ -251,7 +253,8 @@ fn handle(what: u32, given: &mut Request<'_>, out: &mut Answer) -> Result<(), Er
         }
         NEW_JOB => {
             let n = number();
-            lock(&KNOWN).jobs.insert(n, Arc::new(Job { threads: given.u32()?, ..Default::default() }));
+            let job = Job { threads: given.u32()?, prove: given.u8()? != 0, ..Default::default() };
+            lock(&KNOWN).jobs.insert(n, Arc::new(job));
             out.u64(n);
         }
         PROGRESS => {
@@ -293,8 +296,14 @@ fn handle(what: u32, given: &mut Request<'_>, out: &mut Answer) -> Result<(), Er
             let keeps_versions = given.u8()? != 0;
             let (_lending, inputs, unnamable) = lent(number, &job, given)?;
             fit_into_memory();
-            let options =
-                CreateOptions { level, password, threads: job.threads, keep_existing: true, ..Default::default() };
+            let options = CreateOptions {
+                level,
+                password,
+                threads: job.threads,
+                prove: job.prove,
+                keep_existing: true,
+                ..Default::default()
+            };
             let watch = |p: &Progress| lock(&job.progress).clone_from(p);
             let make = if keeps_versions { snapshot } else { create };
             let mut s = make(&target, &inputs, &options, Some(&watch), &job.stop).map_err(lent_by_name)?;
@@ -321,7 +330,8 @@ fn handle(what: u32, given: &mut Request<'_>, out: &mut Answer) -> Result<(), Er
             let (_lending, add, unnamable) = lent(number, &job, given)?;
             let remove = (0..given.u32()?).map(|_| given.text()).collect::<Result<Vec<_>, _>>()?;
             fit_into_memory();
-            let options = CreateOptions { level, password, threads: job.threads, ..Default::default() };
+            let options =
+                CreateOptions { level, password, threads: job.threads, prove: job.prove, ..Default::default() };
             let request = UpdateRequest { add, remove, comment: None };
             let watch = |p: &Progress| lock(&job.progress).clone_from(p);
             let mut s = update(&path, &request, &options, Some(&watch), &job.stop).map_err(lent_by_name)?;
@@ -333,7 +343,8 @@ fn handle(what: u32, given: &mut Request<'_>, out: &mut Answer) -> Result<(), Er
             let level = let_go(given.u64()?, &job.stop)?;
             let (path, password, which) = (PathBuf::from(given.text()?), given.text()?, given.numbers()?);
             fit_into_memory();
-            let options = CreateOptions { level, password, threads: job.threads, ..Default::default() };
+            let options =
+                CreateOptions { level, password, threads: job.threads, prove: job.prove, ..Default::default() };
             let watch = |p: &Progress| lock(&job.progress).clone_from(p);
             stats(&forget(&path, &which, &options, Some(&watch), &job.stop)?, out);
         }
@@ -390,6 +401,7 @@ fn named(mut e: Error, path: &str, name: &str) -> Error {
 fn stats(s: &Stats, out: &mut Answer) {
     const MOST: usize = 100;
     out.u32(s.files).u32(s.folders).u64(s.bytes_in).f64(s.seconds);
+    out.u8(s.disk_fails.into()).u8(s.memory_fails.into());
     out.u32(s.skipped.len() as u32).u32(s.skipped.len().min(MOST) as u32);
     for x in s.skipped.iter().take(MOST) {
         let path = name_of_lent(&x.path).unwrap_or_else(|| x.path.clone());

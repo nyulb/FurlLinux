@@ -83,6 +83,10 @@
     <string name="theme_dark">Sötét</string>
     <string name="default_level">Új archívumok tömörítési szintje</string>
     <string name="offer_ultra">Ultra szint (kísérleti)</string>
+    <string name="prove">Új archívumok ellenőrzése</string>
+    <string name="prove_note">Mindent kicsomagol még egyszer. Ha bármi hibás, a régi archívum megmarad. Kicsit tovább tart.</string>
+    <string name="disk_fails">Hibásodik a tároló, amelyen ez az archívum van. Először másold máshová a fontos fájlokat.</string>
+    <string name="memory_fails">Egy fájlt csak másodjára sikerült jól kicsomagolni. Lehet, hogy hibás a telefon memóriája.</string>
     <string name="processor_use">Processzorhasználat</string>
     <string name="all_cores">mind (%s mag)</string>
     <string name="some_cores">%2$s magból %1$s</string>

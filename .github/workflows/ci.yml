@@ -4,11 +4,16 @@ name: CI
 # the signing key.
 on:
   push:
-    branches: [main, dev]
+    branches: [main, dev, experimental]
   pull_request:
 
 permissions:
   contents: read
+
+# There are many pushes to experimental, and only the latest one counts.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/experimental' }}
 
 jobs:
   windows:

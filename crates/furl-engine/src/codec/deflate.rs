@@ -312,7 +312,8 @@ pub struct Inflater {
     stored_left: usize, // of a stored block
     match_left: usize,  // of a match that did not fit
     distance: usize,
-    at: usize, // in the buffer
+    at: usize,    // in the buffer
+    begin: usize, // of the last stretch
     out: Buffer<u8>,
     literals: Box<[Entry; 2048 + 1024]>,
     distances: Box<[Entry; 512 + 512]>,
@@ -482,6 +483,7 @@ impl Inflater {
             match_left: 0,
             distance: 0,
             at: 0,
+            begin: 0,
             out: Buffer::with_size(ROOM + SLACK),
             literals: Box::new([NO_ENTRY; 2048 + 1024]),
             distances: Box::new([NO_ENTRY; 512 + 512]),
@@ -725,7 +727,7 @@ impl Inflater {
             self.at = WINDOW;
             self.before += (ROOM - WINDOW) as u64;
         }
-        let begin = self.at;
+        self.begin = self.at;
         while self.match_left != 0 && self.at < ROOM {
             self.copy_match();
         }
@@ -748,7 +750,11 @@ impl Inflater {
                 return Err(from.fault());
             }
         }
-        Ok(&self.out[begin..self.at])
+        Ok(self.so_far())
+    }
+    /// What `next()` has, or had when it came to an end of its input that is none of the stream.
+    pub fn so_far(&self) -> &[u8] {
+        &self.out[self.begin..self.at]
     }
 }
 

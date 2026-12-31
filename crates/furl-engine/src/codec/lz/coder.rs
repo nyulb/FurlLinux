@@ -1039,8 +1039,23 @@ pub unsafe fn decode(
 /// # Safety
 /// block - distance is complete for every copy, and there.
 pub unsafe fn resolve(block: *mut u8, n: usize, copies: &[Sequence]) {
+    // One thread does this for all blocks, and all of it lies in memory that others have written. So it is fetched while the copies before are made.
+    const AHEAD: usize = 64;
+    let (mut later, mut next) = (copies.iter(), block);
+    let mut fetch = || {
+        if let Some(s) = later.next() {
+            next = next.wrapping_add(s.literals as usize);
+            let from = next.wrapping_sub(s.distance as usize);
+            for p in [next, from, from.wrapping_add(s.length as usize)] {
+                _mm_prefetch::<_MM_HINT_T0>(p.cast());
+            }
+            next = next.wrapping_add(s.length as usize);
+        }
+    };
+    (0..AHEAD).for_each(|_| fetch());
     let mut at = 0;
     for s in copies {
+        fetch();
         at += s.literals as usize;
         if s.length == 0 || at + s.length as usize > n {
             break;

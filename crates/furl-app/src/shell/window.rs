@@ -1363,7 +1363,11 @@ impl Host for Window {
         _ = unsafe { SetWindowTextW(self.hwnd.get(), &HSTRING::from(title)) };
     }
     fn theme_changed(&self, dark: bool) {
-        _ = self.attribute(DWMWA_USE_IMMERSIVE_DARK_MODE, &BOOL::from(dark));
+        let dark = BOOL::from(dark);
+        if self.attribute(DWMWA_USE_IMMERSIVE_DARK_MODE, &dark).is_err() {
+            // its number before version 2004 of Windows 10, which nobody has documented
+            _ = self.attribute(DWMWINDOWATTRIBUTE(19), &dark);
+        }
     }
     fn scale_changed(&self) {
         // Not at once: somebody is in the middle of a click, and the size of the window may change.

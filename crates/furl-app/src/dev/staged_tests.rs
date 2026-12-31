@@ -6,7 +6,9 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
-use furl_engine::{CREATABLE_FORMATS, Format, Level, OFFERS_ULTRA};
+use furl_engine::{
+    CREATABLE_FORMATS, DISK_FAILS, Format, Level, MEMORY_FAILS, NOTHING_RECOVERED, OFFERS_ULTRA, OLDER_ONES_STAY,
+};
 
 use super::mock_engine;
 use super::pretend_updates::PretendUpdates;
@@ -21,6 +23,7 @@ use crate::core::job::JobKind;
 use crate::core::names::folder_name;
 use crate::core::settings::Settings;
 use crate::gfx::density;
+use crate::gfx::icons::Icon;
 use crate::shell::explorer::pretend::Pretend;
 use crate::shell::explorer::{self, RegistryStore, RegistryValue};
 use crate::shell::selection::Selection;
@@ -33,6 +36,7 @@ use crate::ui::widget::*;
 use crate::update::{Stage as Step, Updates, Version, VersionNotes};
 use crate::views::archive_list::ArchiveList;
 use crate::views::archive_view::ArchiveView;
+use crate::views::changes_sheet::ChangeList;
 use crate::views::create_view::CreateView;
 use crate::views::home_view::HomeView;
 use crate::views::job_view::JobView;
@@ -259,6 +263,14 @@ fn small_window(r: &Report) {
             !s.host.closed.get() && job_view(&s).unwrap().headline() == "Not everything was extracted",
             "what went wrong stays until somebody has seen it",
         );
+        for (name, advice) in [("failing", DISK_FAILS), ("forgetful", MEMORY_FAILS)] {
+            let s = with(Some(1), &format!("{}{name}.furl", native!("D:\\Backups\\quick clean ")));
+            s.advance(5.0);
+            r.check(
+                !s.host.closed.get() && job_view(&s).unwrap().label().contains(advice),
+                format!("and so does what there is to know about this PC, even if nothing is lost so far: {name}"),
+            );
+        }
         let s = with(Some(1), native!("D:\\Backups\\quick damaged clean.furl"));
         s.advance(5.0);
         r.check(!s.host.closed.get(), "files that were left out as well");
@@ -329,6 +341,24 @@ fn small_window(r: &Report) {
         r.check(early && s.app.model().is_some(), "a rubber band from before the list was there");
     }
     {
+        // whoever is in a very large folder when its archive changes, or has one at the top of an archive
+        let s = command(&[native!("D:\\Backups\\huge.furl")]);
+        s.wait_for(|| s.app.model().is_some());
+        let view = s.app.view_as::<ArchiveView>().unwrap();
+        view.browse("frames", true);
+        s.wait_for(|| !view.working());
+        let old = s.app.model();
+        s.app.reload_archive("");
+        s.wait_for(|| {
+            s.app.model().is_some_and(|new| old.as_ref().is_none_or(|old| !std::sync::Arc::ptr_eq(old, &new)))
+        });
+        let view = s.app.view_as::<ArchiveView>().unwrap();
+        r.check(
+            view.list().count() == 500_000 && !view.working(),
+            "a large folder has its rows as soon as the archive is open",
+        );
+    }
+    {
         // "Furl into an archive..." asks for more, and that must not be lost
         let start = |name: &str| {
             let s = command(&["--create", native!("S:\\x\\Harbour")]);
@@ -357,7 +387,7 @@ fn small_window(r: &Report) {
         let s = start("quick clean taken");
         finished(&s);
         let summary = job_view(&s).unwrap().summary();
-        r.check(summary.ends_with("it is called quick clean taken (2).furl"), "another file keeps its name");
+        r.check(summary.ends_with("saved the archive as quick clean taken (2).furl"), "another file keeps its name");
         let recent = s.app.settings.borrow().recent[0].path.clone();
         r.check(recent.ends_with("quick clean taken (2).furl"), "and the archive is found under its own");
         r.check(
@@ -564,7 +594,7 @@ fn pausing(r: &Report) {
         r.check(!shows(&s, "cpu") && !shows(&s, "ram"), "without the meters");
         let told = job_view(&s).unwrap().label();
         r.check(
-            [" archive, ", "/s\nCPU ", ", at most 87%. RAM at most "].iter().all(|part| told.contains(part)),
+            [" archive, ", "/s\nAverage CPU usage ", ", peak 87%. Peak RAM: "].iter().all(|part| told.contains(part)),
             format!("but with all the numbers: {}", told.replace('\n', " / ")),
         );
         r.check(!said.borrow().contains("CPU"), "of which screen readers only read out what matters");
@@ -687,8 +717,8 @@ fn lost_state(r: &Report) {
     let s = stage();
     open(&s, native!("D:\\Backups\\quick clean lost versions.furl"));
     let facts = s.app.view().unwrap().value();
-    r.check(facts.ends_with(". Its newest state cannot be read"), format!("the page of the archive: {facts}"));
-    const WHY: &str = "The newest state of this archive cannot be read: either the power went off";
+    r.check(facts.ends_with(". Furl couldn't read the latest changes"), format!("the page of the archive: {facts}"));
+    const WHY: &str = "Furl couldn't read the latest changes. The last save may have been interrupted";
     s.click("versions");
     s.advance(0.3);
     r.check(top(&s).is_some_and(|w| w.value().contains(WHY)), "the list of versions says why");
@@ -696,13 +726,13 @@ fn lost_state(r: &Report) {
     s.app.test_archive();
     let headline = finished(&s);
     let summary = job_view(&s).unwrap().summary();
-    r.check(headline == "The newest state cannot be read" && summary.starts_with(WHY), format!("a test: {summary}"));
+    r.check(headline == "Couldn't read the latest changes" && summary.starts_with(WHY), format!("a test: {summary}"));
     s.app.view().unwrap().back();
     s.app.extract_into(Vec::new(), String::new(), native!("D:\\Nowhere").into(), "all".into());
     let headline = finished(&s);
     let view = job_view(&s).unwrap();
     r.check(
-        headline == "An older state was unfurled" && view.summary().contains(WHY) && view.skipped().is_empty(),
+        headline == "Unfurled an earlier version" && view.summary().contains(WHY) && view.skipped().is_empty(),
         "and so does the result when everything is extracted",
     );
     // dragged out: a folder comes as it was, and nobody is told that a file is missing
@@ -739,7 +769,7 @@ fn full_disk(r: &Report) {
         r.check(
             headline == "Not everything was extracted"
                 && summary.starts_with("There is not enough space on the disk.")
-                && summary.contains("What there was room for is in ")
+                && summary.contains("Files already extracted are in ")
                 && shows(&s, "show"),
             format!("extracting says where the rest is: {}", summary.replace('\n', " / ")),
         );
@@ -902,7 +932,7 @@ fn self_extracting(r: &Report) {
             s.click("unfurl");
             finished(&s);
             s.advance(0.1);
-            (shown && label == "Open harbour.exe afterwards", s.host.opened.borrow().clone(), s.host.closed.get())
+            (shown && label == "Open harbour.exe after extraction", s.host.opened.borrow().clone(), s.host.closed.get())
         };
         let unpacked = |size: u64, modified: u64| {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -1072,7 +1102,7 @@ fn formats(r: &Report) {
     r.check(
         menu_items(&s).len() == CREATABLE_FORMATS.len()
             && top(&s).unwrap().focused_item() == Some(0)
-            && named(&s, "ZIP, Opens everywhere without any program").is_some(),
+            && named(&s, "ZIP, Works with most operating systems").is_some(),
         "the arrow key opens a menu that starts on the current one and explains each",
     );
     s.key(key::ESCAPE);
@@ -1103,7 +1133,7 @@ fn formats(r: &Report) {
     r.check(
         !enabled(&s, "protect")
             && s.find("protect").unwrap().label()
-                == "Protect with a password. Not with TAR.GZ, only with Furl, ZIP and 7z",
+                == "Protect with a password. TAR.GZ doesn't support passwords. Supported formats include Furl, ZIP and 7z.",
         "a kind without passwords says so",
     );
     s.click("protect");
@@ -1151,6 +1181,46 @@ fn formats(r: &Report) {
     s.wait_for(|| s.app.model().is_some());
     s.advance(0.3);
     r.check(s.app.model().unwrap().info().format == Format::SevenZip, "and opens as that");
+
+    // tested before it counts, if somebody wants that
+    let prove = || {
+        s.app.show_settings();
+        s.advance(0.3);
+        s.click("prove");
+        s.click("ok");
+        s.advance(0.3);
+    };
+    prove();
+    for (name, sound) in [("quick clean proven", true), ("quick clean unsound", false)] {
+        s.app.show_home();
+        begin();
+        retype(name);
+        create_view(&s).create();
+        let view = job_view(&s).unwrap();
+        let shown = RefCell::new(Vec::new());
+        s.wait_for(|| {
+            let percent = view.headline().strip_suffix('%').and_then(|n| n.parse::<u32>().ok());
+            shown.borrow_mut().extend(percent.map(|n| (n, view.tests_it())));
+            view.finished()
+        });
+        let shown = shown.into_inner();
+        let goes_on = shown.is_sorted_by_key(|x| x.0) && shown.iter().all(|(n, tests)| *tests == (*n >= 75));
+        r.check(
+            goes_on && shown.iter().any(|x| x.1),
+            format!("{name}: from packing to testing without a way back: {shown:?}"),
+        );
+        let (headline, said) = (view.headline(), view.label());
+        let good = match sound {
+            true => headline.starts_with("Furled in") && said.contains("Tested, no problems found"),
+            false => {
+                !headline.starts_with("Furled in") && said.contains("The memory or a disk of this PC may be faulty")
+            }
+        };
+        r.check(good, format!("{name}: {headline}, {said}"));
+        s.click("done");
+        s.advance(0.3);
+    }
+    prove();
 
     s.app.show_home();
     begin();
@@ -1211,7 +1281,7 @@ fn formats(r: &Report) {
         kind() == Format::Tar
             && !enabled(&s, "level")
             && draft().level == level
-            && s.find("level").unwrap().tooltip() == "TAR does not compress",
+            && s.find("level").unwrap().tooltip() == "TAR stores files without compression",
         "TAR has no levels to choose from",
     );
     pick("f");
@@ -1326,7 +1396,7 @@ fn formats(r: &Report) {
 fn links(r: &Report) {
     r.section("Links that lead outside");
     let title = |s: &Stage| s.app.ui.top().map_or_else(String::new, |o| o.label());
-    let asks = |s: &Stage| title(s) == "3 links lead out of what you chose";
+    let asks = |s: &Stage| title(s) == "3 links point outside your selection";
     let small = |answer: &str| {
         let s = command(&["--create-here", native!("D:\\Projects\\quick clean outside")]);
         s.resize(s.app.small_size());
@@ -1339,7 +1409,7 @@ fn links(r: &Report) {
         let list = s.find("links").unwrap();
         r.check(
             list.items().len() == 3
-                && list.item(0).name == format!("Fonts. leads to {}", native!("C:\\Windows\\Fonts"))
+                && list.item(0).name == format!("Fonts. points to {}", native!("C:\\Windows\\Fonts"))
                 && list.rect().h >= 96.0
                 && list.rect().bottom() < s.find("include").unwrap().rect().y,
             format!("all of them can be seen, and where they lead to: {}", list.item(0).name),
@@ -1380,8 +1450,8 @@ fn links(r: &Report) {
         s.resize(wants);
         s.advance(0.3);
         r.check(
-            title(&s) == "1 more link leads elsewhere"
-                && s.find("links").unwrap().item(0).name == format!("Costs. leads to {}", native!("E:\\Costs")),
+            title(&s) == "1 more link points outside your selection"
+                && s.find("links").unwrap().item(0).name == format!("Costs. points to {}", native!("E:\\Costs")),
             format!("then about the others: {}", title(&s)),
         );
         match answer {
@@ -1418,7 +1488,7 @@ fn links(r: &Report) {
     escape(&s);
     s.wait_for(|| !s.app.working());
     r.check(
-        s.app.view_as::<CreateView>().is_some() && *said.borrow() == "Cancelled. No archive was left behind.",
+        s.app.view_as::<CreateView>().is_some() && *said.borrow() == "Cancelled. No archive was created.",
         format!("without an answer the form is back: {}", said.borrow()),
     );
     create_view(&s).create();
@@ -1491,14 +1561,54 @@ fn versions(r: &Report) {
     s.key(key::SPACE);
     s.advance(0.3);
     r.check(
-        count() == 14 && has_focus(&s, "version-list") && row(0).starts_with("Version 14, on screen, "),
+        count() == 14 && has_focus(&s, "version-list") && row(0).starts_with("Version 14, currently open, "),
         "the list starts with the latest one, which is on screen",
     );
     r.check(
-        row(5).contains(", 2 could not be read") && row(10).contains("Before the move") && row(2).contains("nothing"),
+        row(5).contains(", 2 could not be read")
+            && row(10).contains("Before the move")
+            && row(2).contains("no new data"),
         "and says what is special about a version",
     );
     r.check(enabled(&s, "open-version") && enabled(&s, "delete-versions"), "one of them can be opened and deleted");
+
+    // What has changed
+    let compare = || {
+        s.click("compare-versions");
+        s.wait_for(|| s.app.ui.find("versions-sheet").is_none());
+        s.advance(0.3);
+    };
+    let changes = || {
+        s.find("change-list").map(|list| {
+            let list = list.as_a::<ChangeList>().unwrap();
+            (0..list.count()).map(|i| list.row_label(i)).collect::<Vec<_>>()
+        })
+    };
+    compare();
+    let since_last = changes().unwrap_or_default();
+    let has = |all: &[String], what: &str| all.iter().any(|x| x.starts_with(what));
+    r.check(
+        has(&since_last, "New, ") && has(&since_last, "Changed, ") && since_last.iter().any(|x| x.contains(" before")),
+        "Changes says which files are different from the version before",
+    );
+    s.click("back-to-versions");
+    s.advance(0.3);
+    r.check(
+        shows(&s, "versions-sheet") && s.app.model().is_some_and(|m| m.archive().is_some()),
+        "and leads back to the versions",
+    );
+    s.focus("version-list");
+    let one_more = || _ = s.key_with(key::DOWN, Mods { shift: true, ..Default::default() });
+    one_more();
+    r.check(selected() == 2 && enabled(&s, "compare-versions"), "two of them can be compared");
+    one_more();
+    r.check(selected() == 3 && !enabled(&s, "compare-versions"), "but not three");
+    escape(&s);
+    sheet();
+    (0..13).for_each(|_| _ = s.key(key::DOWN));
+    r.check(!enabled(&s, "compare-versions"), "and the first one has none before it");
+    escape(&s);
+    sheet();
 
     // Looking into one
     (0..4).for_each(|_| _ = s.key(key::DOWN));
@@ -1527,7 +1637,7 @@ fn versions(r: &Report) {
     s.advance(0.4);
     r.check(facts().starts_with("Version 10 from "), "and is still there afterwards");
     sheet();
-    r.check(row(4).starts_with("Version 10, on screen, ") && list().item(4).selected, "the list starts there now");
+    r.check(row(4).starts_with("Version 10, currently open, ") && list().item(4).selected, "the list starts there now");
     escape(&s);
     escape(&s);
     settle(14);
@@ -1628,7 +1738,7 @@ fn versions(r: &Report) {
     s.advance(0.3);
     r.check(
         kind == JobKind::Snapshot
-            && *said.borrow() == "Cancelled. The archive is as it was."
+            && *said.borrow() == "Cancelled. The archive is unchanged."
             && form().label() == "New version",
         "cancelling brings the form back",
     );
@@ -1639,7 +1749,7 @@ fn versions(r: &Report) {
         job_view(&s).unwrap().summary()
     };
     r.check(
-        summary == "Version 15. 882 KB were new or had changed and take up 3.1 KB",
+        summary == "Version 15. New or changed files total 882 KB. The archive grew by 3.1 KB",
         "and the result says what it took",
     );
     s.click("done");
@@ -1652,7 +1762,7 @@ fn versions(r: &Report) {
     s.key(key::DOWN);
     s.key(key::DELETE);
     let note = top(&s).unwrap().value();
-    r.check(note.contains("Earlier versions keep"), "nobody has to be afraid of deleting one");
+    r.check(note.contains("Earlier versions won't change"), "nobody has to be afraid of deleting one");
     escape(&s);
 
     // From the start
@@ -1687,7 +1797,8 @@ fn versions(r: &Report) {
     r.check(
         !enabled(&s, "keep-versions")
             && !is_on(&s, "keep-versions")
-            && s.find("keep-versions").unwrap().label() == "Keep versions. Not with ZIP, only with Furl",
+            && s.find("keep-versions").unwrap().label()
+                == "Keep versions. ZIP doesn't support versions. Use .furl instead.",
         "other kinds say that they cannot",
     );
     pick("f");
@@ -1700,7 +1811,7 @@ fn versions(r: &Report) {
     create_view(&s).create();
     let kind = s.app.last_work.borrow().kind;
     r.check(kind == JobKind::Snapshot && finished(&s).starts_with("Furled in"), "the first version is made");
-    r.check(job_view(&s).unwrap().summary().contains(" became "), "and told like any new archive");
+    r.check(job_view(&s).unwrap().summary().contains(" before compression, "), "and told like any new archive");
     let new = temp.join("quick clean new.furl");
     let sources = s.app.settings.borrow().sources_of(&new).map(<[_]>::to_vec);
     r.check(sources == Some(vec![native!("D:\\x\\Harbour").into()]), "what went in is remembered for the next one");
@@ -1798,7 +1909,7 @@ fn other_archives(r: &Report) {
 
     // Only to be read
     open(&s, native!("D:\\Backups\\Harbour.rar"));
-    let why = "RAR 5 archives can only be read";
+    let why = "RAR 5 archives are read-only";
     r.check(
         facts().starts_with("RAR 5: 2,615 files, ")
             && !enabled(&s, "add")
@@ -1888,7 +1999,7 @@ fn other_archives(r: &Report) {
     );
     open(&s, native!("D:\\Backups\\links.tar.gz"));
     r.check(
-        tooltip("add") == "This TAR.GZ archive can only be read" && !enabled(&s, "add"),
+        tooltip("add") == "This TAR.GZ archive is read-only" && !enabled(&s, "add"),
         "a single archive that cannot be changed does not speak for its kind",
     );
     open(&s, native!("D:\\Backups\\empty.rar"));
@@ -1909,15 +2020,15 @@ fn other_archives(r: &Report) {
         verdict(native!("D:\\Backups\\quick.rar")).starts_with("No problems found. 2,615 files checked in "),
         "an archive with checksums is checked",
     );
-    let warning = "This archive has no checksums, so damage inside a file would not show.";
+    let warning = "This archive has no checksums. Furl can't verify file contents.";
     r.check(
-        verdict(native!("D:\\Backups\\quick.tar")).starts_with("Everything could be read. 2,615 files read in ")
+        verdict(native!("D:\\Backups\\quick.tar")).starts_with("Furl could read all the files. 2,615 files read in ")
             && verdict(native!("D:\\Backups\\quick.iso")).ends_with(warning),
         "one without is read, and that is what it says",
     );
     r.check(
         verdict(native!("D:\\Backups\\quick damaged.zip"))
-            == "This archive is damaged. 2,614 files in order. 1 file is damaged.",
+            == "This archive is damaged. Successfully checked: 2,614 files. 1 file is damaged.",
         "a damaged one is called that, with what is left and what is not",
     );
     let foreign = verdict(native!("D:\\Backups\\quick foreign.7z"));
@@ -1925,6 +2036,20 @@ fn other_archives(r: &Report) {
         foreign.starts_with("This archive could not be tested. ") && foreign.ends_with(" files could not be tested."),
         "one that is packed in a way that Furl does not know is neither damaged nor in order",
     );
+    r.check(
+        verdict(native!("D:\\Backups\\quick mixed.zip"))
+            == "Some files could not be tested. Successfully checked: 2,614 files. 1 file could not be tested."
+            && verdict(native!("D:\\Backups\\quick damaged mixed.zip"))
+                == "This archive is damaged. Successfully checked: 2,613 files. 1 file is damaged.",
+        "a file with another password is not called damaged, and does not count as such",
+    );
+    let one = verdict(native!("D:\\Backups\\quick foreign mixed.zip"));
+    r.check(
+        one.starts_with("Some files could not be tested. Successfully checked: 1 file. 2,614 files "),
+        format!("if a single file could be tested, that is some of them: {one}"),
+    );
+    let failing = verdict(native!("D:\\Backups\\quick damaged failing.zip"));
+    r.check(failing.contains(DISK_FAILS), "and that the disk is to blame");
 
     // Extracting from a damaged one: there is something, but it may not be everything.
     let unfurl = |path: &str| {
@@ -1940,10 +2065,26 @@ fn other_archives(r: &Report) {
     let torn = unfurl(native!("D:\\Backups\\quick clean torn.zip"));
     r.check(
         torn.headline() == "Not everything was extracted"
-            && torn.label().ends_with("What could be read is in Harbour, but something may be missing.")
+            && torn.label().ends_with("in Harbour. Some files may be missing or damaged.")
             && s.find("show").is_some()
             && s.find("done").is_some(),
         "what came out of a damaged archive can be looked at, with a warning",
+    );
+    s.click("done");
+    s.advance(0.3);
+    let kept = unfurl(native!("D:\\Backups\\quick clean torn kept.zip"));
+    r.check(
+        kept.headline() == "Not everything was extracted" && kept.label().ends_with(OLDER_ONES_STAY),
+        "nobody takes older files for what has come out of it",
+    );
+    s.click("done");
+    s.advance(0.3);
+    let hopeless = unfurl(native!("D:\\Backups\\quick clean torn hopeless.zip"));
+    r.check(
+        hopeless.headline() == "Not everything was extracted"
+            && hopeless.label().ends_with(NOTHING_RECOVERED)
+            && s.find("show").is_none(),
+        "if nothing has come out of it, nobody is sent to look for that",
     );
     s.click("done");
     s.advance(0.3);
@@ -1958,12 +2099,35 @@ fn other_archives(r: &Report) {
     );
     s.click("done");
     s.advance(0.3);
+    let failing = unfurl(native!("D:\\Backups\\quick clean damaged failing.furl"));
+    r.check(
+        failing.headline() == "Not everything was extracted" && failing.label().contains(DISK_FAILS),
+        "if the disk is to blame, people hear what to do now",
+    );
+    s.click("done");
+    s.advance(0.3);
+    let forgetful = unfurl(native!("D:\\Backups\\quick clean forgetful.furl"));
+    r.check(
+        forgetful.headline().starts_with("Unfurled in ") && forgetful.label().contains(MEMORY_FAILS),
+        "if the memory seems to be faulty, all files are there, and people hear how to test it",
+    );
+    s.click("done");
+    s.advance(0.3);
     let sound = unfurl(native!("D:\\Backups\\quick clean.zip"));
     r.check(
         sound.headline().starts_with("Unfurled in ")
             && sound.label().starts_with("Done in ")
             && sound.outcome().ends_with(", extracted to Harbour"),
         "a sound one is unfurled, and the line under it explains that",
+    );
+    s.click("done");
+    s.advance(0.3);
+    let again = unfurl(native!("D:\\Backups\\quick clean again.furl"));
+    r.check(
+        again.headline().starts_with("Unfurled in ")
+            && again.outcome().contains(", extracted to Harbour.\n")
+            && again.outcome().ends_with(" of them were there already"),
+        format!("and how many of its files were there already: {}", again.outcome()),
     );
     s.click("done");
     s.advance(0.3);
@@ -1993,18 +2157,18 @@ fn other_archives(r: &Report) {
         }
         good
     };
-    let of_furl = ["Format: Furl, version 1, ", "Level: Balanced", "Created: ", "Duplicates: ", "How it was packed"];
+    let of_furl = ["Format: Furl, version 1, ", "Level: Balanced", "Created: ", "Duplicates: ", "Compression methods"];
     r.check(
         info_has(native!("D:\\Backups\\Harbour.furl"), &of_furl, &[])
             && info_has(
                 native!("D:\\Backups\\Harbour.rar"),
-                &["Format: RAR 5, can only be read"],
-                &["Level: ", "Created: ", "Duplicates: ", "version", "How it was packed"],
+                &["Format: RAR 5 (read-only)"],
+                &["Level: ", "Created: ", "Duplicates: ", "version", "Compression methods"],
             )
             && info_has(
                 native!("D:\\Backups\\Harbour.zip"),
-                &["Format: ZIP", "Comment: ", "How it was packed"],
-                &["can only be read", "Level: "],
+                &["Format: ZIP", "Comment: ", "Compression methods"],
+                &["read-only", "Level: "],
             ),
         "the info dialog leaves out what an archive does not have",
     );
@@ -2014,7 +2178,7 @@ fn other_archives(r: &Report) {
     let dialog = top(&s).unwrap();
     r.check(
         dialog.label() == "strange.rar could not be opened"
-            && dialog.value() == "This archive uses a method that Furl does not support.",
+            && dialog.value() == "Furl doesn't support this archive's compression method.",
         "something that nobody can read is explained",
     );
     s.key(key::ESCAPE);
@@ -2091,7 +2255,7 @@ fn alike(r: &Report) {
     };
     let (text, asked) = delete(0);
     r.check(
-        text.contains(if ONE { "That is 2 files" } else { "That is 1 file," }) && asked == ["Docs/"],
+        text.contains(if ONE { "2 files (" } else { "1 file (" }) && asked == ["Docs/"],
         format!("who deletes that folder is told about all of its files: \"{text}\", {asked:?}"),
     );
     if !ONE {
@@ -2324,13 +2488,22 @@ fn languages(r: &Report) {
     r.check(button("open") == "Open archive", "and back again");
 }
 
-/// Buttons and menus have room for their words, in the narrowest window, at every scale and in both looks.
 /// The folder ends as the system writes it.
 const INTO_NEW: &str =
     if cfg!(windows) { "Unfurl 16 selected to \"quick clean\\\"" } else { "Unfurl 16 selected to \"quick clean/\"" };
 
+/// Buttons and menus have room for their words, in the narrowest window, at every scale and in both looks.
 fn labels(r: &Report) {
     r.section("Labels");
+    let s = Stage::new(Setup::default()).unwrap();
+    let signs =
+        include_str!("../gfx/icons.rs").split("Icon(0x").skip(1).map(|rest| u16::from_str_radix(&rest[..4], 16));
+    let boxes = signs.map(|code| Icon(code.unwrap())).filter(|&icon| !s.text.has_icon(icon));
+    let boxes: Vec<String> = boxes.map(|icon| format!("{:X}", icon.0)).collect();
+    if !boxes.is_empty() {
+        r.note(format!("empty boxes: {boxes:?}"));
+    }
+    r.check(boxes.is_empty(), "the icon font has all signs");
     // What has to end in an ellipsis in the normal look: long names.
     let long = RefCell::new(BTreeSet::new());
     let looks = [1.0, 1.25, 1.5, 1.75, 2.0].map(|scale| (scale, false)).into_iter().chain([(1.0, true), (1.5, true)]);
@@ -2517,7 +2690,8 @@ fn explorer_switches(r: &Report) {
                 && !is_on(&s, "explorer-others")
                 && !is_on(&s, "explorer-menu")
                 && !is_on(&s, "explorer-open")
-                && others.tooltip() == "Turn on one of the two above first",
+                && others.tooltip()
+                    == "Turn on “Open .furl files with Furl” or “Show Furl in the right-click menu” first",
             "all are off, and the third one waits for one of the first two",
         );
         s.click("explorer-menu");
@@ -2577,7 +2751,7 @@ fn explorer_switches(r: &Report) {
         let s = stage();
         s.host.shared_registry.set(true);
         on_registry(&s);
-        let tip = "For everybody who uses this PC. Windows asks for permission.";
+        let tip = "This affects everyone who uses this PC. Windows will ask for permission.";
         r.check(s.find("explorer-open").unwrap().tooltip() == tip, "an installed copy says for whom that is");
         s.focus("default-apps");
         s.key(key::ENTER);
@@ -2592,7 +2766,7 @@ fn explorer_switches(r: &Report) {
 fn updates(r: &Report) {
     r.section("Updates");
     let line = |s: &Stage| s.find("update-progress").unwrap().label();
-    let offer = "Windows asks for permission. Then Furl closes for a moment and opens again.";
+    let offer = "Windows will ask for permission. Furl will restart after the update.";
     let version = PretendUpdates::news().latest;
     let checks = |s: &Stage| s.updates.checks.get();
     let tell = |s: &Stage, stage: Step, progress: f64, message: &str| {
@@ -2803,7 +2977,8 @@ fn updates(r: &Report) {
         let state = || s.find("update-state").unwrap().label();
         let mut doubtful = PretendUpdates::news();
         doubtful.stage = Step::Failed;
-        doubtful.message = format!("Furl {version} is there, but its signature is not right. Do not install it.");
+        doubtful.message =
+            format!("Furl couldn't verify the signature for version {version}. Do not install this update.");
         s.app.show_home();
         s.app.show_settings();
         s.advance(0.4);
@@ -2850,7 +3025,7 @@ fn updates(r: &Report) {
         s.updates.tell(PretendUpdates::news());
         s.advance(0.2);
         click(&s, "update");
-        let told = line(&s).starts_with("This copy was not put here by the installer");
+        let told = line(&s).starts_with("This copy of Furl can't update automatically");
         let offered = text_of(&s, "update-now") == "Open download page";
         click(&s, "update-now");
         r.check(
@@ -2878,7 +3053,7 @@ fn updates(r: &Report) {
         let busy = s.host.busy.get();
         click(&s, "update");
         let button = s.find("update-now").unwrap();
-        let wait = "Wait until Furl has finished what it is doing.";
+        let wait = "Wait for Furl to finish the current task.";
         let off = !button.enabled() && button.tooltip() == wait && line(&s) == wait;
         click(&s, "update-now");
         r.check(

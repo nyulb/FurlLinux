@@ -62,7 +62,7 @@ well. Nothing unwinds across the interface. Whatever can fail behind it returns 
   somebody has a `keep_some_free()` an eighth of the threads does nothing but what is urgent.
 - Nothing big in a plain `thread_local!`: the system destroys those of all threads one after the other.
 - Whatever changes the address space (mapping and unmapping files, big allocations, vectors that grow by megabytes) stops all other threads that need a fresh page. Do it
-  once and early, never per block. The trace shows it as stages that are "running" much less than 90 % of their time.
+  once and early, never per block. The trace shows it as stages that are "running" much less than 90% of their time.
 
 **Systems**
 - What Windows and Linux do differently stands in `base/system` (memory, threads, processors, failing disks, ciphers, libraries, old character sets) and `archive/io`

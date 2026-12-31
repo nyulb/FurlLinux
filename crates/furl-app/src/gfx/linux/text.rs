@@ -361,6 +361,13 @@ impl TextEngine {
             fonts.stamp(key, x, y, text.heavier * g.font_size * scale, &curve, ink, state);
         }
     }
+    /// Whether there is more to see than an empty box.
+    #[cfg(feature = "dev")]
+    pub fn has_icon(&self, icon: Icon) -> bool {
+        let Some((id, _)) = self.icons.filter(|_| icon.is_some()) else { return true };
+        let font = self.fonts.borrow_mut().system.get_font(id, Weight::NORMAL);
+        font.is_none_or(|font| font.as_swash().charmap().map(u32::from(icon.0)) != 0)
+    }
     /// `at`: the top left corner of its box, in pixels, like `size`.
     pub(super) fn draw_icon(&self, icon: Icon, at: (f32, f32), size: f32, c: Color, ink: Ink, state: &mut State) {
         let Some((id, ascent)) = self.icons.filter(|_| icon.is_some()) else { return };

@@ -1,4 +1,5 @@
 //! Made-up contents of all kinds.
+use furl_engine::base::hash::hash_bytes;
 use furl_engine::codec::columns::{self, Field, Layout, MOST_RECORD, Unit, Way};
 use furl_engine::codec::samples::{self, Shape};
 
@@ -41,14 +42,14 @@ pub struct Content {
     /// This one, and some of Windows if they are there: also for 32 bits.
     programs: Vec<Vec<u8>>,
 }
-/// The largest part of a program that is there to be run: of one for Windows, or for Linux with 64 bits.
+/// The largest part of a program that is there to be run: of one for Windows, or for Linux with 64 bits. There it is a section, as some linkers put tables and constants into one segment with it.
 fn code_in(program: &[u8]) -> &[u8] {
     let number = |at: usize, n: usize| program[at..at + n].iter().rev().fold(0, |x, b| x << 8 | *b as usize);
     let part = |head: usize, at: usize, size: usize, n: usize| (number(head + size, n), number(head + at, n));
     let (size, at) = if program.starts_with(b"\x7fELF") {
-        let heads = (0..number(56, 2)).map(|i| number(32, 8) + i * number(54, 2));
-        let runs = heads.filter(|h| number(*h, 4) == 1 && number(h + 4, 4) & 1 != 0);
-        runs.map(|h| part(h, 8, 32, 8)).max()
+        let heads = (0..number(60, 2)).map(|i| number(40, 8) + i * number(58, 2));
+        let runs = heads.filter(|h| number(h + 4, 4) == 1 && number(h + 8, 8) & 4 != 0);
+        runs.map(|h| part(h, 24, 32, 8)).max()
     } else {
         let head = number(60, 4);
         let heads = (0..number(head + 6, 2)).map(|i| head + 24 + number(head + 20, 2) + 40 * i);
@@ -528,4 +529,68 @@ fn head_of_sound(of: usize, size: u32) -> Vec<u8> {
     let format = [tag, 2, 0xac44, 0, 0, 0, 2 * bytes, 8 * bytes].map(u16::to_le_bytes).concat();
     let fmt = [&b"WAVEfmt "[..], &16u32.to_le_bytes(), &format].concat();
     [b"RIFF", &(size + 36).to_le_bytes()[..], &fmt, b"data", &size.to_le_bytes()].concat()
+}
+
+/// Two contents that differ although their sizes and checksums are the same: the checksum does not see the order of what lies within 2 KB, see `hash_leaf()`.
+pub struct Lookalikes {
+    pub name: &'static str,
+    pub first: Vec<u8>,
+    pub second: Vec<u8>,
+}
+/// Lets two numbers of 8 bytes change places so that the checksum does not show it. False if there are none that would do.
+pub fn swap_unseen(data: &mut [u8], rng: &mut Rng) -> bool {
+    let before = hash_bytes(data);
+    for _ in 0..if data.len() < 256 { 0 } else { 20 } {
+        let a = rng.below(data.len() / 8) * 8;
+        let b = a / 2048 * 2048 + 128 * rng.below(16) + a % 128;
+        // what lies behind the last 128 bytes of a megabyte is not added up
+        let (leaf, size) = (a >> 20 << 20, data.len());
+        let end = leaf + (size - leaf).min(1 << 20) / 128 * 128;
+        if end - leaf >= 256 && a.max(b) + 8 <= end && data[a..a + 8] != data[b..b + 8] {
+            (0..8).for_each(|i| data.swap(a + i, b + i));
+            assert_eq!(hash_bytes(data), before, "{a} and {b} of {size}");
+            return true;
+        }
+    }
+    false
+}
+/// A checksum that sees all of this needs others here, and then whoever has relied on it can do so.
+pub fn lookalikes(c: &mut Content) -> Vec<Lookalikes> {
+    // lines of 128 bytes, as many programs write them
+    let mut table = |lines: usize| -> Vec<Vec<u8>> {
+        let line =
+            |i: usize| format!("{i:08} {:<106} {:010}\r\n", format!("entry {}", c.rng.below(1 << 20)), i * i % 9973);
+        (0..lines).map(line).map(String::into_bytes).collect()
+    };
+    let (large, small) = (table(24_000), table(4));
+    let sorted_anew: Vec<Vec<u8>> = large.chunks(16).flat_map(|x| x.iter().rev().cloned()).collect();
+    let (mut at_the_end, mut two) = (large.clone(), small.clone());
+    at_the_end.swap(23_998, 23_999);
+    two.swap(0, 1);
+    let noise = c.make(Kind::Random, 300_000);
+    let mut numbers = noise.clone();
+    // two of them, of 8 bytes, that stand in the same column of 128
+    (0..8).for_each(|i| numbers.swap(102_440 + i, 102_440 + 3 * 128 + i));
+    // how many there are of 64 things: one of these becomes one of those
+    let counts = |changed: [u64; 2]| -> Vec<u8> {
+        let count = |i: u64| match i {
+            5 => changed[0],
+            21 => changed[1],
+            _ => i * i % 90,
+        };
+        (0..64).flat_map(|i| count(i).to_le_bytes()).collect()
+    };
+    let all = [
+        ("counts.sav", counts([3, 4]), counts([2, 5])),
+        ("sorted anew.dat", large.concat(), sorted_anew.concat()),
+        ("two lines at the end.dat", large.concat(), at_the_end.concat()),
+        ("four lines.txt", small.concat(), two.concat()),
+        ("numbers.bin", noise, numbers),
+    ];
+    let all = all.map(|(name, first, second)| Lookalikes { name, first, second });
+    for x in &all {
+        assert!(x.first != x.second && x.first.len() == x.second.len(), "{}", x.name);
+        assert_eq!(hash_bytes(&x.first), hash_bytes(&x.second), "{}", x.name);
+    }
+    all.into()
 }

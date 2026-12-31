@@ -69,6 +69,14 @@ fn one_file(size: usize) -> Model {
     let index = Index { groups: vec![g], items: vec![file_item("file", 0, &content)], ..Default::default() };
     Model { index, payloads: vec![payloads], ..Default::default() }
 }
+/// A block of mixed text with nothing in it, for a file that has something.
+fn mixed_nothing() -> Attack {
+    let mut m = one_file(1000);
+    m.index.groups[0].blocks = vec![block_of(Codec::Mixed, Lane::Text, vec![piece(0, 1000, 0, WORDS)])];
+    // that many bytes are packed, and this is all of them
+    m.payloads = vec![vec![vec![0]]];
+    attack(m, REFUSED)
+}
 /// An LZ block that holds one byte many times over, as few sequences or as many as there can be.
 fn long_run(n: usize, in_steps: bool) -> Bytes {
     let end = Sequence { literals: 0, length: 0, distance: 0 };
@@ -487,6 +495,102 @@ fn a_line_for_every_byte() -> Attack {
     m.index.items = vec![file_item("streams", 0, &again), file_item("more", files, &pattern(100))];
     attack(m, REFUSED)
 }
+/// A stream of a byte, and behind it 2^26 blocks with nothing in them. Its notes are two bytes again and again, so the archive has a few hundred bytes. All of it is right.
+fn countless_blocks() -> Attack {
+    const TIMES: u32 = 26;
+    let many = 1usize << TIMES;
+    // a usual packer, all of the stream; a block with a byte as it is, the empty ones, and nothing that was not foretold
+    let mut first = ByteWriter::new();
+    first.bytes(&[1, 8]);
+    first.number(many as u64 + 2);
+    first.bytes(&[0, 1]);
+    let (first, pair, last) = (first.into_data(), [1, 0], [1 | 4, 0, 0]);
+    // each of them has three bits that say what it is, and seven for its end
+    let four = |of_last: u64| (0..4).map(|k| (2 | u64::from(k == 3) * of_last) << (10 * k)).sum::<u64>().to_le_bytes();
+    let mut stream = vec![0, 1, 0, 0xfe, 0xff, b'x'];
+    stream.extend(std::iter::repeat_n(&four(0)[..5], many / 4).flatten());
+    stream.extend(&3u16.to_le_bytes());
+    let mut m = one_file(100);
+    let g = &mut m.index.groups[0];
+    let size = stream.len() as u64;
+    let begin = size + 100;
+    let pairs = begin + 1 + first.len() as u64;
+    let notes_size = (first.len() + 2 * many + last.len()) as u64;
+    (g.raw_size, g.opened) = (begin, 1 + notes_size);
+    g.remakes = vec![Remake { size, from: begin, content: 1, notes: begin + 1, notes_size, ..Default::default() }];
+    g.repeats = (0..TIMES).map(|k| Repeat { to: pairs + (2 << k), from: pairs as i64, size: 2 << k }).collect();
+    let own = [&pattern(100), &b"x"[..], &first, &pair, &last].concat();
+    let n = own.len() as u32;
+    g.blocks[0].pieces = vec![piece(0, n, n, 0)];
+    m.payloads[0][0] = own;
+    m.index.items = vec![file_item("stream", 0, &stream), file_item("more", size, &pattern(100))];
+    attack(m, GOOD)
+}
+/// Letters in which so many streams have been opened as there is room for in the notes, all of them with nothing in them.
+fn countless_streams() -> Attack {
+    const MANY: u64 = 40_000_000;
+    let mut m = one_file(100);
+    let g = &mut m.index.groups[0];
+    let (size, begin) = (1000, 1100);
+    // base64 in a single line, and then nothing but zeros
+    let mut first = ByteWriter::new();
+    first.bytes(&[254, 0, 0]);
+    first.number(MANY);
+    let first = first.into_data();
+    let notes_size = first.len() as u64 + 6 * MANY;
+    (g.raw_size, g.opened) = (begin, 1 + notes_size);
+    g.remakes = vec![Remake { size, from: begin, content: 1, notes: begin + 1, notes_size, ..Default::default() }];
+    let zeros = begin + 1 + first.len() as u64;
+    let mut done = 1000;
+    while done < 6 * MANY {
+        let more = done.min(6 * MANY - done);
+        g.repeats.push(Repeat { to: zeros + done, from: zeros as i64, size: more });
+        done += more;
+    }
+    let own = [&pattern(100), &b"x"[..], &first, &[0; 1000]].concat();
+    let n = own.len() as u32;
+    g.blocks[0].pieces = vec![piece(0, n, n, 0)];
+    m.payloads[0][0] = own;
+    m.index.items = vec![file_item("letters", 0, &[b'A'; 1000]), file_item("more", size, &pattern(100))];
+    attack(m, REFUSED)
+}
+/// Notes can repeat themselves for hundreds of megabytes and take hardly any room in an archive. Whatever they claim, nobody makes a list that takes more than they do.
+fn claims(_: &Desk, _: &mut Rng) {
+    const MANY: usize = 1 << 22;
+    let plays = |notes: &[u8], to: &mut [u8]| {
+        faults::LARGE.allow(MANY / 2);
+        let r = attempt_to(|| Ok(replay::play(notes, b"x", 0, to)));
+        faults::LARGE.allow(usize::MAX);
+        r
+    };
+    // streams within base64, each of six zeros, and then a single one with a slice for every zero: neither can be right
+    for (what, first, claim) in
+        [("streams", &[254, 0, 0][..], MANY / 6), ("slices", &[254, 0, 0, 1, 0, 100, 1, 0, 1], MANY)]
+    {
+        let mut notes = ByteWriter::new();
+        notes.bytes(first);
+        notes.number(claim as u64);
+        notes.bytes(&vec![0; MANY]);
+        let r = plays(notes.data(), &mut [0; 1000]);
+        check(matches!(r, Ok(false)), format!("many {what} within letters: {r:?}"));
+    }
+    // a byte as it is, and as many blocks with nothing in them as there are pairs of bytes: that is right
+    let count = MANY / 2;
+    let mut notes = ByteWriter::new();
+    notes.bytes(&[1, 8]);
+    notes.number(count as u64 + 2);
+    notes.bytes(&[0, 1]);
+    notes.bytes(&[1, 0].repeat(count));
+    notes.bytes(&[1 | 4, 0, 0]);
+    let mut packed = vec![0; 6 + (10 * (count + 1)).div_ceil(8)];
+    let r = plays(notes.data(), &mut packed);
+    check(matches!(r, Ok(true)), format!("many blocks with nothing in them: {r:?}"));
+    // three bits say what a block is, and seven that it ends
+    let (four, last) = ((0..4).map(|k| 2u64 << (10 * k)).sum::<u64>().to_le_bytes(), 3u16.to_le_bytes());
+    let good =
+        packed[..6] == [0, 1, 0, 0xfe, 0xff, b'x'] && packed[6..].chunks(5).rev().skip(1).all(|x| *x == four[..5]);
+    check(good && packed.ends_with(&last), "many blocks with nothing in them become something else");
+}
 fn petabyte() -> Attack {
     let mut m = one_file(1000);
     m.index.groups.push(Group { start: 1 << 50, ..Default::default() });
@@ -657,6 +761,45 @@ fn small_groups(desk: &Desk, _: &mut Rng) {
         m.payloads.push(vec![content]);
     }
     only_test(desk, m);
+}
+/// Some files have had other checksums from the start, as if the memory of the PC that has packed them was not good. The archive is as it was made then, and that is what people hear, not that it is damaged or that their own PC may be
+/// faulty.
+fn wrong_from_the_start(desk: &Desk, rng: &mut Rng) {
+    let (mut m, mut start, mut wrong) = (Model::default(), 0, Vec::new());
+    for i in 0..20 {
+        let content = pattern(1000 + 100 * i);
+        let size = content.len() as u64;
+        let blocks = vec![block_of(Codec::Stored, Lane::Stored, vec![piece(0, size as u32, size as u32, 0)])];
+        m.index.groups.push(Group { start, held: start, raw_size: size, blocks, ..Default::default() });
+        let mut item = file_item(format!("{i:02}"), start, &content);
+        if rng.one_in(4) {
+            item.checksum ^= 1 << rng.below(64);
+            wrong.push(item.path.clone());
+        }
+        m.index.items.push(item);
+        m.payloads.push(vec![content]);
+        start += size;
+    }
+    save_file(&desk.archive, &write(&mut m, &mut honestly));
+    begin_case();
+    let to = desk.out.join("wrong");
+    let a = open_with(&desk.archive, "").unwrap_or_else(|e| panic!("{}", full(&e)));
+    let ways: [(&str, &dyn Fn() -> Result<Stats>); 2] =
+        [("test", &|| a.test(NO_PROGRESS, &StopToken::new())), ("extract", &|| a.extract_all(&to))];
+    for (way, look) in ways {
+        let Ok(r) = look() else {
+            check(false, format!("{way} fails"));
+            continue;
+        };
+        let mut names: Vec<String> =
+            r.skipped.iter().map(|x| x.path.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+        names.sort();
+        check(names == wrong, format!("{way}: {names:?} were named, not {wrong:?}"));
+        let is_said = r.skipped.iter().all(|x| x.reason.detail.contains("already damaged when the archive was made"));
+        check(is_said && !r.memory_fails, format!("{way}: {:?}, {}", r.skipped, r.memory_fails));
+    }
+    check(!wrong.is_empty(), "nothing was wrong");
+    end_case();
 }
 
 // ---- names and places
@@ -1142,6 +1285,7 @@ fn busy_files(desk: &Desk, rng: &mut Rng) {
 /// large files, 2: as for large files with much text, 3: as for a large folder, if there are several groups.
 fn choose_way(number: usize) {
     PATIENCE.file.store(if number % 4 != 0 { 0 } else { 48 << 10 }, Relaxed);
+    PATIENCE.few.store(if number % 4 != 0 { 0 } else { 8 << 20 }, Relaxed);
     PATIENCE.text.store(if number % 4 == 2 { 0 } else { 64 << 20 }, Relaxed);
     PATIENCE.folder.store([2 << 20, 0, 0, u64::MAX][number % 4], Relaxed);
     PATIENCE.random.store(if number % 4 == 3 { 101 } else { 15 }, Relaxed);
@@ -1415,8 +1559,17 @@ fn no_memory(desk: &Desk, rng: &mut Rng) {
         clear(&desk.out);
         judged(r)
     });
-    // Nor is a disk that is away for a moment.
-    let test = || judged(opened.test(NO_PROGRESS, &StopToken::new()));
+    // Nor is a disk that is away for a moment, unless people hear that it is the disk. An open archive remembers what was refused, so it is opened anew each time.
+    let test = || {
+        let opened = match open_with(&damaged, "") {
+            Ok(a) => a,
+            Err(e) => return Some(e.code),
+        };
+        let r = opened.test(NO_PROGRESS, &StopToken::new());
+        let is_told = r.as_ref().is_ok_and(|r| r.disk_fails);
+        let has_all = lost(&r).is_some_and(|names| right.iter().all(|x| names.contains(x)));
+        if is_told && has_all { None } else { judged(r) }
+    };
     faults::begin(READ, Fault::None);
     test();
     let calls = faults::end().calls;
@@ -1675,7 +1828,13 @@ fn failing_system(desk: &Desk, rng: &mut Rng, archive: &str, alone: bool) {
         let unpack = || noted(a.extract(&[], &desk.out, &x, NO_PROGRESS, &StopToken::new()));
         let fine = || true;
         attempt("open", 20, 0, &|| code(&open_with(&made, "")), &fine);
-        attempt("test", 60, 0, &|| code(&a.check()), &fine);
+        // a disk that fails is no damage, as long as people hear that it is the disk
+        let test = || match a.test(NO_PROGRESS, &StopToken::new()) {
+            Ok(r) if r.disk_fails => Some(Errc::Io),
+            Ok(r) => r.skipped.first().map(|x| x.reason.code),
+            Err(e) => Some(e.code),
+        };
+        attempt("test", 60, 0, &test, &fine);
         attempt("extract", 60, 0, &unpack, &extracted);
         attempt("extract", 100, WRITE, &unpack, &extracted);
     }
@@ -1840,7 +1999,8 @@ use How::{Archive as A, ByHand as H};
 /// The slow ones are not for the quick run.
 const SLOW: bool = true;
 #[rustfmt::skip]
-const ATTACKS: [(&str, How, bool); 102] = [
+const ATTACKS: [(&str, How, bool); 107] = [
+    ("mixed text of nothing", A(mixed_nothing), false),
     ("an index of no bytes", A(no_index), false),
     ("an index of two empty halves", A(empty_halves), false),
     ("a dictionary of no bytes", A(no_dictionary), false),
@@ -1867,6 +2027,9 @@ const ATTACKS: [(&str, How, bool); 102] = [
     ("long paths", A(long_paths), SLOW),
     ("swollen text", A(|| swollen(Codec::Sorted, 150)), false),
     ("swollen programs", A(|| swollen(Codec::Lz, 1500)), false),
+    ("countless blocks with nothing in them", A(countless_blocks), SLOW),
+    ("countless streams in letters", A(countless_streams), false),
+    ("notes that claim very much", H(claims), false),
     ("a file of a petabyte", A(petabyte), false),
     ("a group of four gigabytes", A(four_gigabytes), false),
     ("countless sequences", A(countless_sequences), SLOW),
@@ -1943,6 +2106,7 @@ const ATTACKS: [(&str, How, bool); 102] = [
     ("failures over older files, with a TAR archive", H(|d, r| crate::older::failing(d, r, "made.tar.gz", "")), false),
     ("a system that does things by halves", H(crate::older::by_halves), false),
     ("one job after the other, many of which fail", H(crate::older::again_and_again), false),
+    ("wrong from the start", H(wrong_from_the_start), false),
 ];
 
 pub fn run() {

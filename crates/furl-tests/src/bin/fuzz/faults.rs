@@ -1,7 +1,7 @@
 //! A system that fails. The calls of this program into the system are led through functions that fail on demand (`system`), as with a bad disk, a
 //! lost connection or too little memory, and single pages of mapped files cannot be read or written.
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use furl_engine::base::{heap, memory};
 
@@ -215,10 +215,16 @@ pub struct Requests {
     count: AtomicI64,
     refused: AtomicI64,
     forever: AtomicBool,
+    /// In bytes. Larger ones are refused as well.
+    most: AtomicUsize,
 }
 impl Requests {
     const fn new() -> Self {
-        Self { count: AtomicI64::new(0), refused: AtomicI64::new(-1), forever: AtomicBool::new(false) }
+        let (count, refused) = (AtomicI64::new(0), AtomicI64::new(-1));
+        Self { count, refused, forever: AtomicBool::new(false), most: AtomicUsize::new(usize::MAX) }
+    }
+    pub fn allow(&self, most: usize) {
+        self.most.store(most, Relaxed);
     }
     pub fn begin(&self, refused: Option<i64>, forever: bool) {
         self.refused.store(-1, Relaxed);
@@ -229,20 +235,20 @@ impl Requests {
     pub fn count(&self) -> i64 {
         self.count.load(Relaxed)
     }
-    fn next(&self) -> bool {
+    fn next(&self, bytes: usize) -> bool {
         let (n, at) = (self.count.fetch_add(1, Relaxed), self.refused.load(Relaxed));
-        n == at || (at >= 0 && n > at && self.forever.load(Relaxed))
+        bytes > self.most.load(Relaxed) || n == at || (at >= 0 && n > at && self.forever.load(Relaxed))
     }
 }
 /// For blocks, and lists that can become large: whoever asks has to deal with a refusal.
 pub static LARGE: Requests = Requests::new();
 /// For all the little things.
 pub static LITTLE: Requests = Requests::new();
-fn refuse(_bytes: usize) -> bool {
-    LARGE.next()
+fn refuse(bytes: usize) -> bool {
+    LARGE.next(bytes)
 }
-fn refuse_in_heap(_bytes: usize, prepared: bool) -> bool {
-    if prepared { LARGE.next() } else { LITTLE.next() }
+fn refuse_in_heap(bytes: usize, prepared: bool) -> bool {
+    if prepared { LARGE.next(bytes) } else { LITTLE.next(bytes) }
 }
 
 /// Before the engine asks for functions by name.

@@ -381,6 +381,8 @@ struct Parts {
     /// What stands on the sheets: a list for every version, and fingerprints.
     lists: Vec<Vec<u8>>,
     prints: Vec<u8>,
+    /// Whether these do not say any more what is where.
+    prints_lie: bool,
 }
 impl Parts {
     fn of(file: &Path) -> Self {
@@ -389,7 +391,7 @@ impl Parts {
         let lists = sheets.iter().map(|s| c.read_sheet(s).unwrap_or_else(|_| panic!("a good sheet"))).collect();
         let prints = write_prints(&Prints::load(&c).unwrap_or_else(|_| panic!("good fingerprints")).all);
         let book = *c.book.take().unwrap();
-        Self { book, index: std::mem::take(&mut c.index), lists, prints }
+        Self { book, index: std::mem::take(&mut c.index), lists, prints, prints_lie: false }
     }
     /// All sheets once more behind everything, whatever stands on them, and a page that knows of them. Some more of that is wrong if it may.
     fn put_together(&mut self, file: &mut Vec<u8>, lies: bool, rng: &mut Rng) {
@@ -435,9 +437,9 @@ impl Parts {
             note(format!("number {which} of a sheet is {x}"));
         }
         if sometimes(rng) {
-            let which = rng.below(5);
+            let which = rng.below(6);
             let l = &mut *ledger;
-            let all = [&mut l.stream, &mut l.held, &mut l.next_version, &mut l.next_serial, &mut l.end];
+            let all = [&mut l.stream, &mut l.held, &mut l.next_version, &mut l.next_serial, &mut l.end, &mut l.count];
             let x = all.into_iter().nth(which).unwrap();
             *x = odd_number(*x, rng);
             note(format!("number {which} of the page is {x}"));
@@ -481,6 +483,7 @@ impl Parts {
             1 => {
                 note("fingerprints");
                 spoil_bytes(&mut self.prints, rng);
+                self.prints_lie = true;
             }
             2 if count != 0 => {
                 let g = &mut self.index.groups[g];
@@ -566,12 +569,12 @@ pub fn run(seconds: f64) {
         memory::trim();
         let expected = Expected { good: honest, ..Default::default() };
         desk.try_everything(&file, "", rng, expected);
-        use_versions(&desk, &file, &diary, rng, honest);
+        use_versions(&desk, &file, &diary, rng, honest, parts.prints_lie);
     });
     print_tally();
 }
-/// Looks into every version, adds one and takes some out.
-fn use_versions(desk: &Desk, file: &[u8], diary: &Diary, rng: &mut Rng, good: bool) {
+/// Looks into every version, adds one and takes some out. `prints_lie`: what is copied from older versions comes from the wrong places.
+fn use_versions(desk: &Desk, file: &[u8], diary: &Diary, rng: &mut Rng, good: bool, prints_lie: bool) {
     fs::write(&desk.archive, file).unwrap();
     begin_case();
     let (numbers, refused): (Vec<u32>, _) = match open_with(&desk.archive, "") {
@@ -595,8 +598,13 @@ fn use_versions(desk: &Desk, file: &[u8], diary: &Diary, rng: &mut Rng, good: bo
     if rng.one_in(2) {
         note("another version");
         let r = diary.snapshot();
-        // what nobody can open, nobody can add to either, for the same reason
-        if r.is_ok() || r.as_ref().err().map(|e| e.code) != refused {
+        if prints_lie && r.as_ref().is_err_and(|e| e.detail == NOT_READ_BACK) {
+            // That is noticed before the new version counts. All others are what they were.
+            count("fingerprints that lie are noticed");
+            let there = open_with(&desk.archive, "").map(|a| a.info().versions.iter().map(|v| v.number).collect());
+            check(there.is_ok_and(|there: Vec<u32>| there == numbers), "other versions are there now");
+        } else if r.is_ok() || r.as_ref().err().map(|e| e.code) != refused {
+            // what nobody can open, nobody can add to either, for the same reason
             judge("snapshot", &r);
         }
         if r.is_ok() {
@@ -605,6 +613,7 @@ fn use_versions(desk: &Desk, file: &[u8], diary: &Diary, rng: &mut Rng, good: bo
                 let a = a.unwrap();
                 let last = a.info().version;
                 drop(a);
+                check(!numbers.contains(&last), "the new version is not there");
                 let a = open_version(&desk.archive, "", last, &StopToken::new());
                 check(a.is_ok_and(|a| a.check().is_ok() || !good), "the new version is damaged");
             }
@@ -620,8 +629,10 @@ fn use_versions(desk: &Desk, file: &[u8], diary: &Diary, rng: &mut Rng, good: bo
         judge("forget", &r);
         if r.is_ok() {
             let a = open_with(&desk.archive, "");
-            if check(a.is_ok(), "an archive cannot be opened after versions have gone") && good {
-                check(a.unwrap().check().is_ok(), "a good archive is damaged after versions have gone");
+            if check(a.is_ok(), "an archive cannot be opened after versions have gone") {
+                let a = a.unwrap();
+                check(a.info().versions.iter().all(|v| !gone.contains(&v.number)), "versions are still there");
+                check(!good || a.check().is_ok(), "a good archive is damaged after versions have gone");
             }
         }
     }

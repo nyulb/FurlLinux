@@ -159,6 +159,7 @@ def run_all(programs, only, seeds):
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # tests print names in all languages, and a file may take fewer letters
     if sys.argv[1:2] == ["--run"]:
         programs, only, seeds = json.loads(sys.argv[2])
         sys.exit(run_all(programs, only, seeds))

@@ -141,6 +141,7 @@ fn frozen_photos() {
 }
 fn plain(components: usize) -> Camera {
     Camera {
+        pattern: 0,
         width: 200,
         height: 150,
         shape: vec![(1, 1); components],

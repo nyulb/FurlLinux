@@ -14,7 +14,7 @@ use crate::base::hash::hash_leaf;
 use crate::base::heap::{self, Roomy};
 use crate::base::memory::{Lease, Stock};
 use crate::base::per_thread::PerThread;
-use crate::base::pool::{Priority, attempt, lock};
+use crate::base::pool::{Priority, attempt, for_tasks, lock};
 use crate::base::system::raise_priority;
 use crate::base::topology::cache_groups;
 use crate::base::{Buffer, Fault, Handed, Res, SLACK, Sent, trace};
@@ -57,6 +57,8 @@ pub struct Ends<'a> {
     pub ready: &'a (dyn Fn(u64, u64) -> Res + Sync),
     /// Brings what lies in earlier groups, by its position among all that groups have.
     pub earlier: &'a (dyn Fn(u64, &mut [u8]) -> Res + Sync),
+    /// Whether to go on if a stream cannot be made again, with zeros in its place. Then somebody has to look at the checksums of all files.
+    pub goes_on: bool,
 }
 
 /// What stands in front of samples: what they are like.
@@ -181,7 +183,8 @@ pub fn decode_group(
 /// Which blocks of a group cannot be restored: those whose bytes are not what they were, and LZ blocks that need one of these. Foretold ones lie in the same stream and need nobody, but others copy from them. Reads all of the group.
 pub fn lost_blocks(group: &Group, payload: &(dyn Fn(usize) -> Res<Buffer<u8>> + Sync), job: Job) -> Res<Vec<bool>> {
     let nothing = || Err(Fault::Damaged);
-    let ends = Ends { raw: &nothing, payload, ready: &|_, _| Ok(()), earlier: &|_, _| Err(Fault::Damaged) };
+    let earlier = |_: u64, _: &mut [u8]| Err(Fault::Damaged);
+    let ends = Ends { raw: &nothing, payload, ready: &|_, _| Ok(()), earlier: &earlier, goes_on: false };
     let d = Decoder {
         group,
         ends,
@@ -649,7 +652,11 @@ impl Decoder<'_> {
         let plain = Arc::new(Handed::new(Buffer::<u8>::with_size(content)));
         let to = unsafe { plain.get() }.mut_ptr();
         // nobody writes there any more once it is said to be ready
-        let part = move |x: &Range<usize>| unsafe { core::slice::from_raw_parts(to.add(x.start), x.len()) };
+        // if somebody has made up that there is nothing at all, there is no memory either
+        let part = move |x: &Range<usize>| match x.len() {
+            0 => &[][..],
+            n => unsafe { core::slice::from_raw_parts(to.add(x.start), n) },
+        };
         let mut waiting = rest.iter();
         let mut ready = |done: usize| {
             while let Some((p, place)) = waiting.as_slice().first().filter(|x| x.1.end <= done) {
@@ -796,39 +803,46 @@ impl Decoder<'_> {
             self.job.check()?;
             let _span = trace::span("make again");
             let (x, raw) = (remakes[i], (self.ends.raw)()?);
-            // all of that has been restored, and nobody else writes where this goes
-            let there = |at: u64, n: u64| unsafe { core::slice::from_raw_parts(raw.add(at as usize), n as usize) };
-            let to = |at: u64, n: u64| unsafe { core::slice::from_raw_parts_mut(raw.add(at as usize), n as usize) };
-            let notes = there(x.notes, x.notes_size);
-            let mut lines = Buffer::<u8>::new();
-            let bytes = match &x.picture {
-                None => there(x.from - x.window, x.window + x.content),
-                Some(p) => {
-                    // the lines that have it, with their filters
-                    let _span = trace::span("filter lines");
-                    let begin = (x.from - x.window - p.at) as usize;
-                    let size = (x.window + x.content) as usize;
-                    let some = p.lines.with(begin..begin + size);
-                    let line = p.lines.size + 1;
-                    lines.resize(some.len() * line);
-                    good(lines::redo(there(p.at, p.lines.whole() as u64), &p.lines, some.clone(), &mut lines))?;
-                    &lines[begin - some.start * line..][..size]
+            match self.make_one(x, raw) {
+                Err(e) if self.ends.goes_on && e.is_damage() => {
+                    x.places().for_each(|(at, n)| unsafe { raw.add(at as usize).write_bytes(0, n as usize) });
                 }
-            };
-            if x.slices.is_empty() {
-                good(replay::play(notes, bytes, x.window as usize, to(x.to, x.size)))?;
-            } else {
-                PerThread::with(&SPACE, |space| -> Res {
-                    let whole = &mut space.room.aside;
-                    whole.resize(x.size as usize);
-                    good(replay::play(notes, bytes, x.window as usize, whole))?;
-                    let mut rest = &whole[..];
-                    x.places().for_each(|(at, n)| to(at, n).copy_from_slice(rest.split_off(..n as usize).unwrap()));
-                    Ok(())
-                })?;
+                made => made?,
             }
             self.job.done(x.size);
             x.places().try_for_each(|(at, n)| (self.ends.ready)(at, n))
+        })
+    }
+    fn make_one(&self, x: &Remake, raw: *mut u8) -> Res {
+        // all of that has been restored, and nobody else writes where this goes
+        let there = |at: u64, n: u64| unsafe { core::slice::from_raw_parts(raw.add(at as usize), n as usize) };
+        let to = |at: u64, n: u64| unsafe { core::slice::from_raw_parts_mut(raw.add(at as usize), n as usize) };
+        let notes = there(x.notes, x.notes_size);
+        let mut lines = Buffer::<u8>::new();
+        let bytes = match &x.picture {
+            None => there(x.from - x.window, x.window + x.content),
+            Some(p) => {
+                // the lines that have it, with their filters
+                let _span = trace::span("filter lines");
+                let begin = (x.from - x.window - p.at) as usize;
+                let size = (x.window + x.content) as usize;
+                let some = p.lines.with(begin..begin + size);
+                let line = p.lines.size + 1;
+                lines.resize(some.len() * line);
+                good(lines::redo(there(p.at, p.lines.whole() as u64), &p.lines, some.clone(), &mut lines))?;
+                &lines[begin - some.start * line..][..size]
+            }
+        };
+        if x.slices.is_empty() {
+            return good(replay::play(notes, bytes, x.window as usize, to(x.to, x.size)));
+        }
+        PerThread::with(&SPACE, |space| {
+            let whole = &mut space.room.aside;
+            whole.resize(x.size as usize);
+            good(replay::play(notes, bytes, x.window as usize, whole))?;
+            let mut rest = &whole[..];
+            x.places().for_each(|(at, n)| to(at, n).copy_from_slice(rest.split_off(..n as usize).unwrap()));
+            Ok(())
         })
     }
 
@@ -1447,23 +1461,30 @@ impl<'a> LzLane<'a> {
     }
 }
 
-/// The opposite of `pack_in_parts()`, which only makes a difference if there are several.
-pub fn unpack_parts(packed: &[u8]) -> Option<Vec<u8>> {
+/// The opposite of `pack_in_parts()`, which only makes a difference if there are several. All of them have the same size but for the last one, so several threads can put them where they belong.
+pub fn unpack_parts(packed: &[u8]) -> Res<Vec<u8>> {
     if packed.first() != Some(&IN_PARTS) {
-        return unpack_small(packed);
+        return unpack_small(packed).ok_or(Fault::Damaged);
     }
     let mut r = ByteReader::new(&packed[1..]);
-    let size = r.number_up_to(most_in_parts(packed.len()) as u64);
-    let mut out: Vec<u8> = heap::list(size as usize);
-    while !r.at_end() {
-        let part = unpack_small(r.sized())?;
-        let whole = part.len() == METADATA_PART || r.at_end() && part.len() <= METADATA_PART;
-        if !r.ok() || !whole || part.is_empty() || part.len() > size as usize - out.len() {
-            return None;
-        }
-        out.extend_from_slice(&part);
+    let size = r.number_up_to(most_in_parts(packed.len()) as u64) as usize;
+    let parts: Vec<&[u8]> = heap::gather((0..size.div_ceil(METADATA_PART)).map(|_| r.sized()));
+    if !r.ok() || !r.at_end() {
+        return Err(Fault::Damaged);
     }
-    (r.ok() && out.len() as u64 == size).then_some(out)
+    let mut out: Vec<u8> = heap::zeros(size);
+    let mut places = heap::gather(out.chunks_mut(METADATA_PART).zip(parts));
+    let unpack = |_: usize, (place, part): &mut (&mut [u8], &[u8])| {
+        let part = unpack_small(part).filter(|x| x.len() == place.len()).ok_or(Fault::Damaged)?;
+        place.copy_from_slice(&part);
+        Ok(())
+    };
+    match for_tasks(places.len()) {
+        Some(pool) => pool.each_of(&mut places, Priority::Urgent, unpack)?,
+        None => places.iter_mut().try_for_each(|x| unpack(0, x))?,
+    }
+    drop(places);
+    Ok(out)
 }
 /// The opposite of `pack_small()`.
 pub fn unpack_small(packed: &[u8]) -> Option<Vec<u8>> {
@@ -1549,7 +1570,7 @@ mod tests {
                 let mut broken = packed.clone();
                 broken[i] ^= 0x55;
                 let _ = unpack_parts(&broken);
-                assert!(n <= METADATA_PART || unpack_parts(&packed[..packed.len() - 1 - i]).is_none());
+                assert!(n <= METADATA_PART || unpack_parts(&packed[..packed.len() - 1 - i]).is_err());
             }
         }
         // what shrinks more than anything sensible goes out as it is, and nobody may claim that
@@ -1560,7 +1581,7 @@ mod tests {
         w.byte(IN_PARTS.into());
         w.number(40 << 20);
         (0..40).for_each(|_| w.sized(&pack_small(&zeros[..METADATA_PART])));
-        assert!(unpack_parts(w.data()).is_none());
+        assert!(unpack_parts(w.data()).is_err());
     }
 
     #[test]

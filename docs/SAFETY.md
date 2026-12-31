@@ -1,60 +1,57 @@
-# Is it safe to open an archive from somebody else?
+# Is it safe to open an archive from someone else?
 
-An archive can be made to attack whoever opens it. This page says what such an archive can try with Furl, what stops it, how that is tested, and what Furl cannot do for you. Whether your own files are safe with Furl is another
-question: [Is anything lost?](HOW-IT-WORKS.md#is-anything-lost)
+This page explains what a malicious archive can try, how Furl protects you, and what Furl can't do for you. If you want to know whether your own files are safe with Furl, see [Is anything lost?](HOW-IT-WORKS.md#is-anything-lost)
 
 ## In short
 
-- To open an archive runs nothing that is in it, and changes nothing outside of the folder that you choose.
-- Whoever sends you an archive can still send you a harmful program in it. Furl is no virus scanner. Extract first, then think before you open.
-- **Furl is young, and nobody from outside has examined it who does that for a living.** What stands here has been tested by its own project, and read by some of the people who use it.
+- **Browsing an archive in Furl doesn't run the programs inside it.** When you unfurl an archive, its files go into the folder you choose.
+- **A self-extracting archive is itself a Windows program.** If you only want to see what's inside, start Furl and choose **Open archive**.
+- **Furl doesn't scan for malware.** An archive can contain a harmful program. Think before you open files that came out of one.
+- **Furl is young.** The project tests how Furl handles damaged and malicious archives. Furl hasn't had an independent security audit.
 
-## What an archive can try
+## What a malicious archive can try
 
-| It tries | What Furl does |
+| It tries to | What Furl does |
 |---|---|
-| to write outside of the folder, with names such as `..\..\Startup\x.exe` or `C:\x` | Such parts of a name lose their meaning: everything lands below the folder that you have chosen |
-| to use names with a meaning for Windows, such as `CON`, `NUL` or `file.txt:hidden` | They get another name that is an ordinary one |
-| to lead out of the folder through a link (Linux) | Links are made last, when all files are in place, and nothing is written through one that is there already. On Windows no links are made at all |
-| to replace one of your files | You are asked first. In scripts nothing is replaced without `-y`. An older file only goes when the new one is complete and its checksum is right |
-| to take all memory, with a few bytes that claim to be huge | Every number is checked before anything is made of it, and parts of a `.furl` archive have a fixed largest size. If memory runs out all the same, the job ends with an error |
-| to keep Furl busy for ever | Such places have limits, and `Cancel` works within a fraction of a second |
-| to fill the disk | It can. The archive says before how large its files get, and the app and `furl l` show it. There is no limit that Furl sets by itself |
-| to look like something else in a list, with hidden marks or line breaks in names | They are shown as what they are |
-| to make Furl read or write memory where it must not | See the next part |
+| write outside your folder, with names like `..\..\Startup\x.exe` or `C:\x` | Furl doesn't open a `.furl` archive with such a name at all. In other formats, those parts of the name lose their meaning, and the file ends up inside the folder you chose. |
+| use names that mean something to Windows, such as `CON`, `NUL` or `file.txt:hidden` | The files get ordinary names. |
+| lead out of the folder through a link (Linux) | Furl creates links last, when all files are in place, and never writes through a link that's already there. On Windows, Furl doesn't create any links. |
+| replace one of your files | The app asks you first. In scripts, `furl x` skips existing files unless you add `-y`. An old file only goes when the new one is complete and its checksum is right. |
+| use up all memory, with a few bytes that claim to be huge | Furl checks every number before using it, and blocks in a `.furl` archive have a maximum size. If memory runs out anyway, the job ends with an error. |
+| keep Furl busy forever | There are limits for this, and **Cancel** works within a fraction of a second. |
+| fill the disk | This can happen. The app and `furl l` show how much space the files need, but Furl doesn't set a limit. |
+| look like something else in the list, with invisible characters or line breaks in names | Furl shows these characters. |
+| make Furl read or write memory it shouldn't | See [Memory](#memory). |
 
-- **What comes from the internet stays marked.** Windows marks downloads, and warns before programs from there run. Files out of a marked archive get the same mark.
-- **An archive that unpacks itself is a program.** Whoever starts one has to trust whoever made it. Furl opens such archives without starting them: right-click, Furl. Those that Furl makes ask where the files go, take no libraries from the
-  folder that they lie in, and can only *suggest* a file to open afterwards.
-- **Passwords.** With a password nobody can read or change the contents unnoticed. Without one, whoever can change the file can change what is in it. Checksums only find accidents. [More](HOW-IT-WORKS.md#passwords)
+- **Self-extracting archives can overwrite files.** Started with `-s` or `-y`, a self-extracting archive replaces existing files without asking. Choose an empty folder for this.
+- **Links in your own folder still count.** If the folder you extract to on Windows already contains links to other places, files go through them. An archive can't create such links.
+- **Downloads stay marked.** Windows marks files from the internet and warns you before it runs them. Files from a marked archive get the same mark.
+- **What Furl's self-extracting archives do:** they ask where the files should go, load no libraries from the folder they are in, and can only *suggest* a file to open afterwards.
+- **Passwords.** Nobody can read the contents of a password-protected `.furl` archive, or change them unnoticed, without the password. Without a password, anyone who can change the file can change what's in it. Checksums only find accidental damage. [More about passwords](HOW-IT-WORKS.md#passwords)
 
 ## Memory
 
-Furl is written in Rust, which rules out many of the mistakes that make archivers dangerous. But not all: for speed, the innermost loops use code in which Rust does not check every access (`unsafe`). That is
-where a clever archive could get at something, so that is where most of the tests are:
+Furl is written in Rust, which rules out many of the bugs that make archivers dangerous. Not all of them, though: for speed, the innermost loops use code where Rust doesn't check every access (`unsafe`). A clever archive would aim there, so most of the tests do too.
 
-- **A fuzzer** makes archives that are wrong on purpose but have the right checksums, so that they get as far as possible. It changes every kind of number in an archive, damages files of other kinds, refuses memory at any moment, lets disks fail, and
-  cancels jobs in the middle. It runs for every change on GitHub, on Windows and on Linux, and longer before a release.
-- **Guard pages:** with `--guard`, every block of memory ends at a page that nobody may touch. A single byte too far ends the program.
-- **AddressSanitizer** watches every access while the codecs run and while damaged archives are opened (`tools/sanitize.py`).
-- These tools are tested themselves: they get mistakes made on purpose and have to find them.
+- **A fuzzer** creates archives that are wrong on purpose but have valid checksums, so that they get as far as possible. It changes every kind of number in an archive, damages files of other formats, refuses memory at any moment, lets disks fail and cancels jobs halfway. It runs for every change on GitHub, on Windows and Linux, and longer before a release.
+- **Guard pages:** with `--guard`, every block of memory ends at a page that nothing may touch. One byte too far ends the program.
+- **AddressSanitizer** watches every access while Furl compresses, extracts and opens damaged archives (`tools/sanitize.py`).
+- These tools are tested too: they get bugs planted on purpose and have to find them.
 
-**Other people's code.** 7z, RAR and many rarer kinds go through `7z.dll`, the library of 7-Zip, some others through the library that comes with Windows or Linux. A mistake there is one in Furl as well. For what the library of the system cannot unpack itself it would start another program, such as an `lz4.exe` that lies in the current folder; Furl leaves out all these
-parts of it, and a test puts programs of many such names everywhere and sees that none is started. Furl uses the version of `7z.dll` that comes with it, and
-takes a new one with its own updates. Furl's own code reads `.furl` and ordinary ZIP files.
+**Code from others.** 7z, RAR and many rarer formats go through `7z.dll`, the 7-Zip library. Some others use the archive library of Windows or Linux. A bug there also affects Furl. The system library would start other programs for some formats, such as an `lz4.exe` in the current folder. Furl leaves those parts out, and a test checks that no such program is ever started. Furl uses the `7z.dll` that comes with it and updates it together with Furl. Furl's own code reads `.furl`, ordinary ZIP files, GZIP and LZ4.
 
 ## Updates
 
-Furl asks GitHub at most once a day for a newer version, if you leave that switched on, and sends nothing but its own version. An update is only taken if its signature fits the key that is built into Furl, and
-it only downloads and installs when you say so. The programs do not have a signature that Windows knows, which costs money every year; so Windows may say "unknown publisher".
+If you leave update checks on, Furl asks GitHub for a newer version at most once a day and sends nothing but its own version number. It only accepts an update whose signature fits the key built into Furl, and it only downloads and installs when you say so. Furl's programs aren't signed with a certificate that Windows knows, because that costs money every year. Windows may therefore say "unknown publisher".
 
-## What it does not do
+## What Furl doesn't do
 
-- It does not run in a sandbox: Furl may do whatever you may do.
-- It does not look for viruses. Files are written as they are, and the virus scanner sees them then.
-- An archive with a password shows how large it is, and that Furl made it.
-- Whoever can write to an archive and has an older copy of it can put that back, also with a password, and nothing in the file tells. With versions, the date of the newest one shows it.
+- It doesn't run in a sandbox. Furl can do whatever you can do on this PC.
+- It doesn't look for viruses. It writes files as they are, and your virus scanner sees them then.
+- It doesn't hide that a password-protected archive exists: its size and the fact that Furl made it are visible.
+- It can't always stop another program on your PC that interferes. If one swaps a folder for a link at just the wrong moment, files can end up somewhere else. See the [known limitations](ROADMAP.md#known-limitations).
+- It can't notice if someone puts back an older copy of an archive, even one with a password. If the archive keeps versions, check the date of the newest one.
 
 ## Found something?
 
-[SECURITY.md](../SECURITY.md) says how to tell us without telling everybody else. To try it yourself: `cargo fuzz --only attacks`, and [DEVELOPMENT.md](DEVELOPMENT.md#testing) for the rest.
+[SECURITY.md](../SECURITY.md) explains how to tell us without telling everyone else. To try it yourself, run `cargo fuzz --only attacks`. [DEVELOPMENT.md](DEVELOPMENT.md#testing) has the rest.

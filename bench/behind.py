@@ -18,7 +18,7 @@ SMALLEST = [("PAQ8px (v218; v206 for enwik8)", PAQ8PX, 15_849_084, 291_916, 294_
 # Ultra and Maximum on 8 cores, from docs/RESEARCH.md, "The branch against 1.5.6": only until docs/benchmarks.json has numbers for Ultra. Size, seconds to pack and to unpack; 7-Zip at its strongest needed 24 s to pack the packages with 12 cores
 BEFORE = {"silesia.tar": {"Furl -4": (36_145_843, 2.84, 1.79), "Furl -3": (39_048_090, 1.20, .32), SEVEN: (48_690_074, 53.2, 1.39)}, "py": {"Furl -4": (14_988_261, 1.84, 1.16), "Furl -3": (17_127_451, 1.18, .38), SEVEN: (20_021_623, 21.1, 1.73)},
           "x64": {"Furl -4": (16_571_602, 1.42, 1.01), "Furl -3": (17_385_834, .63, .11), SEVEN: (20_496_190, 18.9, .63)}, "packages": {"Furl -4": (98_180_520, 14.7, 7.72), "Furl -3": (108_505_005, 9.20, 2.58), SEVEN: (228_300_000, 24, None)}}
-KEPT_ASIDE = ["go", "packages2", "photos2", "everyday-wav", "bigfolder2", "wide", "blind"]  # nothing was chosen with these
+KEPT_ASIDE = ["go", "packages2", "photos2", "everyday-wav", "bigfolder2", "blind"]  # nothing was chosen with these, only measured once a change was finished
 NAMES = {
     "py": "Python as a folder", "packages": "packages", "x64": "Windows programs", "media": "sounds and photographs", "py.tar": "Python as one TAR file", "x64.tar": "Windows programs as one TAR file", "media.tar": "sounds and photographs as one TAR file",
     "bigfolder": "a compiled project", "bigfolder2": "another compiled project", "wide": "173 kinds in one folder", "blind": "166 kinds in one folder", "everyday-wav": "sounds of programs", "photos2": "other photographs", "packages2": "other packages", "go": "Go as a folder",
@@ -27,28 +27,28 @@ NAMES = {
 # what: the kinds of docs/BENCHMARKS-KINDS.md and the sets that belong to it, and the plan
 LARGER = [
     ("Many programs in one folder or file", [], ["vlc-3.0.21", "ubuntu-24.04.3.tar", "bigfolder2", "x64", "x64.tar", "bigfolder", "silesia.tar", "wide", "blind", "packages", "packages2"],
-     "Libraries have code in common, but a block at Balanced only knows itself. Let blocks copy from each other: 4 to 10 % in a first trial"),
+     "Libraries have code in common, but a block at Balanced only knows itself. Let blocks copy from each other: 4 to 10% in a first trial"),
     ("A few megabytes of programs, databases, fonts and the like",
      ["android-dex", "bin-of-any-kind", "bitmap-fonts", "coff-objects", "colour-tables", "dat-of-any-kind", "debug-symbols", "dll-dotnet", "dll-x64", "dll-x86", "drivers", "dylib", "elf-objects", "exe", "firmware-efi", "java-classes", "java-modules", "language-models", "locale-tables", "maps-shapes",
       "node-extensions", "otf", "python-bytecode", "python-extensions", "resources", "roms", "rust-libraries", "signatures", "so-x64", "so-x86", "sqlite", "sqlite-made", "static-libraries", "time-zones", "translations-mui", "ttc", "ttf", "type-libraries"], [],
-     "Balanced takes its quickest search here, although nobody would notice a better one in so little data. Maximum is level with 7-Zip for most of them"),
+     "Since 1.7, Balanced uses the better search for up to 8 MB ([how](RESEARCH.md#a-few-megabytes-at-balanced-29-december)). Next: the same for up to 16 MB, and object files"),
     ("Programs for ARM, RISC-V and WebAssembly", ["dll-arm64", "so-arm32", "so-arm64", "so-riscv", "webassembly"], [],
-     "ARM64 gets 5 to 7 % smaller [with 1.6](RESEARCH.md#calls-in-programs-for-arm64-27-december). Then the calls of RISC-V and WebAssembly, and the row above goes for these as well"),
-    ("Old Office files", ["onenote", "rtf", "word-old"], ["govdocs1-001"], "Maximum makes some of them larger than Balanced does. Find out why, then look at their parts of 512 bytes"),
+     "ARM64 got 5 to 7% smaller [in 1.6](RESEARCH.md#calls-in-programs-for-arm64-27-december), and small folders of all of these in 1.7. Next: the calls of RISC-V and WebAssembly"),
+    ("Old Office files", ["onenote", "rtf", "word-old"], ["govdocs1-001"], "Since 1.7, files full of screenshots are up to 20% smaller at Maximum ([why](RESEARCH.md#photographs)). Next: their parts of 512 bytes"),
     ("Source code in one TAR file", [], ["linux-6.12.tar", "py.tar", "go", "py"], "What its files have in common lies megabytes apart. Something has to find that and spend less than 40 ns on a byte for everything ([tried so far](RESEARCH.md#what-was-still-missing-with-14))"),
-    ("Large single texts", [], ["enwik8", "loghub"], "Balanced sorts 2 MB at a time, 7-Zip sees everything. Larger sorts where a file has enough of them for all threads"),
+    ("Large single texts", [], ["enwik8", "loghub"], "Since 1.7, Balanced sorts prose 8 MB at a time instead of 2, which makes it 6 to 8% smaller ([how](RESEARCH.md#larger-sorted-blocks-for-large-texts-at-balanced-29-december)). Larger blocks than 16 MB need a new version of the format"),
     ("Games", ["bik", "dds", "game-levels", "game-paks", "old-models-maps", "pcx-sgi", "tga", "trackmania", "unity-assets", "unreal-assets", "unreal-maps"], ["freedoom-0.13.0"],
-     "Textures: 13 to 25 % smaller at Maximum, 8 to 17 % at Ultra. That works and comes after 1.6. Then pictures and levels in formats of their own"),
+     "Textures got 13 to 25% smaller at Maximum in a trial, and 8 to 17% at Ultra. That comes with version 6 of the format. Then pictures and levels in formats of their own"),
     ("Packed already",
      ["avi", "base64-hex", "blender", "cab", "certificates", "disk-images", "fbx", "flac", "gif", "gzip", "hdr-exr", "help-files", "icons", "jar", "jpeg", "jpeg-2000", "latex", "mp3-m4a", "mp4", "msi", "msix", "nupkg-whl", "office-xml", "ogg", "opus-aac", "pdf", "png", "spreadsheets", "tar", "tiff", "webm-mkv", "webp",
-      "woff", "zip", "zstd-7z-bz2"], ["kodak", "flowers17"], "GIF files get 23 to 38 % smaller [with 1.6](RESEARCH.md#pictures-in-gif-files-28-december), as they are opened, and so is base64. Installers and CAB files: open what is DEFLATE in there. The rest is a tie, as nobody gets anything out of it"),
+      "woff", "zip", "zstd-7z-bz2"], ["kodak", "flowers17"], "GIF files get 23 to 38% smaller [with 1.6](RESEARCH.md#pictures-in-gif-files-28-december), as they are opened, and so is base64. Installers and CAB files: open what is DEFLATE in there. The rest is a tie, as nobody gets anything out of it"),
     ("Video without compression", ["edited-video", "raw-video"], [], "Most of a picture stands in the one before it, which is often farther away than a block at Balanced sees. Then its three planes, brightness and two colours, each as a picture of its own"),
     ("Numbers written as text", ["csv", "font-metrics", "meshes", "postscript"], ["stanford-dragon", "covertype"], "Points, prices and measurements in letters: column by column, as [tables of binary numbers](RESEARCH.md#tables-of-numbers) go already"),
     ("Compiled translations and dictionaries", ["dictionaries", "translations-mo", "translations-qm"], [], "`.qm` files are full of text in UTF-16 whose high byte comes first, which Furl does not take for text"),
     ("Small folders of text",
      ["assembler", "basic", "build-files", "c", "c-headers", "cmake-make", "cpp", "cpp-headers", "csharp", "css", "editor-scripts", "effects", "fortran", "go", "gpu-code", "html", "ini-inf", "interface-lists", "java", "javascript", "json", "kotlin-swift", "logs", "mail", "manuals", "markdown", "materials", "perl",
       "plain-text", "policies", "protobuf-text", "python", "qml", "resx-xaml", "rst-adoc", "rust", "schemas", "server-logs", "shaders", "shell", "source-maps", "sql", "svg", "tcl-lua", "templates", "text-foreign-utf-8", "text-old-encodings", "text-utf-16", "toml-lock", "translations-po", "typescript", "usd",
-      "xml", "yaml"], ["github-users"], "1.6 packs little text in every way at the same time and takes the shortest, [up to 6 % smaller](RESEARCH.md#little-text-goes-all-ways-28-december). Measure again, then see what is left"),
+      "xml", "yaml"], ["github-users"], "1.6 packs little text in every way at the same time and takes the shortest, [up to 6% smaller](RESEARCH.md#little-text-goes-all-ways-28-december). Next: logs, where most is left"),
     ("Bits that do not begin at a byte", ["llvm-bitcode"], [], "What compilers pass on to each other. Rare, but the libraries that come with Rust have it inside"),
     ("Science and maps", ["elevation", "float-fields", "genomes", "hdf5", "maps-osm", "network-captures", "neural-onnx", "neural-others", "numpy", "parquet", "sequencing"], ["minilm.safetensors"],
      "[Parquet](RESEARCH.md#eleven-more-kinds-of-files-28-december): find out what Maximum does better. Genomes: contexts of twelve letters and more"),
@@ -101,7 +101,7 @@ def behind(ratio, margin=SAME):
 
 
 def signed(ratio):
-    return "same" if abs(ratio - 1) < SAME else f"{ratio - 1:+.1%}".replace("%", " %").replace("-", "\u2212")
+    return "same" if abs(ratio - 1) < SAME else f"{ratio - 1:+.1%}".replace("-", "\u2212")
 
 
 def pace(ratio):
@@ -145,10 +145,10 @@ def larger(numbers):
         lines.append(f"| **{what}** | " + " | ".join(cells) + f" | {plan} |")
         kinds = sorted((n for n in mine if "/" in n), key=lambda n: -max(against(size[n], level, SEVEN) or 0 for level in levels))
         if kinds:
-            each.append(f"- **{what}:** " + ", ".join(f"{label(n)} " + " / ".join(signed(r).removesuffix(" %") if (r := against(size[n], level, SEVEN)) else "?" for level in levels) for n in kinds) + ".")
+            each.append(f"- **{what}:** " + ", ".join(f"{label(n)} " + " / ".join(signed(r).removesuffix("%") if (r := against(size[n], level, SEVEN)) else "?" for level in levels) for n in kinds) + ".")
     worse = sorted((n for n, x in size.items() if behind(against(x, "Furl -1", ZSTD))), key=lambda n: -against(size[n], "Furl -1", ZSTD))
     if worse:
-        each.append("- **Fast, larger than with zstd:** " + ", ".join(f"{label(n)} {signed(against(size[n], 'Furl -1', ZSTD)).removesuffix(' %')}" for n in worse) + ".")
+        each.append("- **Fast, larger than with zstd:** " + ", ".join(f"{label(n)} {signed(against(size[n], 'Furl -1', ZSTD)).removesuffix('%')}" for n in worse) + ".")
     return "\n".join(lines), "\n".join(each)
 
 
@@ -222,16 +222,16 @@ def aims(numbers):
     zpaq = f" (now {count(compared, smaller(four, 'zpaq -m5'))} of {len(compared)})" if compared else ""
     slowest = f"now {min(speeds):.0f} at least" if speeds else "now 34 for packages, 71 for programs, 87 for source code, with 8 cores"
     texts = [
-        ("**Fast** `-1`", "It has kept its lead, and 1.6 makes mixed data another 6 % smaller",
+        ("**Fast** `-1`", "It has kept its lead, and 1.6 makes mixed data another 6% smaller",
          f"Quicker than zstd both ways on all {len(public)} public sets (now {count(public, quicker(one))}), smaller for all {len(kinds)} kinds of files (now {count(kinds, smaller(one, ZSTD))})",
          "Beat default zstd on size and both times. Keep expensive probes out"),
-        ("**Balanced** `-2`", "3 to 5 % smaller archives: only for mixed data (6 %), 1 to 2 % for source code and programs. 25 to 40 % less memory: a tenth to a quarter",
+        ("**Balanced** `-2`", "3 to 5% smaller archives: only for mixed data (6%), 1 to 2% for source code and programs. 25 to 40% less memory: a tenth to a quarter",
          f"Smaller than 7-Zip Ultra on 11 of {len(public)} public sets (now {count(public, smaller(two, SEVEN))}) and for 270 of {len(kinds)} kinds (now {count(kinds, smaller(two, SEVEN))}). At most 1.2 times the time of zstd to pack, in the mean with 12 cores (now {pace(two, 'pack')})",
          "Beat 7-Zip `-mx9` on size and match or beat default zstd on both times, for as many kinds of files as possible"),
-        ("**Maximum** `-3`", "8 to 12 % smaller archives: 8 % for mixed data, 1 to 3 % for the rest. 30 to 50 % less memory: reached",
-         f"20 % smaller than 7-Zip Ultra in the mean (now {size(three)}), larger on none of the public sets (now {len(public) - count(public, smaller(three, SEVEN))}). Unpacks as quickly as zstd in the mean (now {pace(three, 'unpack')} times its time)",
+        ("**Maximum** `-3`", "8 to 12% smaller archives: 8% for mixed data, 1 to 3% for the rest. 30 to 50% less memory: reached",
+         f"20% smaller than 7-Zip Ultra in the mean (now {size(three)}), larger on none of the public sets (now {len(public) - count(public, smaller(three, SEVEN))}). Unpacks as quickly as zstd in the mean (now {pace(three, 'unpack')} times its time)",
          "Extend the size lead over 7-Zip and keep packing many times as fast. Unpacking stays quick: whoever gets the archive has not chosen the level"),
-        ("**Ultra** `-4`", "New with 1.6: source code 10 to 12 % smaller than at Maximum, programs 5 to 9 %",
+        ("**Ultra** `-4`", "New with 1.6: source code 10 to 12% smaller than at Maximum, programs 5 to 9%",
          f"Silesia in {1.25 * PAQ8PX / 1e6:.1f} MB, a quarter more than PAQ8px (now {silesia / 1e6:.1f}, {silesia / PAQ8PX - 1:.0%} more), and smaller than ZPAQ at its strongest on every public set{zpaq}. Whatever is not made of small files unpacks at 100 MB/s ({slowest})".replace("% more", " % more"),
          "The same bytes on every processor. Unpacking in a time that people accept, and nobody gets it without having asked for it"),
     ]
@@ -258,7 +258,7 @@ def ultra(numbers):
         than = lambda other: signed(mean(against(x, "Furl -4", other) for x in kinds))
         lines += ["", f"The {len(kinds)} folders with a single kind of files, in the mean: {than(SEVEN)} against 7-Zip Ultra, {than('Furl -3')} against Maximum."]
     else:
-        lines += ["", "162 kinds of files, each by itself, come out 18 % smaller than with 7-Zip Ultra in the mean."]
+        lines += ["", "162 kinds of files, each by itself, come out 18% smaller than with 7-Zip Ultra in the mean."]
     hours = lambda ns: f"{ns / 3600:,.0f}" if ns >= 36_000 else f"{ns / 3600:.1f}"
     size, pack, unpack = found["silesia.tar"]["Furl -4"]
     enwik8 = numbers.public.get("enwik8", {})
@@ -283,7 +283,7 @@ def in_short(numbers):
     above, quick = list(LEVELS)[1:], list(LEVELS)[:2]
     row("Larger than with 7-Zip Ultra: public sets", public, lambda x, level: behind(against(x, level, SEVEN)), above)
     row("... folders with a single kind of files", kinds, lambda x, level: behind(against(x, level, SEVEN)), above)
-    row("... by more than 5 %", kinds, lambda x, level: behind(against(x, level, SEVEN), .05), above)
+    row("... by more than 5%", kinds, lambda x, level: behind(against(x, level, SEVEN), .05), above)
     row("Larger than with zstd: folders with a single kind of files", kinds, lambda x, level: behind(against(x, level, ZSTD)), quick)
     row("Longer than zstd to pack: public sets", public, lambda x, level: behind(against(x, level, ZSTD, "pack"), NOISE), quick)
     row("... to unpack", public, lambda x, level: behind(against(x, level, ZSTD, "unpack"), NOISE), quick)

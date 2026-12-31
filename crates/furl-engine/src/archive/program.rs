@@ -149,8 +149,8 @@ pub fn new_front(settings: &Settings) -> Res<Vec<u8>> {
     let refuse = |why: &str| Fault::from(Error::new(Errc::Unsupported, why, &place));
     let file = File::open(&place).map_err(|e| match e.code {
         Errc::NotFound => refuse(
-            "Furl.sfx is missing, which self-extracting archives need. It comes with Furl for Windows and belongs into the \
-             folder of the program.",
+            "Furl.sfx is missing. To create self-extracting archives, place Furl.sfx from the Windows package in the same \
+             folder as Furl.",
         ),
         _ => e.into(),
     })?;
@@ -161,7 +161,7 @@ pub fn new_front(settings: &Settings) -> Res<Vec<u8>> {
         return Err(refuse("Furl.sfx is damaged."));
     }
     if !front.windows(MARK.len()).any(|w| w == MARK.as_bytes()) {
-        return Err(refuse("Furl.sfx belongs to another version of Furl."));
+        return Err(refuse("Furl.sfx is from a different version of Furl."));
     }
     front.add_all(&settings.pack());
     Ok(front)

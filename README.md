@@ -1,82 +1,96 @@
 # Furl
 
-**Small archives in seconds.** Furl packs files about as small as 7-Zip at its strongest, or smaller, in a small part of the time. For Windows and Linux it is an app, an entry in the right-click menu and a command line tool.
+**Small archives in seconds.** Furl packs files about as small as 7-Zip Ultra, or smaller, while being much faster. For Windows and Linux it is an app, an entry in the right-click menu and a command line tool.
 It opens ZIP, 7z, RAR, TAR and many other archives as well.
 
-**[Download Furl](https://github.com/rockenrooster/Furl/releases/latest)**: `Furl-Setup.exe` installs it, the ZIP file works without installing. For Linux there are packages with the command line tool for x86-64 and ARM64, and `./install-linux.sh` builds the app from the sources and installs it.
+In the app, **Furl** packs your files into an archive and **Unfurl** extracts them to a folder. You can also use both commands from the right-click menu of your file manager.
 
-![An archive in Furl](docs/images/archive.png)
+**[Download Furl](https://github.com/rockenrooster/Furl/releases/latest)**
 
-## How small, how fast?
+- **Windows** — Run `Furl-Setup.exe` to install Furl, or download the portable ZIP and run `FurlApp.exe` from the extracted folder.
+- **Linux** — Download the command-line tool for x86-64 or ARM64, or run `./install-linux.sh` to build the app from the sources and install it.
+
+![A .furl archive open in the Windows app](docs/images/archive.png)
+
+## How does Furl compare with 7-Zip and zstd?
 
 <!-- evidence: graph-overview -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.svg">
-  <img alt="What becomes of 1 GB. Furl Fast: size 257 MB, time to pack 1.55 s, time to unpack 1.52 s; Furl Balanced: size 220 MB, time to pack 3.37 s, time to unpack 2.61 s; Furl Maximum: size 197 MB, time to pack 9.42 s, time to unpack 3.65 s; Furl Ultra: size 172 MB, time to pack 14.4 s, time to unpack 10.5 s; zstd: size 326 MB, time to pack 2.44 s, time to unpack 3.11 s; 7-Zip: size 244 MB, time to pack 103 s, time to unpack 10.6 s; 7-Zip Ultra: size 235 MB, time to pack 145 s, time to unpack 11.6 s" src="docs/images/overview-light.svg">
+  <img alt="Archive size and time per 1 GB. Furl Fast: size 257 MB, time to pack 1.52 s, time to unpack 1.49 s; Furl Balanced: size 218 MB, time to pack 3.39 s, time to unpack 2.56 s; Furl Maximum: size 197 MB, time to pack 9.34 s, time to unpack 3.63 s; Furl Ultra: size 171 MB, time to pack 19.3 s, time to unpack 9.55 s; zstd: size 326 MB, time to pack 2.30 s, time to unpack 3.06 s; 7-Zip: size 244 MB, time to pack 103 s, time to unpack 10.6 s; 7-Zip Ultra: size 235 MB, time to pack 145 s, time to unpack 11.6 s" src="docs/images/overview-light.svg">
 </picture>
 <!-- end -->
 
 <!-- evidence: levels -->
-- **Balanced**, the default: 7 % smaller than 7-Zip at its strongest, packed 43 times as quickly and unpacked 4 times as quickly.
-- **Maximum:** 16 % smaller than 7-Zip at its strongest, packed 15 times as quickly.
-- **Fast:** 21 % smaller than zstd, and quicker both ways.
-- **Ultra,** if you switch it on: 27 % smaller than 7-Zip at its strongest. It takes longer, to unpack as well.
+In our tests across 14 public datasets, **Balanced**, the default setting, produced archives 7% smaller than 7-Zip Ultra on average. Furl compressed the files 43x as fast and extracted them 5x as fast.
+
+- **Fast** compressed and extracted files faster than zstd and produced archives 21% smaller than zstd.
+- **Maximum** produced archives 16% smaller than 7-Zip Ultra and compressed files 16x as fast.
+- **Ultra** produced the smallest archives, 27% smaller than 7-Zip Ultra. Compression and extraction both took longer than with Maximum. Ultra is experimental and off by default.
 <!-- end -->
 
-**It depends on your files:**
+The results depend on the files and the CPU. We ran these tests on a 12-core PC.
 
 <!-- evidence: graph-kinds -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/kinds-dark.svg">
-  <img alt="Smaller or larger than 7-Zip Ultra? Packages, packed files: Balanced −18 %; Office files, PDF, mail: Balanced −11 %; Sound: Balanced −10 %; Photographs and pictures: Balanced −7 %; Other text (JSON, XML, logs): Balanced −6 %; Databases, science, maps: Balanced −6 %; Games and 3D: Balanced −6 %; Source code: Balanced −4 %; Windows and Linux programs: Balanced +1 %; Fonts and translations: Balanced +4 %; Video: Balanced +6 %; Programs for ARM, Java, web: Balanced +7 %" src="docs/images/kinds-light.svg">
+  <img alt="Smaller or larger than 7-Zip Ultra? Packages, packed files: Balanced −22%; Sound: Balanced −13%; Office files, PDF, mail: Balanced −13%; Databases, science, maps: Balanced −10%; Games and 3D: Balanced −9%; Windows and Linux programs: Balanced −8%; Photographs and pictures: Balanced −7%; Other text (JSON, XML, logs): Balanced −7%; Source code: Balanced −4%; Programs for ARM, Java, web: Balanced −2%; Fonts and translations: Balanced −1%; Video: Balanced +5%" src="docs/images/kinds-light.svg">
 </picture>
 <!-- end -->
 
-[All results](docs/BENCHMARKS.md), good and bad, and how you can measure it yourself.
+[See the full results, test setup and instructions for running your own benchmarks.](docs/BENCHMARKS.md)
 
-## What speaks against it
+## What can I do with Furl?
 
-- **Only Furl opens `.furl` files,** and it is young: version 1.0 is from December 2026. Keep the originals of what you cannot lose. For people without Furl, make a ZIP file, or an archive that unpacks itself.
-- **It takes more memory than zstd:** some hundred megabytes, and a few gigabytes for very large folders.
-- **It needs many cores to be quick.** On a small PC with one or two of them, zstd is far quicker.
+- **Browse archives.** Open ZIP, 7z, RAR, TAR and [other formats](docs/GUIDE.md#supported-formats). Search by name and extract just the files you need.
+- **Save versions of a folder.** Keep multiple backups in one `.furl` archive. Each new version stores only the changes. You can browse, compare or restore any saved version.
+- **Compress files that are already compressed.** Furl can shrink some software packages, documents and images while preserving the original files byte for byte.
+- **Protect files with a password.** Furl uses AES-256 encryption for the contents and file names in password-protected `.furl` archives.
+- **Recover files.** If an archive is damaged, Furl tries to extract the readable files and lists any it couldn't recover.
 
-## What else it can do
-
-- **Keep versions of a folder,** like a backup. Only what has changed takes time and room, and every version can be opened again.
-- **Pack once more what is packed already:** packages, documents, pictures. When you unpack them they are the very same files.
-- **Make archives that unpack themselves,** for people who do not have Furl.
-- **Lock an archive with a password** (AES-256), names of files included.
-- **Save what can be saved** from a damaged archive.
-
-| | | |
+| Furl files into an archive | Browse saved versions | Unfurl files to a folder |
 |---|---|---|
-| ![A new archive](docs/images/create.png) | ![The versions in an archive](docs/images/versions.png) | ![Unfurling](docs/images/unfurling.png) |
+| ![New archive settings](docs/images/create.png) | ![Version history](docs/images/versions.png) | ![Extraction progress](docs/images/unfurling.png) |
 
-[Using Furl](docs/GUIDE.md) shows all of it.
+[Read the user guide](docs/GUIDE.md)
 
-## On the command line
+## Before you choose a format
 
-```
-furl a photos.furl D:\Photos         pack
-furl x photos.furl -o D:\Restored    unpack
-furl l photos.furl                   list
-furl t photos.furl                   test
-furl s work.furl D:\Work             keep another version of a folder
-```
+**Only Furl opens `.furl` archives.** To share files with someone who doesn't have Furl, create a ZIP or a [self-extracting archive for Windows](docs/GUIDE.md#self-extracting-archives).
 
-`-1`, `-2`, `-3` and `-4` are the levels, `-p` sets a password, and `furl` alone lists the rest.
+Furl 1.0 came out in December 2026. Keep a separate copy of important files.
 
-## What it needs
+Furl uses more memory than zstd, typically a few hundred MB and sometimes several GB for large folders.
 
-Windows 10 or 11, or Linux, and a processor from about the last ten years (with AVX2: Intel since 2013, AMD since 2015). On Linux ARM64 will do as well.
+<!-- evidence: few-cores -->
+Furl is made for PCs with many CPU cores. The fewer you have, the further zstd is ahead. With four threads, zstd compressed files 3.8x as fast as Balanced in our tests, though into larger archives.
+<!-- end -->
 
-## Read on
+## Command line
 
-- [Using Furl](docs/GUIDE.md): the app, the menu, versions, other kinds of archives, limits
-- [How Furl works](docs/HOW-IT-WORKS.md), in plain words
-- [Benchmarks](docs/BENCHMARKS.md) · [Is it safe?](docs/SAFETY.md) · [What is new](CHANGELOG.md) · [What comes next](docs/ROADMAP.md)
-- For developers: [working on Furl](docs/DEVELOPMENT.md) · [the format](docs/FORMAT.md) · [contributing](CONTRIBUTING.md)
+These examples use Windows paths. Run `furl` without arguments to see all commands and options.
 
-Does Furl pack some files badly, or get something wrong? [Tell us](https://github.com/rockenrooster/Furl/issues), such cases help most.
+| Task | Command |
+|---|---|
+| Create an archive or add files | `furl a photos.furl D:\Photos` |
+| Extract files | `furl x photos.furl -o D:\Restored` |
+| List the contents | `furl l photos.furl` |
+| Test the archive | `furl t photos.furl` |
+| Save a new version of a folder | `furl s work.furl D:\Work` |
 
-Furl is free, under the [MIT License](LICENSE). [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists what others have contributed.
+Use `-1` through `-4` to choose a compression level and `-p` to set a password.
+
+## Requirements
+
+- **Windows 11, or Windows 10 version 1809 or later,** on an x86-64 processor with AVX2 and BMI2. Most Intel processors since 2013 and AMD processors since 2015 have both, but some Celeron, Pentium and Atom models don't.
+- **Linux** on an x86-64 processor with AVX2 and BMI2, or on an ARM64 processor with CRC32 instructions. The Linux packages require glibc 2.17 or later.
+
+## Learn more
+
+- [User guide](docs/GUIDE.md) · [How Furl works](docs/HOW-IT-WORKS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Opening archives safely](docs/SAFETY.md)
+- [Changelog](CHANGELOG.md) · [Roadmap](docs/ROADMAP.md)
+- [Development guide](docs/DEVELOPMENT.md) · [File format](docs/FORMAT.md) · [Contributing](CONTRIBUTING.md)
+
+Found a bug or a file that compresses poorly? [Open an issue](https://github.com/rockenrooster/Furl/issues) with your Furl version, the file type and what happened.
+
+Furl is free and open source under the [MIT License](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.md) for other components and their licenses.

@@ -1,4 +1,4 @@
-//! Glyphs from Segoe Fluent Icons. All of these also exist in Segoe MDL2 Assets, the Windows 10 fallback.
+//! Glyphs from Segoe Fluent Icons. All of these also exist in Segoe MDL2 Assets, the Windows 10 fallback, but for two in that of the first versions (`stand_in`).
 use crate::base::kinds::Kind;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -31,6 +31,10 @@ impl Icon {
     pub const Video: Icon = Icon(0xE714);
     pub const Archive: Icon = Icon(0xF012);
     pub const Delete: Icon = Icon(0xE74D);
+    /// A pencil.
+    pub const Edit: Icon = Icon(0xE70F);
+    /// An arrow to the right.
+    pub const Forward: Icon = Icon(0xE72A);
     /// A check mark.
     pub const Test: Icon = Icon(0xE73E);
     pub const Info: Icon = Icon(0xE946);
@@ -73,5 +77,13 @@ impl Icon {
     }
     pub fn is_some(self) -> bool {
         self != Icon::None
+    }
+    /// What to show if the font does not have it: that of Windows 10 1809 lacks these two.
+    pub fn stand_in(self) -> Option<Icon> {
+        match self {
+            Icon::Archive => Some(Icon(0xE7B8)), // a parcel
+            Icon::EyeOff => Some(Icon::Eye),
+            _ => None,
+        }
     }
 }

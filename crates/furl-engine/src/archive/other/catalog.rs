@@ -10,7 +10,7 @@ use std::sync::{Condvar, Mutex};
 
 use super::Originals;
 use super::reader::{plain_path, tidy_name};
-use super::volumes::Volumes;
+use super::volumes::{Known, Volumes};
 use crate::archive::attributes::known_here;
 use crate::archive::contents::{Listing, Target, not_good};
 use crate::archive::index::{Item, MOST_RAW};
@@ -19,7 +19,7 @@ use crate::archive::progress::Status;
 use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::pool::{Pool, Priority, lock, wait};
 use crate::base::{Fault, Res};
-use crate::{Errc, Error, MethodShare, extension_length};
+use crate::{DAMAGED_OR_LOCKED, Errc, Error, MethodShare, extension_length};
 
 /// Which item an entry of the archive belongs to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -201,7 +201,7 @@ impl Catalog {
 
 /// What nobody can know: shares in the size of the archive, as if everything was packed equally well.
 pub fn share_out(list: &mut Listing) -> Res {
-    let packed = Volumes::open(&list.path)?.size();
+    let packed = Volumes::open(&list.path, &Known::default())?.size();
     let info = &mut list.info;
     info.bytes_packed = packed;
     let share = if info.bytes_unpacked != 0 { packed as f64 / info.bytes_unpacked as f64 } else { 0.0 };
@@ -220,7 +220,7 @@ pub fn name_without_ending(path: &Path) -> String {
 
 /// Whoever takes a folder out of an archive that is damaged itself does not see what was in there. Who wants all of it gets the damage as an error.
 pub fn may_lack(damage: &Option<Error>) -> Option<Error> {
-    let detail = "The archive is damaged, so something may be missing.";
+    let detail = "This archive is damaged. Some files may be missing.";
     damage.as_ref().map(|e| Error::new(Errc::NotFound, detail, &e.path))
 }
 
@@ -254,7 +254,11 @@ impl<'a> Outcome<'a> {
         }
         Ok(())
     }
-    pub fn refuse(&self, item: u32, why: Error) -> Res {
+    pub fn refuse(&self, item: u32, mut why: Error) -> Res {
+        if why.code == Errc::WrongPassword {
+            // the archive is open, so it is right for others
+            why.detail = DAMAGED_OR_LOCKED.into();
+        }
         self.target.refuse(item, why.clone())?;
         self.keep(Error { path: self.path(item).to_path_buf(), ..why });
         Ok(())

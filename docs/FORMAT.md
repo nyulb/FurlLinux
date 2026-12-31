@@ -48,12 +48,12 @@ both when packing and when unpacking.
 A new archive is written to a temporary file and renamed when it is complete, so there is never a half-written one. The same goes for an archive that
 is changed, unless it keeps versions.
 
-**Which Furl.** The three bytes behind the flags are for people, and for a later Furl that knows of a mistake of an earlier one. They are no reason to refuse an archive, whatever they are. In archives that keep versions the header says who has written it, and its copy on each page who has written that page.
+**Writer version.** The three bytes after the flags identify the Furl version that wrote the header. They are there for people, and for later versions that know of a bug in an earlier one. Readers must accept any value in these bytes. In archives that keep versions the header says who has written it, and its copy on each page who has written that page.
 
 **Versions.** Furl reads all versions and writes the latest one, 5, from 1.6 on; 1.5 writes version 4. Older versions of Furl say that such an archive was made by a newer one. Up to 1.4 an archive had the first version that could say all there was to say: version 2 (Furl 1.3) as soon as a
 group copied something from another one, which takes more than one group, so more than 256 MB of files; it lists copies in
 another order, allows larger groups, and packs long metadata in parts. Version 3 (Furl 1.4) as soon as something that
-was packed in a file had been opened, see "Streams that are made again". Everything else is the same in these three.
+was packed in a file had been opened, see "Reconstructing compressed streams". Everything else is the same in these three.
 
 Version 4 has all that version 3 has, and in front of the position of its payload every group has a byte that says for which *vintage* of the codecs
 its blocks were made: 0 for those of Furl up to 1.4, 1 for those of 1.5, 2 for the current ones (from version 5 on). Behind the size of its payload stands how many cuts that has: none but in
@@ -65,6 +65,9 @@ vintage, see "Streams that are made again", as well as pictures of GIF files and
 
 Checksums are 64 bits, not cryptographic (`base/hash.rs`). Those of the index, the sheets and the pages cover the bytes in the file. That of a block covers what the codec has made, before that is encrypted, and the index
 keeps the lower 32 bits. So damage is noticed before anything is decoded. Files have a second checksum over their contents: hashes of every megabyte, combined with the size.
+
+A matching checksum doesn't prove that two files are identical. The hash adds up sixteen 128-byte blocks before mixing them, and a sum ignores order. So it misses two 8-byte numbers that are swapped within 2 KB, if both are in the same column of those blocks, and a count that moves from one to
+another (3 and 4 become 2 and 5). In files full of such numbers, that affects 1-6% of small edits. Random damage is still detected. Compare the contents before treating two files as identical, as Furl does. In version 6, the hash will include the position of each block.
 
 **Encryption** (optional) covers contents, names, sizes and all other metadata. Every block and the index are sealed on
 their own with AES-256-GCM: 12 random bytes of nonce, ciphertext, 16 bytes of tag. The key comes from the password (UTF-8)
@@ -81,10 +84,10 @@ What something is and where it belongs is authenticated along with it, so nothin
 
 "The header" is its first 56 bytes without the checksum of the index, so six numbers. Nobody can change it without the password then, or say that the index lies elsewhere. An update keeps old groups as they are, so for
 blocks it is the vintage of their group that counts, 2 or an older one. A page of version 4 has zeros where later ones have the copy, and can still be the one that counts when the header says 5 already. The copy on an encrypted page has to be the
-header of the archive, but its version may be a lower one, or on a page with the count 0 a higher one, and it says which Furl has written this page, not the header. If a page has the right checksum and cannot be opened, or has another copy, somebody has changed it, and the other one counts, see "Archives that keep versions".
+header of the archive, but its version may be a lower one, or on a page with the count 0 a higher one, and it says which Furl has written this page, not the header. If a page has the right checksum and cannot be opened, or has another copy, somebody has changed it, and the other one counts, see "Versioned archives".
 What none of this prevents: whoever has a copy of an earlier state of an archive can put that back as a whole, and the same goes for a copy that somebody else has gone on with. Nothing in the file tells.
 
-**Archives that unpack themselves** (`archive/program.rs`, usually called "name.furl.exe") are a program with an archive behind it:
+**Self-extracting archives** (`archive/program.rs`, usually called "name.furl.exe") contain a Windows program, optional settings and the archive data, in that order:
 
 | | |
 |---|---|
@@ -161,7 +164,7 @@ blocks of the same lane that copy from it, directly or by way of others; all pie
 of it stands in the index, but for what LZ blocks need of each other, which only decoding them tells. Stored bytes do not need each other, so in such a block the checksums of the files tell which of them are good, unless it is encrypted.
 Every file that has none of the lost bytes comes out whole, and its own checksum says so.
 
-## Archives that keep versions
+## Versioned archives
 
 `archive/ledger.rs`, `archive/older.rs`; from version 4 on
 
@@ -204,7 +207,7 @@ they are.
 
 **Sheets** are packed like half an index in version 2 and never change. No two in an archive ever have the same number, not even when one is gone.
 
-- *Versions:* how many, then for each: its number, the time when its files were listed, a byte with the level, comment, numbers of files and folders, bytes in all files, in those that
+- *Versions:* how many, then for each: its number, the time when its files were listed (from Furl 1.7 on, an odd number says that files were only added to the version before or taken out of it, so nobody has looked at the others), a byte with the level, comment, numbers of files and folders, bytes in all files, in those that
   were new or had changed, and that came into the archive for it, how many files could not be read, how many versions before it the one lies that its list is told as a difference
   to (0: the list is complete), and the sheet with that list.
   From version 5 on, the byte with the level has 128 more, and the number of the Furl that has made this version follows it: 65536 for each 1 in the first part, 256 in the second, 1 in the third, so 67072 is Furl 1.6.0. 64 more say that this version vouches for the contents of its files. Up to
@@ -212,6 +215,11 @@ they are.
   not, such files are read again as soon as none of these inputs is out of reach. If files are added to a version or taken out, the new one vouches if the old one did.
 - *Lists:* how many entries of the other version's list have gone, for each how many stay between it and the one before, then the new ones like the second half of an index. A list is in the order of the
   stream; before that come all folders, then all empty files, both by name.
+  Bit 3 of the attributes (`8`), which no file has on Windows, says that nobody has looked at this file for this version, or at anything in this folder, because it was out of reach: everything there is as in the version before (from Furl 1.7 on). Whoever
+  adds the next version compares it with the last one that has looked. A reader ignores that bit.
+  From Furl 1.7.1 on, files with something in them have a mark that says which file on the disk that was (`io::which_of`). If there is a mode, it stands in the bits 6 to 14, from 1 to 511. Otherwise it is the upper half: 170000 octal, which is no
+  kind of file, and 12 bits. Whoever adds the next version reads a file if it is another one than before, and all files in a folder in which at least half are others, whatever size and date say. A folder with only one or two files says little by itself, so there it counts what is around it. Without a mark, nobody knows which file it was. How a mark is
+  made is up to the program that writes it: if two of them do that in different ways, some files are read once more than necessary. A reader ignores marks.
 - *Groups:* like the first half of an index, without what stands there in front of the groups. The first group of a sheet counts its place in memory from 0.
 - *Fingerprints:* how many, the gaps between them (in the memory of all groups, see "Contents behind files"), their sizes, and of each the first 24 bytes of SHA-256. A fingerprint stands for a piece of a group, 64 KB on average, that is the
   group's own from the first byte to the last, so that a later group can copy it. Pieces are cut at places that depend on the content alone, and at every multiple of
@@ -356,7 +364,7 @@ instructions it has. If a piece has both this and operands, the operands were ta
 codes displacements, immediates and jump targets with models that know the instruction. The tables linkers add (exception
 table, relocations, ...) get their own models.
 
-## Streams that are made again
+## Reconstructing compressed streams
 
 `archive/opened.rs`, `codec/replay`; from version 3 on
 

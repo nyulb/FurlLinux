@@ -108,6 +108,7 @@ fun SettingsScreen(furl: Furl, start: (Intent) -> Unit) = LocalColors.current.le
             LEVELS.take(if (settings.ultra) 4 else 3).forEachIndexed { i, words -> LevelCard(words, settings.level == i + 1) { settings.level = i + 1 } }
             HorizontalDivider(Modifier.padding(top = 18.dp), color = c.line)
             SwitchRow(stringResource(R.string.offer_ultra), stringResource(R.string.level_ultra_note), settings.ultra) { settings.ultra = it }
+            SwitchRow(stringResource(R.string.prove), stringResource(R.string.prove_note), settings.prove) { settings.prove = it }
             if (settings.processors > 1) {
                 val used = if (settings.threads == 0) settings.processors else settings.threads
                 val words = if (used == settings.processors) stringResource(R.string.all_cores, count(used)) else stringResource(R.string.some_cores, count(used), count(settings.processors))

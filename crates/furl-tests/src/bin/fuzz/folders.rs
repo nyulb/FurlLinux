@@ -47,7 +47,7 @@ pub fn run(seconds: f64) {
     let desk = Desk::new();
     let folder = desk.more.join("folder");
     let mut content = Content::new("folders");
-    let usual = [PATIENCE.file.load(Relaxed), PATIENCE.folder.load(Relaxed)];
+    let usual = [&PATIENCE.file, &PATIENCE.folder, &PATIENCE.few].map(|x| x.load(Relaxed));
     run_cases("folders", seconds, |rng| {
         content.rng = Rng::from(rng.number());
         let mut files = a_folder(&mut content);
@@ -57,7 +57,9 @@ pub fn run(seconds: f64) {
         let megabytes = *rng.pick(&[0, 0, 1, 2]);
         let _small = (megabytes != 0).then(|| SmallGroups::of(megabytes));
         // as for large files, and as for large folders
-        PATIENCE.file.store(*rng.pick(&[usual[0], 0]), Relaxed);
+        let are_large = rng.one_in(2);
+        PATIENCE.file.store(if are_large { 0 } else { usual[0] }, Relaxed);
+        PATIENCE.few.store(if are_large { 0 } else { usual[2] }, Relaxed);
         PATIENCE.folder.store(*rng.pick(&[usual[1], u64::MAX]), Relaxed);
         let password = if rng.one_in(6) { "secret" } else { "" };
         let threads = *rng.pick(&[1, options().threads]);
@@ -107,6 +109,7 @@ pub fn run(seconds: f64) {
     });
     PATIENCE.file.store(usual[0], Relaxed);
     PATIENCE.folder.store(usual[1], Relaxed);
+    PATIENCE.few.store(usual[2], Relaxed);
     clear(&folder);
     print_tally();
 }

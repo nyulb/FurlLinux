@@ -32,7 +32,7 @@ Recent archives
 Furl files
 压缩文件
 
-Drop files here to furl them
+Drop files here to "furl" them into an archive
 将文件拖到此处进行压缩
 
 or open an archive to look inside
@@ -126,7 +126,7 @@ Modified
 Type
 类型
 
-top folder
+root folder
 顶层文件夹
 
 Folder
@@ -141,7 +141,7 @@ Files in the archive
 More folders
 更多文件夹
 
-Top of {}
+Root of {}
 {} 的顶层
 
 Unfurl
@@ -168,10 +168,10 @@ Search the archive
 Delete from the archive
 从压缩包中删除
 
-Read everything and check it
+Check the archive for errors
 读取并校验全部内容
 
-What was in it before, and what comes next
+View and manage saved versions
 查看以前的内容，并添加新版本
 
 Up one folder
@@ -195,16 +195,16 @@ no files
 , protected
 ，已加密
 
-. Its newest state cannot be read
+. Furl couldn't read the latest changes
 。无法读取其最新状态
 
-. Damaged, something may be missing
+. This archive is damaged. Some files may be missing
 。已损坏，内容可能不完整
 
 {} selected, {}
 已选择 {} 项，{}
 
-Extract to the folder of the archive
+Extract to the same folder as the archive
 解压到压缩包所在文件夹
 
 Extract to a new folder beside the archive
@@ -228,22 +228,22 @@ Sort by date
 Sort by size
 按大小排序
 
-Show in its folder
+Open containing folder
 在其文件夹中显示
 
 Copy name
 复制名称
 
-It takes up {} unpacked.
+Uncompressed size: {}.
 解压后占用 {}。
 
-That is {}, {} unpacked.
+{} ({} uncompressed).
 共 {}，解压后为 {}。
 
 This cannot be undone.
 此操作无法撤销。
 
-Earlier versions keep what they have.
+Earlier versions won't change.
 较早的版本保持不变。
 
 Files outside the archive are not touched.
@@ -255,10 +255,10 @@ Delete {} from this archive?
 Only the latest version can be changed
 只能更改最新版本
 
-{} archives can only be read
+{} archives are read-only
 {} 压缩包只能读取
 
-This {} archive can only be read
+This {} archive is read-only
 此 {} 压缩包只能读取
 
 Release to add {} to {}
@@ -273,7 +273,7 @@ Results for "{}"
 Nothing found
 未找到任何内容
 
-Try fewer letters, or a pattern like *.png
+Try a shorter search or a pattern like *.png
 请减少字符，或使用 *.png 之类的通配符
 
 This archive is empty
@@ -340,10 +340,10 @@ Best for almost everything
 Maximum
 最强
 
-Smallest file
+Smaller archives
 文件最小
 
-Small, and quick to unpack
+Small and quick to unpack
 体积小，解压也快
 
 Ultra
@@ -364,7 +364,7 @@ Level
 Store
 仅打包
 
-The two passwords are not the same.
+Passwords don't match.
 两次输入的密码不一致。
 
 File names are encrypted too.
@@ -376,7 +376,7 @@ File names stay readable.
 Easy to guess
 容易猜到
 
-Could be longer
+Try a longer password
 可以再长一些
 
 Strong
@@ -388,10 +388,10 @@ Very strong
 {} and {}
 {} 和 {}
 
-Later ones only take what has changed
+Each new version stores only the changes
 后续版本只保存有变化的内容
 
-Only a file that goes into the archive can be opened afterwards.
+Choose a file you've added to the archive.
 只能打开压缩包中包含的文件。
 
 Name of the archive
@@ -406,7 +406,7 @@ Save the archive in
 Next to the files
 文件所在位置
 
-Open afterwards
+Open after extraction
 解压后打开
 
 Nothing
@@ -424,13 +424,13 @@ Password
 Repeat password
 重复密码
 
-Choose another kind of archive
+Choose an archive format
 选择其他压缩格式
 
-Opened when somebody has unpacked it, a setup.exe for example
+Suggest a file to open after extraction, such as setup.exe
 解压完成后打开的文件，例如 setup.exe
 
-Browse for the file to open afterwards
+Choose a file to open after extraction
 选择解压后要打开的文件
 
 Add the files first.
@@ -439,31 +439,31 @@ Add the files first.
 Format: {}
 格式：{}
 
-TAR does not compress
+TAR stores files without compression
 TAR 不压缩
 
 Only on Windows 11
 仅限 Windows 11
 
-Only with 7z.dll, which is missing
+Missing 7z.dll
 需要 7z.dll，但该文件缺失
 
-Not with {}, only with Furl
+{} doesn't support versions. Use .furl instead.
 {} 不支持，仅 Furl 格式支持
 
-Not with {}, only with {}
+{} doesn't support passwords. Supported formats include {}.
 {} 不支持，仅 {} 支持
 
 Give the archive a name.
 请输入压缩包名称。
 
-A name cannot contain{}
+File names can't contain{}
 名称不能包含{}
 
-That is not a folder on this PC.
-这不是此电脑上的文件夹。
+Enter a full folder path, such as {}.
+请输入完整的文件夹路径，例如 {}。
 
-Type a password, or turn protection off.
+Type a password or turn off password protection.
 请输入密码，或关闭密码保护。
 
 Add files
@@ -481,7 +481,7 @@ Create the archive
 {} does not exist yet.
 {} 尚不存在。
 
-The folder could not be made
+Couldn't create the folder
 无法创建文件夹
 
 Make a new folder?
@@ -493,16 +493,16 @@ Make folder
 {} already exists
 {} 已存在
 
-Add this to it as its next version, or give the new archive another name?
+Add a version to this archive? “Keep both” saves a separate archive under a new name.
 将此内容添加为下一个版本，还是为新压缩包另取名称？
 
-It keeps versions. Add this as the next one, give the new archive another name, or replace the old one with all its versions?
+Replacing this archive deletes all its versions. Add a version to keep the history, or keep both archives.
 该压缩包保留了多个版本。要添加为下一个版本、为新压缩包另取名称，还是替换旧压缩包及其所有版本？
 
-It is no Furl archive, so this cannot become a version of it. Give the new one another name?
+This file can't store versions. Choose “Keep both” to save the new archive under a different name.
 它不是 Furl 压缩包，因此无法添加版本。要为新压缩包另取名称吗？
 
-Replace it, or give the new archive another name?
+Replace the existing archive? “Keep both” saves the new archive under a different name.
 替换它，还是为新压缩包另取名称？
 
 Add version
@@ -525,7 +525,7 @@ Counting... {}
 
 # ---- questions
 
-That password does not open this archive.
+That password didn't work. Try again.
 此密码无法打开该压缩包。
 
 Password needed
@@ -534,13 +534,13 @@ Password needed
 Type the password for {}.
 请输入 {} 的密码。
 
-Do the same for the rest
+Do this for all remaining files
 其余文件也这样处理
 
 Newer
 较新
 
-Already there
+Existing file
 已有文件
 
 In the archive
@@ -549,22 +549,22 @@ In the archive
 In {}
 位于 {}
 
-leads to {}
+points to {}
 指向 {}
 
 Links
 链接
 
-{} links lead out of what you chose
+{} links point outside your selection
 有 {} 个链接指向所选内容之外
 
-Should what is there go into the archive as well?
+Include the files and folders these links point to?
 是否也将其指向的内容放入压缩包？
 
-{} more links lead elsewhere
+{} more links point outside your selection
 还有 {} 个链接指向其他位置
 
-Found in what you have just included. Should what is there go into the archive as well?
+Furl found more links in the folders you included. Add the files and folders they point to?
 在您刚才包含的内容中发现。是否也将其指向的内容放入压缩包？
 
 Include
@@ -575,7 +575,7 @@ Leave out
 
 # ---- what is known about an archive
 
-How it was packed
+Compression methods
 压缩方式
 
 Location
@@ -593,7 +593,7 @@ all versions
 {}, {}packed to {}
 {}，{}压缩为 {}
 
-{}, since {}. This is number {}
+{} since {}. Viewing version {}
 {}，始于 {}。当前为第 {} 个版本
 
 Duplicates
@@ -602,19 +602,19 @@ Duplicates
 {} stored only once
 {} 只存储一次
 
-None, only packaged
+No compression
 无，仅打包
 
-Opens then
+Opens after extraction
 解压后打开
 
 None
 无
 
-Password, file names included
+Files and names encrypted
 密码保护，包括文件名
 
-Password, but not for file names
+Files encrypted, names visible
 密码保护，不包括文件名
 
 Protection
@@ -626,7 +626,7 @@ Format
 {}, version {}, {}
 {}，版本 {}，{}
 
-{}, can only be read
+{} (read-only)
 {}，只能读取
 
 Comment
@@ -638,7 +638,7 @@ Comment
 Details
 详细信息
 
-Kind: {}
+Type: {}
 类型：{}
 
 {} error {}: {}
@@ -688,13 +688,13 @@ not supported
 
 # ---- while it works
 
-Leaves the disk and the processor to others until you resume
+Pause until you're ready to resume
 暂停占用磁盘和处理器，直到您继续
 
-Goes on, but lets everything else on this PC go first
+Let other apps use the CPU and disk first
 继续运行，但优先让此电脑上的其他程序使用资源
 
-Takes all that it can get again
+Run at full speed again
 重新使用全部可用资源
 
 Furling
@@ -739,10 +739,10 @@ Resume
 Skipped files
 跳过的文件
 
-What Furl uses of all {} processor threads
+Furl's CPU usage across {} threads
 Furl 在全部 {} 个处理器线程中的占用
 
-What Furl uses of the {} in this PC
+Furl's memory usage ({} total RAM)
 Furl 在此电脑 {} 内存中的占用
 
 Cancelling...
@@ -805,6 +805,9 @@ Looking inside...
 Finishing...
 正在收尾...
 
+Testing the archive...
+正在测试压缩包...
+
 {}, paused
 {}，已暂停
 
@@ -820,11 +823,14 @@ Not everything was extracted
 This archive is damaged
 此压缩包已损坏
 
-{} in order
+Successfully checked: {}
 {}完好
 
-The newest state cannot be read
+Couldn't read the latest changes
 无法读取最新状态
+
+Some files could not be tested
+部分文件无法测试
 
 This archive could not be tested
 无法测试此压缩包
@@ -832,19 +838,25 @@ This archive could not be tested
 The archive was not changed
 压缩包未更改
 
-Change and try again
+Edit and try again
 修改后重试
 
-What could be read is in {}, but something may be missing.
-可读取的内容已保存在 {}，但可能不完整。
+Furl couldn't recover any of the files. Existing files weren't changed.
+Furl 未能恢复任何文件。现有文件未更改。
+
+Furl didn't replace existing files, because recovered files may be damaged. To get them all, extract to an empty folder.
+恢复的文件可能已损坏，因此 Furl 未替换现有文件。若要获取所有恢复的文件，请解压到空文件夹。
+
+Furl saved the files it could recover in {}. Some files may be missing or damaged.
+可读取的内容已保存在 {}，但部分文件可能缺失或已损坏。
 
 No problems found
 未发现问题
 
-Everything could be read
+Furl could read all the files
 全部内容均可读取
 
-This archive has no checksums, so damage inside a file would not show.
+This archive has no checksums. Furl can't verify file contents.
 此压缩包没有校验和，因此无法发现文件内部的损坏。
 
 {} checked in {}
@@ -856,7 +868,7 @@ This archive has no checksums, so damage inside a file would not show.
 Unfurled in {}
 解压完成，用时 {}
 
-An older state was unfurled
+Unfurled an earlier version
 解压的是较早的状态
 
 Done in {}
@@ -864,6 +876,18 @@ Done in {}
 
 {}, {}, extracted to {}
 {}，{}，已解压到 {}
+
+It was there already
+它原本就已存在
+
+All of them were there already
+这些文件原本就已全部存在
+
+1 of them was there already
+其中 1 个原本就已存在
+
+{} of them were there already
+其中 {} 个原本就已存在
 
 Furled in {}
 压缩完成，用时 {}
@@ -874,28 +898,31 @@ Version {} created in {}
 Archive created in {}
 压缩包已创建，用时 {}
 
-Version {}. Nothing in the files has changed
-版本 {}。文件内容没有变化
+Version {}. No new file data
+版本 {}。无新增数据
 
-Version {}. {} were new or had changed and take up {}
+Version {}. New or changed files total {}. The archive grew by {}
 版本 {}。{} 为新增或已更改，占用 {}
 
-{} became {}
+{} before compression, {} in the archive
 {} 压缩为 {}
 
-Something with that name came first, so it is called {}
+That name was taken, so Furl saved the archive as {}
 已有同名文件，因此命名为 {}
 
-CPU on average
+Tested, no problems found
+已测试，未发现问题
+
+Average CPU
 CPU 平均
 
-CPU at most
+Peak CPU
 CPU 最高
 
-RAM at most {}
+Peak RAM: {}
 内存最高 {}
 
-RAM at most
+Peak RAM
 内存最高
 
 # ---- settings
@@ -918,22 +945,28 @@ Language
 Compact UI
 紧凑界面
 
-Everything is a little smaller in all windows, so that more fits into them
+Reduce spacing to fit more on screen
 所有窗口中的元素都会略微缩小，以显示更多内容
 
 New archives
 新压缩包
 
-Level for new archives
+Default compression level
 新压缩包的级别
 
 Ultra level (experimental)
 极限级别（实验性）
 
-Makes text smaller still. Slow, also for whoever unpacks it.
+Makes archives smaller still, but they take longer to create and extract
 可进一步减小文本体积，但压缩和解压都很慢。
 
-New archives go
+Test new archives
+测试新压缩包
+
+Unpacks everything once more. If anything is wrong, the old archive stays. Takes a little longer.
+再完整解压一遍。如有任何错误，原有压缩包保持不变。耗时稍长。
+
+Save new archives
 新压缩包保存到
 
 In a folder
@@ -948,10 +981,10 @@ Choose a folder
 Put new archives in
 新压缩包放入
 
-Processor use
+CPU threads
 处理器占用
 
-Processor cores to use
+Number of CPU threads to use
 使用的处理器核心
 
 all {} threads
@@ -969,10 +1002,10 @@ Open .furl files with Furl
 Show Furl in the right-click menu
 在右键菜单中显示 Furl
 
-Also for ZIP, 7z, RAR, TAR and others
+Include ZIP, 7z, RAR, TAR and other formats
 也用于 ZIP、7z、RAR、TAR 等格式
 
-Adds Furl to their menus. The program that opens them stays the same.
+This won't change your default apps.
 将 Furl 添加到其右键菜单，默认打开程序保持不变。
 
 Default apps...
@@ -981,10 +1014,10 @@ Default apps...
 Small window closes after
 小窗口自动关闭
 
-How long the small window of a job stays when it is done
+Close the progress window after a successful task
 任务完成后小窗口停留的时间
 
-The window for jobs from the right-click menu, when everything went well
+Applies to successful tasks started from the right-click menu
 从右键菜单启动的任务顺利完成后的窗口
 
 Never
@@ -999,16 +1032,16 @@ Check for updates
 Look for updates when Furl starts
 Furl 启动时检查更新
 
-For everybody who uses this PC. Windows asks for permission.
+This affects everyone who uses this PC. Windows will ask for permission.
 适用于此电脑的所有用户。Windows 会请求许可。
 
-Windows only lets you say yourself what opens ZIP, 7z, RAR and others
+Choose which app opens ZIP, 7z, RAR and other archives in Windows Settings
 Windows 只允许您自己指定用什么程序打开 ZIP、7z、RAR 等文件
 
 {} did not allow that change.
 {} 不允许此更改。
 
-Turn on one of the two above first
+Turn on “Open .furl files with Furl” or “Show Furl in the right-click menu” first
 请先开启上面两项之一
 
 Checking...
@@ -1017,22 +1050,22 @@ Checking...
 Furl is up to date
 Furl 已是最新版本
 
-Opens RAR, 7z and others with the library of 7-Zip (GNU LGPL, 7-zip.org).
+Furl uses 7-Zip to open RAR, 7z and other formats (GNU LGPL, 7-zip.org).
 使用 7-Zip 的库（GNU LGPL，7-zip.org）打开 RAR、7z 等格式。
 
 # ---- versions
 
-On screen
+Viewing
 当前显示
 
-One version has to stay
+Keep at least one version
 必须保留一个版本
 
 , {} could not be read
 ，{} 无法读取
 
-nothing changed
-没有变化
+no new data
+无新增数据
 
 everything new
 全部为新内容
@@ -1040,35 +1073,86 @@ everything new
 {} changed
 {} 已更改
 
+all files read
+已读取所有文件
+
+{} of changes
+{} 的更改
+
 {} added
 增加 {}
 
-, on screen
+, currently open
 ，当前显示
 
 Versions of {}
 {} 的版本
 
-This archive keeps no versions so far. If you add one, what is in it now stays as the first version. Each new one only takes what has changed, and you can look into all of them and extract them.
+Add a version to save the current contents as version 1. Each new version stores only the changes. You can open or extract any version.
 此压缩包目前没有保留版本。添加版本后，现有内容将作为第一个版本保留。每个新版本只保存有变化的内容，您可以查看和解压所有版本。
 
 New version...
 新版本...
 
-{} versions take {} together.
+{} versions, {} total.
 {} 个版本共占用 {}。
 
-Look into it
+Browse this version
 查看内容
 
-Extract what it has to a folder
+Extract this version to a folder
 将其内容解压到文件夹
 
-Add what has changed since the last one
+Save changes as a new version
 添加自上一版本以来的变化
 
-Take them out of the archive
+Delete selected versions
 从压缩包中移除
+
+Changes
+更改
+
+What has changed
+更改了哪些内容
+
+Which files are different from the version before, or between two of them
+哪些文件与上一个版本不同，或在选中的两个版本之间不同
+
+Changes in version {}
+版本 {} 中的更改
+
+Since version {} of {}: {}.
+与版本 {0}（{1}）相比：{2}。
+
+No file is different from version {} of {}.
+与版本 {0}（{1}）相比，没有任何文件不同。
+
+{} new
+{} 个新增
+
+{} moved
+{} 个已移动
+
+{} gone
+{} 个已删除
+
+New
+新增
+
+Changed
+已更改
+
+Moved
+已移动
+
+Gone
+已删除
+
+{} before
+之前为 {}
+
+from {}
+原位置：{}
 
 Delete version {}?
 删除版本 {}？
@@ -1076,7 +1160,7 @@ Delete version {}?
 Delete {} versions?
 删除 {} 个版本？
 
-Files that no other version has are gone then. The other versions stay as they are. This cannot be undone.
+Files unique to the selected versions will be permanently deleted. Other versions won't change.
 仅存在于这些版本中的文件将会丢失，其他版本保持不变。此操作无法撤销。
 
 # ---- updates
@@ -1084,7 +1168,7 @@ Files that no other version has are gone then. The other versions stay as they a
 Furl {} is available
 Furl {} 已发布
 
-What is new
+What's new
 新增内容
 
 Downloading... {}%
@@ -1102,7 +1186,7 @@ Update now
 Later
 以后再说
 
-Wait until Furl has finished what it is doing.
+Wait for Furl to finish the current task.
 请等待 Furl 完成当前任务。
 
 Stopping the download...
@@ -1114,10 +1198,10 @@ Open download page
 Try again
 重试
 
-This copy was not put here by the installer, so it cannot replace itself.
+This copy of Furl can't update automatically. Download the latest version manually.
 此副本不是由安装程序安装的，因此无法自行更新。
 
-Windows asks for permission. Then Furl closes for a moment and opens again.
+Windows will ask for permission. Furl will restart after the update.
 Windows 会请求许可，然后 Furl 会短暂关闭并重新打开。
 
 Installing...
@@ -1132,52 +1216,52 @@ Furl 已更新到 {}。
 The update was not installed.
 未安装更新。
 
-The furl command is still working. Try again when it is done.
+The furl command is still running. Try again when it finishes.
 furl 命令仍在运行，请在其完成后重试。
 
-The installer is not there any more. Download it again.
+Furl couldn't open the installer. Download it again.
 安装程序已不存在，请重新下载。
 
-The installer is not what it should be. Download it again.
+Furl couldn't verify the installer. Download it again.
 安装程序不正确，请重新下载。
 
 Windows did not allow the installer to start.
 Windows 不允许启动安装程序。
 
-GitHub does not answer that many questions. Try again in an hour.
+GitHub declined the update check. Try again in an hour.
 GitHub 暂时限制了请求次数，请一小时后重试。
 
-GitHub's answer makes no sense.
+Furl couldn't read the latest version number from GitHub.
 无法理解 GitHub 的回应。
 
-GitHub does not answer (error {}).
+GitHub returned error {}.
 GitHub 没有响应（错误 {}）。
 
-GitHub cannot be reached. Check the internet connection.
+Couldn't reach GitHub. Check your internet connection.
 无法连接 GitHub，请检查网络连接。
 
 The server sent something unexpected.
 服务器返回了意外的内容。
 
-The server did not answer in time.
+The request timed out.
 服务器响应超时。
 
 The connection was interrupted.
 连接已中断。
 
-There is no secure connection to the server.
+Furl couldn't connect to the server securely.
 无法与服务器建立安全连接。
 
-The network does not work (error {}).
+Network error {}.
 网络不可用（错误 {}）。
 
 The download was stopped.
 下载已停止。
 
-The download could not be written to the disk.
+Couldn't save the download to disk.
 无法将下载内容写入磁盘。
 
-The download is not what it should be.
+Furl couldn't verify the downloaded update.
 下载的文件不正确。
 
 There is no room for the download.
@@ -1191,10 +1275,10 @@ Opening {}
 {} could not be opened
 无法打开 {}
 
-Cancelled. The archive is as it was.
+Cancelled. The archive is unchanged.
 已取消。压缩包保持原样。
 
-Cancelled. No archive was left behind.
+Cancelled. No archive was created.
 已取消。没有留下压缩包。
 
 Cancelled
@@ -1224,22 +1308,22 @@ Replace "{}"?
 Replace {}?
 替换 {}？
 
-The archive already has something with that name in this folder.
+This folder in the archive already contains an item with that name.
 压缩包的此文件夹中已有同名内容。
 
-There is no room for temporary files.
+Not enough disk space for temporary files.
 没有存放临时文件的空间。
 
 The file could not be opened
 无法打开文件
 
-{} has nothing to open {} with.
-{} 没有可打开 {} 的程序。
+No app is set up to open {}.
+Windows 没有可打开 {} 的程序。
 
 {} could not be extracted
 无法解压 {}
 
-That did not work. Try again later.
+The update failed. Try again later.
 操作未成功，请稍后重试。
 
 That did not work
@@ -1254,10 +1338,10 @@ Stop
 The unfinished archive will be removed.
 未完成的压缩包将被删除。
 
-Files that are already extracted stay where they are.
+Files already extracted will stay in the destination folder.
 已解压的文件会保留在原处。
 
-The archive stays as it was.
+The archive will stay unchanged.
 压缩包保持原样。
 
 Stop creating {}?
@@ -1275,7 +1359,7 @@ Stop changing {}?
 Keep going
 继续执行
 
-The archive is still being read.
+Furl is still reading the archive.
 仍在读取压缩包。
 
 The archive is not open.
@@ -1339,7 +1423,7 @@ Windows 不允许访问 {}。
 There is not enough space on the disk.
 磁盘空间不足。
 
-{} is not an archive that Furl can open.
+Furl can't open {} as an archive.
 {} 不是 Furl 可以打开的压缩包。
 
 {} was made by a newer version of Furl.
@@ -1351,6 +1435,9 @@ There is not enough space on the disk.
 {} is protected with a password.
 {} 受密码保护。
 
+This file is damaged, or it has a different password.
+此文件已损坏，或使用了其他密码。
+
 The password is not correct.
 密码不正确。
 
@@ -1360,37 +1447,37 @@ There is not enough memory.
 The request is not valid.
 请求无效。
 
-{} needs something that Furl does not support.
+{} requires a feature Furl doesn't support.
 {} 使用了 Furl 不支持的功能。
 
 Reading or writing failed.
 读取或写入失败。
 
-Small and quick, hides names behind the password
+A password also protects file names
 体积小、速度快，设置密码时可隐藏文件名
 
-Unpacks itself, for people without Furl
+Runs on Windows without Furl
 可自行解压，适合没有 Furl 的用户
 
-Opens everywhere without any program
+Works with most operating systems
 无需其他程序即可在任何地方打开
 
 For people who use 7-Zip
 适合使用 7-Zip 的用户
 
-Usual on Linux and macOS
+Common on Linux and macOS
 Linux 和 macOS 上常用
 
 For older Linux systems
 适合较旧的 Linux 系统
 
-Only puts files together
+Groups files without compression
 仅将文件打包在一起
 
 The archive is damaged.
 压缩包已损坏。
 
-There is no version {}: this archive does not keep any.
+Can't open version {}. This archive has no version history.
 没有版本 {}：此压缩包不保留版本。
 
 Links are not extracted.
@@ -1399,106 +1486,124 @@ Links are not extracted.
 Links and devices are not extracted.
 不解压链接和设备。
 
-A link that is there already leads to another place.
+An existing link points to a different location.
 已有的链接指向其他位置。
 
 This would replace the archive itself. Extract it to another folder.
 这会替换压缩包本身，请解压到其他文件夹。
 
-This link leads nowhere.
+This link has no valid target.
 此链接没有指向任何位置。
 
-A checksum does not agree.
+Checksum mismatch.
 校验和不匹配。
 
-The archive is damaged in a place that this file needs.
+Part of the archive needed to extract this file is damaged.
 此文件所需的压缩包部分已损坏。
+
+The disk can't read part of this file.
+磁盘无法读取此文件所需的部分。
+
+The disk can't read part of this archive, so nothing was changed. Copy important files to another disk first.
+磁盘无法读取此压缩包所需的部分，因此未对其做任何更改。请先将重要文件复制到另一个磁盘。
+
+A file only unpacked correctly on the second try. This PC's memory may be faulty. To test it, search for "Windows Memory Diagnostic" in the Start menu.
+有文件第一次解压出错，第二次才正确。这台电脑的内存可能有故障：请在“开始”菜单中搜索“Windows 内存诊断”并进行检测。
+
+This file was already damaged when the archive was made.
+压缩包与制作时完全一致，但此文件在压缩时已经出错。
+
+The disk this archive is on is failing. Copy important files to another disk first.
+存放此压缩包的磁盘正在发生故障，请先将重要文件复制到另一个磁盘。
 
 This name cannot be used in an archive.
 此名称不能用于压缩包。
 
-This archive has no password, and what is added to it cannot have one either. Nothing was changed. Make a new archive with the password, or add it without one.
+This archive isn't encrypted. Furl didn't add any files. Create a new archive with a password or add the files without encryption.
 此压缩包没有密码，因此添加的内容也不能设置密码。未做任何更改。请使用密码新建压缩包，或不使用密码添加。
 
-Archives of this kind can be opened, but not made.
+Furl can open this format but can't create it.
 此类压缩包可以打开，但不能创建。
 
-{} archives like this one can only be read.
+This type of {} archive is read-only.
 此类 {} 压缩包只能读取。
 
 There is nothing to add.
 没有可添加的内容。
 
-This archive does not keep versions.
+This archive has no version history.
 此压缩包不保留版本。
 
 There is no version {} in this archive.
 此压缩包中没有版本 {}。
 
-One version has to stay. To get rid of all of them, delete the archive.
+Keep at least one version. To remove all versions, delete the archive.
 必须保留一个版本。要删除所有版本，请删除压缩包。
 
 Writing failed.
 写入失败。
 
-Somebody else has made or changed this archive in the meantime. It stays as it is now, without what was to go into it here. Try again.
+The archive changed while Furl was working. Your changes weren't saved. Try again.
 此压缩包在此期间已被其他程序创建或更改。它将保持现状，本次内容未放入。请重试。
 
-What this link leads to was not found.
+Couldn't find the file or folder this link points to.
 未找到此链接指向的内容。
 
-This leads to a whole drive, which was left out.
+Furl skipped this link because it points to an entire drive.
 此链接指向整个驱动器，已将其排除。
 
-This link leads back to a folder that it lies in, and was not followed.
+Furl skipped this link because it points back to a folder that contains it.
 此链接指回其所在的文件夹，因此未跟随。
 
-Windows does not take this name for a file.
+Windows doesn't allow this file name.
 Windows 不接受此文件名。
 
-This name is too long for the disk.
+This file name is too long for the file system.
 此名称过长，磁盘无法使用。
 
-Furl or the disk has made a mistake: what was written cannot be read. It does not count, and does no harm to the archive.
+Furl couldn't read back the data it wrote. The archive hasn't changed.
 Furl 或磁盘出现错误：无法读取刚写入的内容。该内容不会生效，也不会损坏压缩包。
 
-This archive does not say how large its files are.
+The test has shown that not everything would come out again as it was packed, so this was not kept. The memory or a disk of this PC may be faulty.
+测试发现并非所有内容都能原样解压，因此未予保留。这台电脑的内存或磁盘可能有故障。
+
+This archive doesn't list file sizes.
 此压缩包未说明其中文件的大小。
 
-The archive is damaged, so something may be missing.
+This archive is damaged. Some files may be missing.
 压缩包已损坏，因此内容可能不完整。
 
-The library of this system does not do what was expected.
+The system library returned an unexpected result.
 系统库的行为与预期不符。
 
-This archive is encrypted in a way that Furl does not support.
+Furl doesn't support this archive's encryption method.
 此压缩包使用了 Furl 不支持的加密方式。
 
-This archive uses a method that Furl does not support.
+Furl doesn't support this archive's compression method.
 此压缩包使用了 Furl 不支持的压缩方法。
 
-This archive is packed with {}, which Furl does not support.
+Furl doesn't support {} compression.
 此压缩包使用 {} 压缩，Furl 不支持该压缩方法。
 
 {} files could not be tested
 {} 个文件无法测试
 
-This is another name of a file that is not in the archive.
+The file this hard link refers to is missing from the archive.
 这是一个不在压缩包中的文件的另一名称。
 
-Something follows behind the end of this archive, so it cannot be changed.
+Furl can't edit this archive because it contains extra data at the end.
 此压缩包末尾之后还有其他数据，因此无法更改。
 
-Something follows behind the end of the archive.
+The archive contains extra data at the end.
 压缩包末尾之后还有其他数据。
 
-This archive cannot be changed in this way.
+Furl can't make this change to the archive.
 无法以这种方式更改此压缩包。
 
-The library of this system cannot encrypt ZIP archives.
+The system library can't encrypt ZIP archives.
 系统库无法加密 ZIP 压缩包。
 
-The file has changed while it was being packed.
+The file changed while Furl was compressing it.
 文件在压缩过程中发生了变化。
 
 This ZIP archive cannot be changed.
@@ -1507,46 +1612,46 @@ This ZIP archive cannot be changed.
 This name is too long for a ZIP archive.
 此名称对于 ZIP 压缩包来说过长。
 
-The file has become much larger while it was being packed.
+The file grew too large during compression.
 文件在压缩过程中变得大得多。
 
-Furl.sfx is missing, which self-extracting archives need. It comes with Furl for Windows and belongs into the folder of the program.
+Furl.sfx is missing. To create self-extracting archives, place Furl.sfx from the Windows package in the same folder as Furl.
 缺少创建自解压压缩包所需的 Furl.sfx。该文件随 Windows 版 Furl 提供，应位于程序文件夹中。
 
 Furl.sfx is damaged.
 Furl.sfx 已损坏。
 
-Furl.sfx belongs to another version of Furl.
+Furl.sfx is from a different version of Furl.
 Furl.sfx 属于其他版本的 Furl。
 
-A part of the content is missing.
+Some file data is missing.
 部分内容缺失。
 
-Only archives of Furl's own kind can keep versions.
+Only .furl archives support version history.
 只有 Furl 自己的格式可以保留版本。
 
-An archive that unpacks itself cannot keep versions.
+Self-extracting archives can't store multiple versions.
 自解压压缩包无法保留版本。
 
-Furl has made a mistake: a part of this file was left out.
+Furl encountered an internal error and skipped part of this file.
 Furl 出现错误：此文件的一部分被遗漏。
 
-Furl has made a mistake: nobody could have opened this archive again, so it was not kept. Another level may work.
+Furl couldn't verify the new archive and discarded it. Try a different compression level.
 Furl 出现错误：生成的压缩包将无法打开，因此未保留。可以尝试其他级别。
 
 The disk failed.
 磁盘出现故障。
 
-Furl has made a mistake: {}
+Internal Furl error: {}
 Furl 出现错误：{}
 
-This version of Windows has no support for archives of this kind.
+This version of Windows doesn't support this archive format.
 此版本的 Windows 不支持此类压缩包。
 
-This version of Windows cannot make TAR.ZST archives. That takes Windows 11.
+Creating TAR.ZST archives requires Windows 11.
 此版本的 Windows 无法创建 TAR.ZST 压缩包，需要 Windows 11。
 
-This version of Windows cannot make archives of this kind by itself. Furl needs its own file 7z.dll for that, and it is missing.
+Furl needs 7z.dll to create this archive format on this version of Windows. The library is missing.
 此版本的 Windows 自身无法创建此类压缩包。Furl 需要自带的 7z.dll 文件，但该文件缺失。
 
 # ---- kinds of files
@@ -1949,19 +2054,19 @@ Unfurl {} selected to {}
 Furl
 压缩
 
-1 link leads out of what you chose
+1 link points outside your selection
 有 1 个链接指向所选内容之外
 
-1 more link leads elsewhere
+1 more link points outside your selection
 还有 1 个链接指向其他位置
 
 Paused, {}
 已暂停，{}
 
-What there was room for is in {}, but the rest is missing.
+Files already extracted are in {}. Free up space and try again.
 磁盘空间允许的部分已保存在 {}，其余内容缺失。
 
-CPU {}, at most {}. 
+Average CPU usage {}, peak {}. 
 CPU {}，最高 {}。
 
 {} files were skipped
@@ -1976,7 +2081,7 @@ CPU {}，最高 {}。
 Unfurl to
 解压到
 
-Open {} afterwards
+Open {} after extraction
 完成后打开 {}
 
 Extract everything to this folder
@@ -1985,7 +2090,7 @@ Extract everything to this folder
 Version {}{}, {}, {}, {}, {} added
 版本 {}{}，{}，{}，{}，增加 {}
 
-1 version takes {} together.
+1 version, {}.
 1 个版本共占用 {}。
 
 {} blocks
@@ -2009,22 +2114,22 @@ Executable
 Other methods
 其他方法
 
-The newest state in there could not be read. The new version takes its place, and all others stay.
+Furl couldn't read the last changes to this archive. The new version replaces those changes. Earlier versions are unchanged.
 无法读取其中的最新状态。新版本将取代它，其他版本全部保留。
 
-There is a newer version than number {}, but it is damaged.
+A newer version is damaged. The latest readable version is {}.
 存在比版本 {} 更新的版本，但已损坏。
 
-The newest state of this archive cannot be read: either the power went off while it was written, or the file is damaged. This is the state before it, with version {} as the last one.
+Furl couldn't read the latest changes. The last save may have been interrupted, or the archive may be damaged. The latest readable version is {}.
 无法读取此压缩包的最新状态：可能是写入时断电，或文件已损坏。当前显示的是之前的状态，最后一个版本为 {}。
 
-The newest state of this archive cannot be read: either the power went off while it was written, or the file is damaged. This is the state before it.
+Furl couldn't read the latest changes. The last save may have been interrupted, or the archive may be damaged. Furl is using the last readable data.
 无法读取此压缩包的最新状态：可能是写入时断电，或文件已损坏。当前显示的是之前的状态。
 
-The download broke off before all of it was there. Try again.
+The download was interrupted. Try again.
 下载在完成前中断，请重试。
 
-Another window of Furl is updating already.
+An update is already in progress in another Furl window.
 另一个 Furl 窗口正在更新。
 
 # ---- only on Linux

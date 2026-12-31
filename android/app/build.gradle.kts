@@ -17,7 +17,7 @@ android {
         minSdk = 28
         targetSdk = 36
         versionName = furl.joinToString(".")
-        versionCode = furl.fold(0) { all, part -> all * 100 + part.toInt() } * 100 + 5 // the last number counts the packages of a version
+        versionCode = furl.fold(0) { all, part -> all * 100 + part.toInt() } * 100 + 1 // the last number counts the packages of a version
     }
     buildTypes {
         // For phones. Signed with the key of this PC, which is enough to install it by hand.

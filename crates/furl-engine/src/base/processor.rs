@@ -4,15 +4,19 @@
 //! the very first ones did not have.
 pub use super::system::look_at_processor;
 
-/// Leaf 1, ecx: FMA, MOVBE, AVX, F16C.
+/// Leaf 1, ecx: FMA, MOVBE, OSXSAVE, AVX, F16C. With OSXSAVE the system saves more than the first registers, and XGETBV tells what.
 #[cfg(target_arch = "x86_64")]
-pub const FACTS_1: u32 = 1 << 12 | 1 << 22 | 1 << 28 | 1 << 29;
+pub const FACTS_1: u32 = 1 << 12 | 1 << 22 | 1 << 27 | 1 << 28 | 1 << 29;
 /// Leaf 7, ebx: BMI1, AVX2, BMI2.
 #[cfg(target_arch = "x86_64")]
 pub const FACTS_7: u32 = 1 << 3 | 1 << 5 | 1 << 8;
 /// Leaf 0x80000001, ecx: LZCNT.
 #[cfg(target_arch = "x86_64")]
 pub const FACTS_8: u32 = 1 << 5;
+/// What has to be saved whenever another program gets the processor: both halves of the wide registers. The processor knows that as well. The system is not asked for anything: before version 2004
+/// Windows 10 says of every processor that it has no AVX2.
+#[cfg(target_arch = "x86_64")]
+pub const SAVED: u32 = 1 << 1 | 1 << 2;
 /// In a console. The end of the line is that of the system.
 pub const TOO_OLD: &str = if cfg!(target_arch = "aarch64") {
     "furl: this program needs a processor with instructions for CRC-32 (ARMv8.1, and most with ARMv8.0)\n"

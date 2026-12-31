@@ -40,6 +40,8 @@ pub struct Camera {
     pub usual: bool,
     /// The last byte before a mark is filled up with these.
     pub ones: bool,
+    /// As on a screen: every row shows one of some patterns, whose blocks come again after so many, behind two blocks of its own. 0: nothing comes again.
+    pub pattern: usize,
 }
 impl Camera {
     pub fn any(rng: &mut Rng) -> Self {
@@ -72,6 +74,7 @@ impl Camera {
             together: !rng.one_in(6),
             usual: rng.one_in(2),
             ones: !rng.one_in(5),
+            pattern: if rng.one_in(8) { 1 + rng.below(6) } else { 0 },
         }
     }
 
@@ -104,6 +107,13 @@ impl Camera {
                         b[1 + rng.below(63)] = if rng.one_in(2) { 1023 } else { -1023 };
                     }
                     blocks.push(b);
+                }
+            }
+            if self.pattern != 0 {
+                let patterns = blocks[..blocks.len().min(24 * across)].to_vec();
+                for row in blocks.chunks_mut(across) {
+                    let first = rng.below(patterns.len().div_ceil(across)) * across;
+                    row.iter_mut().enumerate().skip(2).for_each(|(x, b)| *b = patterns[first + x % self.pattern]);
                 }
             }
             out.push(Component { wide: w, high: h, across, blocks });

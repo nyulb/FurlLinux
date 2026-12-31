@@ -334,9 +334,7 @@ fn downloads() {
     let mut another = installer();
     another[100] = b'y';
     let (long, short) = ([installer(), b"more".to_vec()].concat(), installer()[..30_000].to_vec());
-    for (wrong, said) in
-        [(another, "is not what it should be"), (long, "is not what it should be"), (short, "broke off")]
-    {
+    for (wrong, said) in [(another, "couldn't verify"), (long, "couldn't verify"), (short, "was interrupted")] {
         s.put(SETUP, wrong);
         updates.download();
         assert!(until(&updates, Stage::Failed) && !there.exists() && !partial.exists());
@@ -356,7 +354,7 @@ fn downloads() {
     assert!(until(&other, Stage::Available));
     other.download();
     assert!(until(&other, Stage::Failed));
-    assert_eq!(other.status().message, "Another window of Furl is updating already.");
+    assert_eq!(other.status().message, "An update is already in progress in another Furl window.");
     drop(other);
     assert_eq!(updates.status().stage, Stage::Downloading, "which does not disturb the first one");
     // every window that opens clears up what earlier updates have left
@@ -374,12 +372,12 @@ fn downloads() {
     let (size, sum) = (installer().len() as u64, sha256_of(&installer()));
     let why = |r: Result<(std::process::Child, std::fs::File), String>| r.err().unwrap_or_default();
     assert!(why(start_installer(&there, size, &sum)).starts_with("Windows did not allow"));
-    assert!(why(start_installer(&there, size + 1, &sum)).starts_with("The installer is not what"));
+    assert!(why(start_installer(&there, size + 1, &sum)).starts_with("Furl couldn't verify the installer"));
     // somebody exchanges it on the disk
     std::fs::write(&there, vec![b'z'; size as usize]).unwrap();
     assert!(!updates.install() && updates.status().stage == Stage::Failed, "an exchanged one is not started");
     std::fs::remove_file(&there).unwrap();
-    assert!(why(start_installer(&there, 1, "")).starts_with("The installer is not there"));
+    assert!(why(start_installer(&there, 1, "")).starts_with("Furl couldn't open the installer"));
 
     // One that starts. Nobody can put something else in its place as long as it runs.
     let program = std::fs::read("C:\\Windows\\System32\\where.exe").unwrap();
@@ -447,7 +445,7 @@ fn a_disk_that_is_full() {
     unsafe { LockFile(HANDLE(held.as_raw_handle()), 45_000, 0, 1000, 0) }.unwrap();
     s.halts.store(false, SeqCst);
     assert!(until(&updates, Stage::Failed), "it goes on at {:?}", updates.status().stage);
-    assert_eq!(updates.status().message, "The download could not be written to the disk.");
+    assert_eq!(updates.status().message, "Couldn't save the download to disk.");
     drop(held);
     assert!(!there.exists() && !partial.exists(), "something stays behind");
     updates.download();
@@ -466,7 +464,7 @@ fn mistakes_of_the_updater() {
         s.slips.store(true, SeqCst);
         begin();
         assert!(until(&updates, Stage::Failed), "it stays at {:?}", updates.status().stage);
-        assert!(updates.status().message.contains("mistake"), "{}", updates.status().message);
+        assert!(updates.status().message.contains(furl_engine::INTERNAL_ERROR), "{}", updates.status().message);
         s.slips.store(false, SeqCst);
     };
     fails(&|| updates.check());
@@ -491,7 +489,7 @@ fn web() {
     let caller = std::net::TcpStream::connect(answers.local_addr().unwrap()).unwrap();
     let nobody = caller.local_addr().unwrap();
     let error = get(&*web, &format!("https://{nobody}/x"), 100).error;
-    assert_eq!(error, "GitHub cannot be reached. Check the internet connection.");
+    assert_eq!(error, "Couldn't reach GitHub. Check your internet connection.");
     drop(caller);
     let rude = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("https://{}/x", rude.local_addr().unwrap());

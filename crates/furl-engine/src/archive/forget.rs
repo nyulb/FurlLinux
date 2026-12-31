@@ -4,7 +4,7 @@
 //! that is needed stays at its place in the stream, so whoever refers to it does not notice, and the rest becomes a hole. Then what lies at
 //! the end of the file moves into the gaps, and the file gets as much shorter. In between, a page is turned whenever something is to be
 //! overwritten that the pages still know of. So whatever happens, all versions that are to stay are there at any moment.
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -17,17 +17,17 @@ use super::decode::{Ends, Ranges, Stretch, decode_group, needed};
 use super::encode::encode_group;
 use super::group::{FilePart, Job, Owner, PATIENCE, RawBytes, RawGroup};
 use super::index::{Group, Item, LiveMap, Remake, Repeat, Vintage, group_at};
-use super::io::{File, FrontToBack};
-use super::ledger::{Book, Edition, FIRST_DATA, Ledger, PayloadPiece, Scribe, Undo, VERSIONS, mistake, pieces_of};
+use super::io::{File, FrontToBack, is_about_refused};
+use super::ledger::{Book, Edition, FIRST_DATA, Ledger, PayloadPiece, Scribe, Undo, mistake, pieces_of};
 use super::older::{Prints, note, write_prints};
 use super::progress::{Status, reporting};
 use super::read::{Kept, restore};
 use super::repeats::RepeatFinder;
 use super::versions::refused;
-use crate::base::hash::hash_leaf;
 use crate::base::heap::{self, Roomy};
 use crate::base::memory::Stock;
 use crate::base::pool::{Pool, Priority, attempt};
+use crate::base::sha256::sha256;
 use crate::base::{Buffer, Fault, Res, Sent, trace};
 use crate::*;
 
@@ -107,7 +107,7 @@ fn without_dead_copies(g: &Group, live: &Live) -> Group {
         }
         hole(at, c.end(), &mut repeats);
     }
-    Group { repeats, ..g.clone() }
+    Group { repeats, ..g.copy() }
 }
 
 /// Where the pieces of a stretch begin, and their sizes.
@@ -115,13 +115,13 @@ fn in_megabytes(s: Stretch) -> impl Iterator<Item = (usize, usize)> {
     let (at, size) = (s.offset as usize, s.size as usize);
     (0..size).step_by(1 << 20).map(move |skip| (at + skip, (size - skip).min(1 << 20)))
 }
-/// Checksums of pieces.
+/// What tells whether pieces are still the same. The checksum of files would not see everything, see `hash_leaf()`.
 fn sums<'x>(
     pool: &Pool, pieces: Vec<(usize, usize)>, bytes: impl Fn(usize, usize) -> &'x [u8] + Sync,
-) -> Res<Vec<u64>> {
-    let mut all: Vec<((usize, usize), u64)> = heap::gather(pieces.into_iter().map(|p| (p, 0)));
+) -> Res<Vec<[u8; 32]>> {
+    let mut all: Vec<((usize, usize), [u8; 32])> = heap::gather(pieces.into_iter().map(|p| (p, [0; 32])));
     pool.each_of(&mut all, Priority::Normal, |_, ((at, n), sum)| {
-        *sum = hash_leaf(bytes(*at, *n), 0);
+        *sum = sha256(bytes(*at, *n));
         Ok(())
     })?;
     Ok(heap::gather(all.into_iter().map(|x| x.1)))
@@ -151,15 +151,9 @@ impl Work<'_> {
 
     fn run(&self, target: &Path, numbers: &[u32]) -> Res<Stats> {
         // nobody may be reading: what is there is going to move
-        let c = Container::of(
-            File::open_to_change(target, true)?,
-            &self.options.password,
-            None,
-            Some(&VERSIONS),
-            self.stop,
-        )?;
+        let c = Container::to_change(File::open_to_change(target, true)?, &self.options.password, self.stop)?;
         let Some(book) = c.book.as_deref() else {
-            return Err(refused("This archive does not keep versions.", target));
+            return Err(refused("This archive has no version history.", target));
         };
         if let Some(n) = numbers.iter().find(|n| book.find(Some(**n)).is_none()) {
             return Err(refused(&format!("There is no version {n} in this archive."), target));
@@ -167,7 +161,7 @@ impl Work<'_> {
         let stay: Vec<usize> =
             heap::gather((0..book.versions.len()).filter(|&k| !numbers.contains(&book.versions[k].about.number)));
         let Some(&last) = stay.last() else {
-            let why = "One version has to stay. To get rid of all of them, delete the archive.";
+            let why = "Keep at least one version. To remove all versions, delete the archive.";
             return Err(refused(why, target));
         };
         self.status.phase(Phase::Compressing);
@@ -226,21 +220,30 @@ impl Work<'_> {
         }
         new.ledger.next_serial = scribe.serial;
         self.check()?;
-        new.rewrite(scribe.at, &groups, file, &c.cipher, &pool)?;
-        // From here on the versions are gone. Whoever cancels now gets less space back, but the next one who tries gets the rest.
-        self.status.phase(Phase::Finishing);
-        self.close_gaps(&mut new, &mut groups, file, &c.cipher, &pool)?;
+        // The versions are gone as soon as a page says so. What is left to do then only makes the archive smaller. Whoever cancels gets less space back, but the next one who tries gets the rest.
+        let done = new.rewrite(scribe.at, &groups, file, &c.cipher, &pool).and_then(|()| {
+            self.status.phase(Phase::Finishing);
+            self.close_gaps(&mut new, &mut groups, file, &c.cipher, &pool)
+        });
+        let is_of_the_disk = |e: &Error| is_about_refused(e) || (e.code == Errc::Io && e.os_code == 0);
+        let disk_fails = match done {
+            Ok(()) => false,
+            // The same if the disk cannot read something, or not what has just been written.
+            Err(Fault::Error(e)) if is_of_the_disk(&e) && Ledger::is_newer(file, book.ledger.count) => true,
+            Err(fault) => return Err(fault),
+        };
 
         let v = new.versions.last().unwrap().about.clone();
         debug_assert_eq!(v.number, book.versions[last].about.number);
         pool.trim_memory();
         Ok(Stats {
             bytes_in: v.bytes,
-            bytes_packed: new.ledger.end,
+            bytes_packed: if disk_fails { file.size().unwrap_or(new.ledger.end) } else { new.ledger.end },
             files: v.files,
             folders: v.folders,
             seconds: self.status.seconds(),
             archive: target.to_path_buf(),
+            disk_fails,
             ..Default::default()
         })
     }
@@ -321,7 +324,7 @@ impl Work<'_> {
             let from = group_at(groups, at).unwrap();
             note(&mut sources, from, at - groups[from].held, c.size);
         }
-        let not_counted = Default::default();
+        let not_counted = AtomicU64::new(0);
         let job = Job { pool, stop: self.stop, bytes_done: &not_counted };
         let mut kept: Vec<(usize, Kept)> = heap::list(sources.len());
         for (from, which) in &sources {
@@ -336,8 +339,14 @@ impl Work<'_> {
             let k = kept.binary_search_by_key(&from, |x| x.0).map_err(|_| Fault::Damaged)?;
             kept[k].1.copy(at, to)
         };
-        let ends =
-            Ends { raw: &|| Ok(raw.get()), payload: &|b| c.read(old, b), ready: &|_, _| Ok(()), earlier: &earlier };
+        let payload = |b: usize| c.read(old, b);
+        let ends = Ends {
+            raw: &|| Ok(raw.get()),
+            payload: &payload,
+            ready: &|_, _| Ok(()),
+            earlier: &earlier,
+            goes_on: false,
+        };
         let stretches: Vec<Stretch> = heap::gather(wanted.iter());
         if !stretches.is_empty() {
             decode_group(old, &stretches, ends, job, false, None)?;
@@ -386,7 +395,7 @@ impl Work<'_> {
         // What has only been restored because something was copied from there is in none of these, so it becomes a hole that nobody copies from.
 
         let bytes = RawBytes::new(memory.ptr(), whole as usize);
-        // what is this group's own, and a checksum of every megabyte of it
+        // what is this group's own, and a fingerprint of every megabyte of it
         let mut own = Ranges::default();
         {
             let mut others: Vec<(u64, u64)> = heap::gather(far.iter().map(|c| (c.to, c.end())));
@@ -411,7 +420,8 @@ impl Work<'_> {
         let level = c.index.level;
         let (count, sum) = (parts.len() as u64, parts.iter().map(|p| p.size).sum::<u64>());
         // the group must not get larger than it was, and it may be from a large folder
-        let small = sum <= count.saturating_mul(PATIENCE.folder.load(Ordering::Relaxed));
+        let [few, folder] = [&PATIENCE.few, &PATIENCE.folder].map(|x| x.load(Ordering::Relaxed));
+        let small = sum <= few || sum <= count.saturating_mul(folder);
         let mut holes: Vec<Repeat> = heap::gather(moved.iter().flat_map(Remake::holes));
         holes.sort_unstable_by_key(|h| h.to);
         let space = Stock::new();

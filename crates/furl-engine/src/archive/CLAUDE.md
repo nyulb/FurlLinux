@@ -24,21 +24,28 @@ Scan folders, order files by type and name, cut the stream of contents into grou
 - **Thorough** (`thorough.rs`, `-3` and `-4`): lanes run side by side; each is a chain of `Pool::each` loops driven by a thread that only waits.
 
 `Level::Ultra` does what `Level::Maximum` does (ask for `level >= Level::Maximum`), but text may go a third way, piece by piece (`Coder::judge`): sorted, LZ, or foretold by many contexts (`codec/mix`), if that saves
-3 to 5 %, the more text there is the more (`against_mix`). It takes many times as long, also to unpack. A small sample decides, and a larger one where that leaves it open (`is_open`). Mixed text is cut into at most 32 blocks
+3 to 5%, the more text there is the more (`against_mix`). It takes many times as long, also to unpack. A small sample is asked, and a larger one where that leaves it open (`is_open`). But samples can be wrong by half: they don't see what comes again far away, nor what sorting makes of 16 MB
+(mixed blocks have 4 at most). So all of the text is also packed as Maximum does it, and once more with the better way for each piece if that promises half a percent (`Coder::settle`). The shortest one counts, so Ultra never makes more of a text than Maximum. Mixed text is cut into at most 32 blocks
 that take equally long (`cut_evenly`), whatever the number of threads; they know nothing of each other, so repeats between them are taken out as copies (`copy_between`).
 
-Up to 2 MB of text (`LITTLE`) are not judged by samples, from `-2` on: they go all ways at the same time, and the shortest counts (`Coder::all_ways`). Each way has a `Coder` of its own there, with its own `Job`, `Sequence` and list of late copies: whatever a lane
+Up to 2 MB of text (`LITTLE`) are not judged by samples, from `-2` on: they go all ways at the same time, and the shortest counts (`Coder::all_ways`). Whatever is still open is packed by a `Coder` of its own (`in_these_ways`), with its own `Job`, `Sequence` and list of late copies: what a lane
 leaves behind outside of its blocks has to go into one of these, or the ways that have lost leave it in the group as well.
 
-Blocks of the stream for LZ are also foretold bit by bit at that level (`codec/foretell`), both in full, and the smaller one stays if it saves 1 % (`lz_stream`). Such a block copies from nobody, but those with LZ may copy from it, as from any other: `Codec::is_in_stream`.
+Blocks of the stream for LZ are also foretold bit by bit at that level (`codec/foretell`), both in full, and the smaller one stays if it saves 1% (`lz_stream`). Such a block copies from nobody, but those with LZ may copy from it, as from any other: `Codec::is_in_stream`.
 What is sorted goes through both coders behind the sort (`sort_and_code`), and the block gets the one that makes less. Samples do the same, so that `judge` compares what really comes out.
 
 `-2` goes the thorough way, too, with smaller settings (`STANDARD`), where that hardly shows in the time. Tests change these limits to see all ways at work (`group::PATIENCE`):
+- everything, if there are no more than 8 MB in all (`few`): that usually takes 40 to 70 ms longer;
 - everything, if files have 48 KB or less on average, because to open them takes longer than all else;
 - in haste (`MUCH`) what takes several groups, if files have 2 MB or less on average, but for groups that are full of packed data;
 - else the text, if there is no more than 64 MB of it (`encode_little_text`).
 
+More text than that goes the direct way, sorted in blocks of 2 MB, a task for one thread each. Only where most of it is prose they have 8 MB (`Plan::add_text`): other text gains less than it costs. Their steps are for all threads that have no block to begin (`make_large`, `Coder::sort_large`), as there are fewer of them than threads.
+
 `-1` gives its blocks to the quick codec, but if files have 48 KB or less on average to LZ with the quick search and the better coder (`SMALL_FILES` in `direct.rs`).
+
+**Up to 16 MB of binary data in a group** (`Tuning::few`) are divided into parts of 512 KB, once machine code has been found, so that each part gets its own answer (`Work::divide`). Neighbouring parts with the same answer become one
+piece again (`Work::join`): if all agree, the archive is the same as without this. At the highest levels each part is tried as a whole then, instead of 128 KB from its middle.
 
 **Random values that come again far away**, as in lists of keys, show in no sample. The survey marks some places in all that is not text, and `Recurring` counts how many of the
 marks stand elsewhere as well; such pieces (`Fate::Scattered`) go through LZ as one stream, also in the direct way (`encode_scattered`).
@@ -85,7 +92,9 @@ because variants of a picture have to go the same way. Then the filters of all l
 `-3` looks for JPEG pictures (`photos.rs`), also inside of other files, and undoes their Huffman code.
 
 What the head of a WAV or AIFF file says about its samples is taken as it is (`sounds::find`; `-3` looks everywhere, `-2` at the beginning of files and of what TAR files have
-inside), and `-2` does not even try anything else for them. A sound can claim more than it has (`sounds::end_at_photos`): every byte belongs to one lane, whatever heads say. Pieces end where big files do, also those inside of TAR files (`tar.rs`, `Border`), and at `-2` no sample of
+inside), and `-2` does not even try anything else for them. A header that claims more samples than the file has only counts at the start of a file, because programs that record sound contain
+one. If LZ looks better for a sample of a sound, `-3` tries the whole piece (`classify::try_sound`). A sound can also end early (`sounds::end_at_photos`): every byte belongs to one lane,
+whatever headers say. As a safety net, a block of numbers that comes out much larger than its sample promised (`is_no_promise_kept`) is also packed with LZ, and the smaller result is kept. Pieces end where big files do, also those inside of TAR files (`tar.rs`, `Border`), and at `-2` no sample of
 one large file decides about another.
 
 ## Unpacking (`read.rs`, `decode.rs`)
@@ -99,6 +108,12 @@ All of that takes it for granted that the archive is in order, and ends at the f
 happened, the index tells how far that reaches, the files that it reaches are refused, and all that are still to come go the same way once more. So nothing about damage belongs into the usual way. Whoever checks what Furl itself has just made
 (`read_back`), or compares with old contents (`older.rs`), keeps no list, and hears of the first mistake: that must stay so.
 
+Damage in a stored block doesn't tell which of its bytes are wrong, so the files' checksums decide there. The same goes for packed files that are made again from such bytes: once the damage is known, one that can't be made again
+leaves zeros behind instead of stopping the group (`Ends::goes_on`). Otherwise Furl would have to find it by trying files in ever smaller batches (`MOST_TRIES`), and refuse intact files if that takes too long.
+
+Data that the disk can't read (`io/refused.rs`) counts as damage. Readers get filler bytes in its place, and the checksums show what is lost. Nothing is tried twice, because each try can take seconds. What lies between two bad places can be other files, so it's read as well, until refusals there have taken a minute in total (`Refused::between`). Code that changes an archive in place opens it with `Container::to_change`, which
+stops at the first read error: the disk may be able to read the newest version again tomorrow, so nothing may overwrite it. `versions_on_a_disk_that_is_away_for_a_moment` tests this for every kind of change.
+
 ## Versions (`ledger.rs`, `versions.rs`, `older.rs`, `forget.rs`)
 
 An archive that keeps versions grows in place.
@@ -110,7 +125,7 @@ An archive that keeps versions grows in place.
   large pieces (`see_contents`).
 - `forget.rs` takes versions out: `what_is_needed` goes through the groups from the last one on, `renew` packs one once more in place, `close_gaps` moves payloads.
 
-Whatever such an archive is changed by, `turn_page` is the only thing that makes it count, and before that it reads back what is `Fresh`: new sheets, and the files of a new
+Whatever such an archive is changed by, `turn_page` is the only thing that makes it count, and before that it reads back the page itself (a number beyond its limit would make the whole page unreadable) and what is `Fresh`: new sheets, and the files of a new
 version if they have 2 GB or less. It also has the header say that the archive takes this version of the format (`renew_header`), before the page counts: an older Furl
 would take what it cannot read for damage and write over it. A header that is only half written would cost all versions, so its copy goes to the disk before it. Whoever wants the header of a file asks `Header::read`, which knows the copies. `renew` compares checksums before and after, because the only other copy is about to go. Whoever opens an archive says how versions
 are read (`container::Versions`): `open_own` does without, so `Furl.sfx` does not have any of that inside.
@@ -127,21 +142,31 @@ its version and that of the format (`program::MARK`), because no other one is ce
 
 `Contents` (`contents.rs`) is what all opened archives have in common: choosing files, safe names, writing to disk. `read.rs` has Furl's own kind, `open.rs` the others:
 - `zip_archive.rs` reads ZIP itself;
-- `system.rs` goes through the libarchive of Windows or Linux (`library.rs`, loaded when needed; GZIP is unpacked by `codec/deflate.rs`);
+- `system.rs` goes through the libarchive of Windows or Linux (`library.rs`, loaded when needed; GZIP is unpacked by `codec/deflate.rs`, LZ4 by `lz4.rs`, and both hand over everything in front of the place where a file is cut off or the disk refuses to go on);
 - `borrowed.rs` goes through 7z.dll (`seven_zip.rs`), which comes first for 7z and RAR: the one beside the program, as that is the one it was tested with, or else that
   of an installed 7-Zip.
 
 libarchive has functions for filters that it was built without. These start a program of that name, from the current folder as well, and Furl up to 1.5.6 let that happen. `Library` tries each filter once and leaves out all that do not work by themselves
 (`leave_out_what_it_cannot`): whoever needs another filter adds it there. `no_other_program_is_started` in `crates/furl-cli/tests/cli.rs` watches over it.
 
+**Bad sectors.** All readers go through `Volumes`, and everything that opens the same archive shares the list of bad places (`Known`), so the disk isn't asked twice. Readers get filler bytes instead, and the checksums show what is lost. TAR, ISO and others have no checksums for file contents: there
+`Reader::is_refused` and `Meaning::Loss` check which files touch a bad place. Solid streams end there (`ends_at_refused`, `Meaning::End`). Before Furl replaces a changed archive, `all_was_read` makes sure that nothing was missing. Add new formats to
+`archives_on_a_disk_with_bad_sectors`, which tries every sector.
+
 **Which archive is it?** ZIP files are found from their end, and an archive can have others in it as they are. So an end record only counts if its positions fit the file, or if what stands in front is a program or nothing that is an
 archive itself (`ZipDirectory::look_for`, `Without::Another`). All parts of a file (`Volumes`) are joined before anybody looks. libarchive looks for the end as well and does not mind: if there is a foreign one it gets the ZIP file from
 front to back (`Manner::no_directory`). `archives_with_archives_in_them` cuts archives at every place.
+
+**Passwords and damage.** Encrypted ZIP entries go through libarchive, which stops for good at some damaged ones. Whatever it didn't get to is read entry by entry, each as a ZIP file of its own (`ZipArchive::reader_of`), so one bad
+file never costs the ones behind it. A damaged file also makes the right password look wrong. If the first test fails, ZIP (`check_password`) and 7z (`try_password`) try other files, and those have to be right to the last byte.
 
 `write.rs` creates and changes them. `ParallelPacker` (`pack.rs`) lets the library's single-threaded coders work on parts side by side and joins the results. What the library of the system does not
 have (`can_make`), as on Windows 10, the coders of 7z.dll pack in the same parts (`pack_with_7zip`); only ZSTD has nobody else.
 
 `tar_writer.rs` writes the headers of TAR archives as libarchive 3.8 does, to the byte: older ones refuse names or shorten them in another way. `the_headers_of_libarchive` compares both. That library only writes encrypted ZIP files now.
+
+When a TAR archive is changed, the entries that stay are copied byte for byte. But libarchive reads some of them differently depending on what comes before: hard links that state a size, and incomplete notes about holes in a file.
+So if something in front of such an entry goes, Furl reads the list of the new archive and refuses the change if it isn't what it should be (`copy_tar`, `is_peculiar`, `has_all`).
 
 Tests that go through all kinds ask `is_makeable()`, which knows what each system has to be able to do. A new kind, or one that Windows 10 lacks, goes in there.
 
@@ -178,6 +203,7 @@ What old ZIP files are written in, and passwords for them, is ANSI and OEM (`old
 - Nobody copies from bytes that are made again, not even other groups (`Batch::sort_out`, `Index::parse`), as they come into being last. Nor from the notes about packers, which lie behind `notes_begin()`: they
   have to be able to move when a group is packed again.
 - Whoever cuts copies around something leaves crumbs, as little as a single byte. Whatever makes copies shorter counts with that (`keep_in_step`): Furl 1.5.0 to 1.5.2 made some of size -1.
+- Pictures that repeat themselves go to LZ, not to the lane for photos (`photos::leave_to_search`). The quick codec tells what LZ will make of them, first from a sample; what it leaves less than 75% of is also coded with models, in samples again, because everybody waits for this. Pictures of one file are judged together as well. Small ones stay photos: their bytes would change how their neighbours are judged.
 - No lane sees a photo, and photos see nothing outside of them. Whatever one of them has in common with other data has to be a copy (`photos::leave_to_copies`), or it is
   stored twice.
 - What goes to a lane of its own from the middle of other data leaves a gap of a multiple of 16 bytes (`Part::more`), so that the numbers behind it stay in step with those
@@ -188,6 +214,9 @@ What old ZIP files are written in, and passwords for them, is ANSI and OEM (`old
   be read again later ends the job (`Works::lost`), because other groups may rely on it.
 - Those that are kept for later versions (`older.rs`) are of pieces that are their group's own from the first byte to the last. How `cut_by()` cuts must not change: old
   ones would find nothing any more.
+
+- **Never treat two files as identical because size and checksum match.** In files full of numbers, the checksum misses 1-6% of small edits (`hash_leaf()`). For files in an archive use `same.rs`, which mostly gets by with the index. Compare files on the
+  disk with the unpacked data (`There` in `contents.rs`). `lookalikes()` makes test data for this.
 
 **What somebody has already**
 - A file that is going to be replaced stays until the new one is complete and checked: `Place::Beside` in `contents.rs` writes beside it and changes places in one step. Never delete first: a damaged archive,
@@ -215,6 +244,14 @@ What old ZIP files are written in, and passwords for them, is ANSI and OEM (`old
   and there would be one more every time, so no more than twice as many stay as there are inputs (`add_beside`). Whatever is not among them is in an earlier version, and these stay (`Stats::stale`) for as long as anything is out of reach.
   If the inputs are files themselves, the second one is called "a (2)", and that lies below the name of no input: `wanted_by_several` says whose name it is. By size and date alone such a file can pass for that of another input, so `is_certain` says when it has to be read. Furl up to 1.5.6 did not ask, so its versions do not
   vouch for such files (`Edition::proven`), and all of them are read once.
+- Size and date only say that a file is as before if it's the same file. No version notes which folder its files came from, so `sort_out` reads a file again if anything speaks against that:
+  - some version has had other contents under that name, with the same size and date (`Twins`). A number doesn't count as part of the name if there is a file without it. Without such numbers, and if nothing has come or gone in its folder, it's still the same file, so a large one that changed in place once isn't read every time. The last hundred versions are looked through for this, but only by what is on their own sheets (`new_in`). With 100,000 files and 40 versions that takes about 0.05 seconds;
+  - its folder, or one that it lies in, has another date than in that version, and an older one than the version itself (`other_folders`). A folder's date only ever moves to the present, so this is another folder: it was renamed, or given instead. Everything below it is read, however much that is, because file by file it can look like what the version has. That's only necessary once, as the next version has the new date. There is one exception. Several folders of one name have only one date in the archive, that of the first one. If something of theirs is out of reach, or something was when that version was made, another date says little, so they are only read if that is quick (`FEW_FILES`, `FEW_BYTES`);
+  - only an older version has the file, although the last one has a folder of that name. So several folders have had that name in turn, and unless the date of the folder is still the same, this can be yet another one;
+  - the file has been there for less time than the version (`Found::since`). That is the change time on NTFS, ReFS and Linux, and elsewhere the time when it was created. It also gives away a file that was changed and got its old date back.
+- "Than the version" means the last time that somebody looked at the disk (`has_looked`). If files were only added to a version or taken out of it, all others are as in the one before, and its time is an odd number (unless there are no others). Versions made by a Furl up to 1.6 don't say which of the two they are, and these missed changes that kept size and date. So until 1.7 has looked once, each file counts from the version that brought its contents (`when_read`), and what has changed since is read. If the versions before the oldest one have gone, nobody knows when its files were read, and all are read whose change time is later than their date. That can be nearly everything: copied files keep their date.
+- What stays because it was out of reach gets a note (`NOT_SEEN`, a bit of the attributes that nothing else uses): nobody has looked at it for this version. `sort_out` then goes back to the last version without that note, and compares the file with that one. It jumps there by what stands on the sheets (`new_in`): a mailbox that is always open has its note in hundreds of versions, and to go through all of their lists took longer with every backup. Otherwise a file that changed before that and kept its size and date would keep its old contents for good. A folder speaks for everything in it (`note_not_seen`), so a drive with a million files costs one note, and nothing that hasn't changed is read again when it's back. If a folder comes anew, by adding files to a version, what it spoke for gets notes of its own. An older Furl drops the notes, so after one of its versions those of the last own version count as well.
+- Nobody can know better if the archive had the right file more than a hundred versions ago, and in three cases if it never had it: another folder of the same name was given instead and something in it has come or gone since the last version; several folders of one name were given at once, and one of them other than the first was exchanged, or any of them while another one was out of reach; a single file was given, and now another one with its name. Each time the file has to be older than the last version. `--read-all` helps, and so would a note in the archive about where a file came from.
 - No two files of a version lie at the same place in the stream. Contents move from name to name between versions, so whoever takes a place from an older version asks `Older` whether it is `taken` or
   `reserved`, and what stays gets its places before anybody else does.
 - A folder that could not be made gets no attributes or times. A file may stand in its place.
@@ -237,6 +274,12 @@ What old ZIP files are written in, and passwords for them, is ANSI and OEM (`old
   other names (hard links) are ordinary files from then on. An ordinary archive that begins to keep versions is a new one.
 - What a folder says about its files on Windows can be older than they are: it only follows when a file is closed, and only under the name by which it was open. Whoever takes a file for unchanged asks the file
   itself (`look_again`, `Fresh`), and one that cannot answer is read (`Found::unsure`).
+- Neither the date of a file nor that of its folder says that somebody has put another folder in its place. The number that the disk has for a file does (`Facts::which`, 0 if nobody knows). Versions keep a mark of it in the attributes
+  (`with_mark`), and `sort_out` reads whatever has another one. A mark only has 9 or 12 bits, so one file in 511 or 4096 looks like the one before. That is why at least half of a folder has to be the same (`Exchanged`): each file and each folder in there has a
+  vote, and where there are too few of them, the folders around it decide. Only a swapped file that is all alone can still be missed. Never let certain folders follow the ones around them: a large drive would be read again because something beside it was swapped.
+- Only disks whose numbers stay the same when they are away for a while may give any: otherwise every backup would read everything. So NTFS by its driver, not by its name, and a list of disks on Linux. The number alone is not enough: two disks that were filled in the
+  same way have the same numbers for all files (`Numbers`). NTFS, ext4 and F2FS say which disk it is. XFS, Btrfs and others call themselves something else for every snapshot, or for every place where they are plugged in, so there it is the time when the file was made, which
+  nobody can set. For all other disks the dates of folders have to do (`other_folders`, `Twins`, `Shared`).
 - Files that are not mapped are written from front to back (`io::FrontToBack`): a write behind a gap makes NTFS fill it with zeros first.
 - Map files only through `File`, `View` and `Mapping` in `io`. They ask which driver runs the disk and leave everything that is not NTFS, ReFS, exFAT or FAT by Microsoft
   unmapped. Never make sections of one file from several threads at once: StableBit DrivePool says it is NTFS, loses a lock then, and hangs the whole PC. The test

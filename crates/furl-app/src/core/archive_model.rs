@@ -1,8 +1,11 @@
 //! An open archive as the app sees it: a tree over the engine's flat, path-sorted entry list, with folder totals, a global
 //! name order, sorting and searching. Built once in another thread, then only read.
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use furl_engine::base::Fault;
+use furl_engine::base::memory::no_memory;
+use furl_engine::base::pool::{for_many, list_of, sort_by};
 use furl_engine::{Archive, ArchiveInfo, Entry, StopToken, key_of};
 
 use super::names::{Query, compare_names, name_key};
@@ -66,84 +69,61 @@ pub struct ArchiveModel {
     info: ArchiveInfo,
     nodes: Vec<Node>,
     child_ids: Vec<NodeId>,
-    /// Position of each node in the order of all names.
-    rank: Vec<u32>,
+    /// Position of each node in the order of all names. Only made when somebody needs it, see `ranks()`.
+    rank: OnceLock<Vec<u32>>,
     kinds: KindTotals,
     stripes: Vec<Stripe>,
+    /// The rows of the folder that somebody sees first, if they are many.
+    first: Option<(NodeId, Sort, Vec<NodeId>)>,
 }
 
-/// Below this one thread is quicker.
-const PARALLEL_FROM: usize = 20_000;
-/// Sorts with several threads if that is worth it.
-fn sort_fast<T: Copy + Send + Sync>(items: &mut [T], less: impl Fn(&T, &T) -> std::cmp::Ordering + Sync) {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
-    if items.len() < PARALLEL_FROM || threads < 2 {
-        return items.sort_unstable_by(&less);
-    }
-    let mut size = items.len().div_ceil(threads);
-    std::thread::scope(|s| items.chunks_mut(size).for_each(|part| _ = s.spawn(|| part.sort_unstable_by(&less))));
-    // neighbours are joined until there is only one part
-    let mut other = items.to_vec();
-    while size < items.len() {
-        std::thread::scope(|s| {
-            for (from, to) in items.chunks(2 * size).zip(other.chunks_mut(2 * size)) {
-                s.spawn(|| {
-                    let (mut a, mut b) = from.split_at(size.min(from.len()));
-                    for to in to {
-                        let first = match (a.first(), b.first()) {
-                            (Some(x), Some(y)) => less(y, x).is_ge(),
-                            (x, _) => x.is_some(),
-                        };
-                        *to = *if first { a.split_off_first() } else { b.split_off_first() }.unwrap();
-                    }
-                });
-            }
-        });
-        items.copy_from_slice(&other);
-        size *= 2;
-    }
+/// Listings up to this size are sorted between two frames; anything bigger goes to another thread.
+pub const SYNC_LIMIT: usize = 30_000;
+/// As many as may run at once: some people keep a program on a part of the processors.
+fn threads() -> usize {
+    furl_engine::base::topology::processor_count().clamp(1, 16) as usize
 }
-
-/// A list of what is made for each number, by several threads if that is worth it.
-fn make_fast<T: Send>(count: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
-    if count < PARALLEL_FROM || threads < 2 {
-        return (0..count).map(make).collect();
-    }
-    let (size, make) = (count.div_ceil(threads), &make);
-    std::thread::scope(|s| {
-        let part = |i: usize| (i * size).min(count)..((i + 1) * size).min(count);
-        let parts: Vec<_> = (0..threads).map(|i| s.spawn(move || part(i).map(make).collect::<Vec<_>>())).collect();
-        let mut all = Vec::with_capacity(count);
-        parts.into_iter().for_each(|made| all.append(&mut made.join().unwrap()));
-        all
+/// What several threads have made together. If one of them could not go on, neither does whoever waits here: `or_error` makes an error of that.
+fn done<T>(r: Result<T, Fault>) -> T {
+    r.unwrap_or_else(|e| match e {
+        Fault::NoMemory => no_memory(),
+        _ => std::panic::resume_unwind(Box::new("the list of files could not be made")),
     })
 }
 
 impl ArchiveModel {
-    /// None when stopped.
-    pub fn build(archive: Box<dyn Archive>, stop: &StopToken) -> Option<Arc<Self>> {
+    /// None when stopped. `folder` and `sort` are what somebody sees first.
+    pub fn build(archive: Box<dyn Archive>, folder: &str, sort: Sort, stop: &StopToken) -> Option<Arc<Self>> {
         let mut model = Self {
             info: archive.info().clone(),
             source: Source::Open(archive),
             nodes: Vec::new(),
             child_ids: Vec::new(),
-            rank: Vec::new(),
+            rank: OnceLock::new(),
             kinds: KindTotals::default(),
             stripes: Vec::new(),
+            first: None,
         };
-        for step in [Self::build_tree, Self::build_totals, Self::build_ranks] {
+        for step in [Self::build_tree, Self::build_totals] {
             step(&mut model);
             if stop.stopped() {
                 return None;
             }
+        }
+        let folder = model.find_folder(folder);
+        if model.children(folder).len() > SYNC_LIMIT {
+            model.first = Some((folder, sort, model.list(folder, sort, stop)));
         }
         Some(Arc::new(model))
     }
     /// The same contents without the archive behind them. Lets the view stay up while the file is replaced.
     pub fn detached(&self) -> Arc<Self> {
         let names = match &self.source {
-            Source::Open(archive) => archive.entries().iter().map(|e| e.path.as_str().into()).collect(),
+            Source::Open(archive) => {
+                let entries = archive.entries();
+                done(list_of(for_many(entries.len()).as_ref(), entries.len(), |i| entries[i].path.as_str().into()))
+                    .into()
+            }
             Source::Detached(names) => names.clone(),
         };
         Arc::new(Self {
@@ -154,6 +134,7 @@ impl ArchiveModel {
             rank: self.rank.clone(),
             kinds: self.kinds,
             stripes: self.stripes.clone(),
+            first: None,
         })
     }
     /// None when detached.
@@ -213,6 +194,17 @@ impl ArchiveModel {
     fn build_tree(&mut self) {
         let Source::Open(archive) = &self.source else { return };
         let entries: &[Entry] = archive.entries();
+        // What each path tells by itself: where its name begins, whether it lies in the same folder as the one before it, and the kind of its name. To fetch a million strings from memory takes longer than
+        // all the rest, so several threads do that.
+        fn name_of(path: &str) -> usize {
+            path.rfind('/').map_or(0, |slash| slash + 1)
+        }
+        let known = done(list_of(for_many(entries.len()).as_ref(), entries.len(), |i| {
+            let path = entries[i].path.as_str();
+            let (name_at, before) = (name_of(path), if i == 0 { "" } else { &entries[i - 1].path });
+            let same = !before.is_empty() && before[..name_of(before)] == path[..name_at];
+            (name_at as u32, same, if entries[i].is_folder() { Kind::default() } else { kind_of(&path[name_at..]) })
+        }));
         let mut nodes = Vec::with_capacity(entries.len() + entries.len() / 8 + 1);
         nodes.push(Node { folder: true, ..Default::default() });
         // By parent and name. Whole paths would have to be read again for each of their levels.
@@ -220,11 +212,14 @@ impl ArchiveModel {
         // "Docs/a" and "docs/b" lie in one folder on Windows. The engine extracts and deletes them together, so they are shown that way.
         let mut alike: HashMap<(NodeId, String), NodeId> = HashMap::new();
         // Entries come sorted by path, so the folder of one entry is nearly always the folder of the one before it.
-        let mut last: (&str, NodeId) = ("", ROOT);
-        for (i, e) in entries.iter().enumerate().filter(|(_, e)| !e.path.is_empty()) {
-            let (i, name_at) = (i as u32, e.path.rfind('/').map_or(0, |slash| slash + 1));
-            let folder = &e.path[..name_at.saturating_sub(1)];
-            if last.0 != folder {
+        let mut parent = ROOT;
+        for (i, (e, &(name_at, same, kind))) in entries.iter().zip(&known).enumerate() {
+            let (i, name_at) = (i as u32, name_at as usize);
+            if e.path.is_empty() {
+                continue;
+            }
+            if !same {
+                let folder = &e.path[..name_at.saturating_sub(1)];
                 // Create the missing ones from the top down; an archive need not list its folders.
                 let (mut at, mut from) = (ROOT, 0);
                 for part in folder.split('/').take_while(|_| !folder.is_empty()) {
@@ -244,24 +239,24 @@ impl ArchiveModel {
                     });
                     from = end + 1;
                 }
-                last = (folder, at);
+                parent = at;
             }
             let node = Node {
                 from: i,
                 path_end: e.path.len() as u32,
                 name_at: name_at as u32,
                 entry: Some(i),
-                parent: last.1,
+                parent,
                 modified: e.modified,
                 ..Default::default()
             };
-            let name = &e.path[name_at..];
             if !e.is_folder() {
-                nodes.push(Node { size: e.size, packed: e.packed, ..node });
+                nodes.push(Node { size: e.size, packed: e.packed, kind, ..node });
                 continue;
             }
-            let id = *folders.entry((last.1, name)).or_insert_with(|| {
-                *alike.entry((last.1, key_of(name))).or_insert_with(|| {
+            let name = &e.path[name_at..];
+            let id = *folders.entry((parent, name)).or_insert_with(|| {
+                *alike.entry((parent, key_of(name))).or_insert_with(|| {
                     nodes.push(Node { folder: true, ..node });
                     nodes.len() as u32 - 1
                 })
@@ -288,11 +283,6 @@ impl ArchiveModel {
             parent.count += 1;
         }
         self.nodes = nodes;
-        let kinds = make_fast(self.nodes.len(), |i| {
-            let id = i as NodeId;
-            if self.node(id).folder { Kind::default() } else { kind_of(self.name(id)) }
-        });
-        self.nodes.iter_mut().zip(kinds).for_each(|(node, kind)| node.kind = kind);
     }
     fn build_totals(&mut self) {
         let mut stripes = StripeBuilder::default();
@@ -313,16 +303,23 @@ impl ArchiveModel {
             }
         }
     }
-    fn build_ranks(&mut self) {
-        let mut items: Vec<(u128, NodeId)> =
-            make_fast(self.nodes.len(), |i| (name_key(self.name(i as NodeId)), i as NodeId));
-        sort_fast(&mut items, |a, b| {
-            a.0.cmp(&b.0).then_with(|| compare_names(self.name(a.1), self.name(b.1))).then(a.1.cmp(&b.1))
-        });
-        self.rank = vec![0; items.len()];
-        for (i, item) in items.iter().enumerate() {
-            self.rank[item.1 as usize] = i as u32;
-        }
+    /// Position of each node in the order of all names. It takes longer than all the rest, so an archive with very many files is on the screen before it is there: whoever sorts or searches much makes it.
+    fn ranks(&self) -> &[u32] {
+        self.rank.get_or_init(|| {
+            let pool = for_many(self.nodes.len());
+            let mut order = done(list_of(pool.as_ref(), self.nodes.len(), |i| {
+                let id = i as NodeId;
+                (name_key(self.name(id)), id)
+            }));
+            done(sort_by(pool.as_ref(), &mut order, |a, b| self.by_name(*a, *b)));
+            let mut rank = vec![0; order.len()];
+            order.iter().zip(0..).for_each(|(x, place)| rank[x.1 as usize] = place);
+            rank
+        })
+    }
+    /// The order of names, with the beginning of each beside it.
+    fn by_name(&self, a: (u128, NodeId), b: (u128, NodeId)) -> std::cmp::Ordering {
+        a.0.cmp(&b.0).then_with(|| compare_names(self.name(a.1), self.name(b.1))).then(a.1.cmp(&b.1))
     }
 
     fn sort_nodes(&self, ids: &mut [NodeId], sort: Sort) {
@@ -350,7 +347,7 @@ impl ArchiveModel {
         let key = |id: NodeId| {
             let n = self.node(id);
             let key = match sort.column {
-                Column::Name => self.rank[id as usize].into(),
+                Column::Name => 0, // see below
                 Column::Size => n.size,
                 Column::Packed => n.packed,
                 Column::Saved if n.packed < n.size => ((1.0 - n.packed as f64 / n.size as f64) * 1e9) as u64,
@@ -363,9 +360,27 @@ impl ArchiveModel {
             let top = if n.folder { 0 } else { TOP };
             top | if sort.descending { TOP - 1 - key } else { key }
         };
-        let mut items: Vec<(u64, u32, NodeId)> = ids.iter().map(|&id| (key(id), self.rank[id as usize], id)).collect();
-        sort_fast(&mut items, |a, b| a.cmp(b));
+        // Equals go by name. So few rows that somebody waits for them do not wait for the order of all names.
+        let few = ids.len() <= SYNC_LIMIT;
+        let ranks = if few { self.rank.get().map(Vec::as_slice) } else { Some(self.ranks()) };
+        let pool = if few { None } else { for_many(ids.len()) };
+        let mut items = done(list_of(pool.as_ref(), ids.len(), |i| {
+            let id = ids[i];
+            (key(id), ranks.map_or_else(|| name_key(self.name(id)), |ranks| ranks[id as usize].into()), id)
+        }));
+        let by_name = |a: &(u64, u128, NodeId), b: &(u64, u128, NodeId)| match ranks {
+            Some(_) => a.1.cmp(&b.1),
+            None => self.by_name((a.1, a.2), (b.1, b.2)),
+        };
+        let backwards = sort.column == Column::Name && sort.descending;
+        done(sort_by(pool.as_ref(), &mut items, |a, b| {
+            a.0.cmp(&b.0).then_with(|| if backwards { by_name(b, a) } else { by_name(a, b) })
+        }));
         ids.iter_mut().zip(items).for_each(|(id, item)| *id = item.2);
+    }
+    /// The rows of a large folder that have been sorted already.
+    pub fn ready(&self, folder: NodeId, sort: Sort) -> Option<Vec<NodeId>> {
+        self.first.as_ref().filter(|x| (x.0, x.1) == (folder, sort)).map(|x| x.2.clone())
     }
     /// One folder, sorted, folders first. Empty when stopped.
     pub fn list(&self, folder: NodeId, sort: Sort, stop: &StopToken) -> Vec<NodeId> {
@@ -376,7 +391,7 @@ impl ArchiveModel {
     /// Everything in the archive that matches, sorted the same way.
     pub fn search(&self, query: &Query, sort: Sort, stop: &StopToken) -> Vec<NodeId> {
         const CHUNK: usize = 1 << 13;
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+        let threads = threads();
         let size = self.nodes.len().div_ceil(threads).max(CHUNK);
         // several threads work through a part each; the pieces join up in order
         let scan = |part: usize| {

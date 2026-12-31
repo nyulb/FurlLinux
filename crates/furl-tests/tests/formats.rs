@@ -1,12 +1,16 @@
 //! Archives of other kinds: made by the engine, and put together by hand with everything that is unusual, old, hostile or
 //! broken about them.
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use furl_engine::archive::io::{CASE_MATTERS, HAS_LINKS};
+use furl_engine::archive::io::{BadDisk, CASE_MATTERS, HAS_LINKS, pretend_bad, repair};
+use furl_engine::archive::other::pack::{Method, pack_part};
 use furl_engine::*;
 use furl_tests::handmade::*;
+use furl_tests::packers::{Packer, Wrap};
 use furl_tests::system::{add_peculiar_files, make_sparse, odd_names, set_attributes, write_at};
 use furl_tests::*;
 
@@ -483,6 +487,70 @@ fn changing_archives_of_others() {
     good(change(&archive, &gone, &CreateOptions::default()), "headers for one");
     assert!(load(&archive) == [&for_all[..], &for_one, &end].concat(), "headers for one: something else has gone");
 }
+/// What the library makes of some entries depends on those in front of them. When one of these goes, all others are what they were, or nothing has been changed.
+#[test]
+fn entries_that_mean_something_else_without_others() {
+    let s = Scratch::new("meaning");
+    let archive = s.join("a.tar");
+    save(s.join("more.txt"), "more");
+    let update = |bytes: &[u8], gone: &str, want: &[(&str, &[u8])], what: &str| -> bool {
+        save(&archive, bytes);
+        let u = UpdateRequest {
+            add: vec![input(s.join("more.txt"), "more.txt")],
+            remove: vec![gone.into()],
+            ..Default::default()
+        };
+        match change(&archive, &u, &CreateOptions::default()) {
+            Ok(_) => {
+                expect(&s, &archive, just(&files([&[("more.txt", &b"more"[..])], want].concat())), what);
+                true
+            }
+            Err(e) => {
+                assert_eq!(e.code, Errc::Unsupported, "{what}: {e}");
+                assert!(load(&archive) == bytes, "{what}: the archive was changed");
+                false
+            }
+        }
+    };
+    let notes = |all: &[(&str, &str)]| special(b'x', "notes", pax(all));
+    let of_all = || special(b'g', "g", pax(&[("comment", "for all")]));
+
+    // The way GNU tar writes a file with holes: where its parts belong stands in front of them.
+    let mut parts = b"2\n0\n5\n1000000\n3\n".to_vec();
+    parts.resize(512, 0);
+    parts.extend(b"beginend");
+    let mut disk = b"begin".to_vec();
+    disk.resize(1_000_000, 0);
+    disk.extend(b"end");
+    let told = [
+        ("GNU.sparse.major", "1"),
+        ("GNU.sparse.minor", "0"),
+        ("GNU.sparse.name", "disk.img"),
+        ("GNU.sparse.realsize", "1000003"),
+    ];
+    for first in [vec![entry("a", "old")], vec![special(b'5', "folder/", ""), entry("a", "old")]] {
+        let disk_and_new =
+            [notes(&told), entry("GNUSparseFile.1/disk.img", &parts), entry("a", "new"), entry("b", "2")];
+        let bytes = tar(&first.into_iter().chain(disk_and_new).collect::<Vec<_>>());
+        let has_changed = update(&bytes, "b", &[("a", b"new"), ("disk.img", &disk)], "a file with holes");
+        assert!(has_changed, "a file with holes: nothing can be changed any more");
+    }
+
+    // notes that only make sense because of others
+    let not_a_map = "x".repeat(3000);
+    let half = [notes(&[("GNU.sparse.major", "1")]), entry("c", &not_a_map)];
+    let bytes = [vec![notes(&[("GNU.sparse.map", "0,5")]), entry("a", "hello"), entry("b", "2")], half.into()].concat();
+    update(&tar(&bytes), "a", &[("b", b"2"), ("c", not_a_map.as_bytes())], "half of what there is to say about holes");
+    // a hard link that has contents, as it may in an archive with notes
+    let hard = |data: &str| TarMember { size: Some(1), data: data.into(), ..link(b'1', "hard", "b") };
+    let bytes = tar(&[notes(&[("comment", "x")]), entry("a", "1"), entry("b", "\0"), hard("\0"), entry("c", "3")]);
+    update(&bytes, "a", &[("b", b"\0"), ("hard", b"\0"), ("c", b"3")], "a link with contents");
+    // and one that has none, but says so
+    let map = [&b"00000000000\0"[..], b"00000000005\0", &[0; 73], b"00000000005\0"].concat();
+    let holes = TarMember { map, ..special(b'S', "a", "12345") };
+    let bytes = tar(&[of_all(), entry("b", "2"), holes, hard(""), entry("c", "3")]);
+    update(&bytes, "a", &[("b", b"2"), ("hard", b"2"), ("c", b"3")], "a link without contents");
+}
 
 #[test]
 fn passwords() {
@@ -810,6 +878,149 @@ fn a_test_names_all_that_is_damaged() {
     // one that is damaged says so with everything that asks whether all is good
     assert_eq!(a.check().unwrap_err().code, Errc::Corrupt);
 }
+/// The library reads encrypted ZIP files from front to back, and may not come past a file that is damaged. All others come out all the same, and the password is still the right one, also if the first
+/// file is the damaged one.
+#[test]
+fn damaged_zip_files_with_a_password() {
+    let (s, mut c) = (Scratch::new("damaged secrets"), Content::new("damaged secrets"));
+    let folder = s.join("in");
+    for i in 0..12 {
+        let kind = if i % 4 == 3 { Kind::Random } else { Kind::Text };
+        let size = 3000 + c.rng.below(20_000);
+        save(folder.join(format!("{i:02}")), c.make(kind, size));
+    }
+    let want = files_in(&folder);
+    let path = s.join("a.zip");
+    let options = CreateOptions { password: "secret".into(), ..Default::default() };
+    good(pack(&path, &folder, &options), "create");
+    let sound = load(&path);
+    // where the entries begin, and the directory behind them
+    let heads: Vec<usize> = (0..sound.len() - 4).filter(|&at| sound[at..].starts_with(b"PK\x03\x04")).collect();
+    let end = (0..sound.len() - 4).find(|&at| sound[at..].starts_with(b"PK\x01\x02")).unwrap();
+    assert_eq!(heads.len(), 12);
+    let name_at = |head: usize| String::from_utf8(sound[head + 30..head + 32].to_vec()).unwrap();
+    let begin_of = |head: usize| {
+        let size = |at: usize| usize::from(sound[head + at]) | usize::from(sound[head + at + 1]) << 8;
+        head + 30 + size(26) + size(28)
+    };
+    let mut places: Vec<(String, Range<usize>)> = Vec::new();
+    for k in [0, 1, 6, 11] {
+        let (head, next) = (heads[k], heads.get(k + 1).copied().unwrap_or(end));
+        let begin = begin_of(head);
+        for (what, at) in [
+            ("the mark in front", head),
+            ("the size of the name", head + 27),
+            ("the salt", begin + 3),
+            ("the first bytes", begin + 20),
+            ("the middle", (begin + next) / 2),
+            ("the end", next - 5),
+        ] {
+            places.push((format!("{what} of file {k}"), at..at + 1));
+        }
+    }
+    places.extend((0..20).map(|_| c.rng.below(end - 4096)).map(|at| (format!("4 KB from {at} on"), at..at + 4096)));
+    for (what, place) in places {
+        let mut bad = sound.clone();
+        bad[place.clone()].iter_mut().for_each(|b| *b ^= 0x5a);
+        save(&path, &bad);
+        let lost: Vec<String> = (0..12)
+            .filter(|&k| place.start < heads.get(k + 1).copied().unwrap_or(end) && heads[k] < place.end)
+            .map(|k| name_at(heads[k]))
+            .collect();
+        fails(open_with(&path, "wrong"), Errc::WrongPassword, &format!("{what}: with a wrong password"));
+        let (a, to) = (good(open_with(&path, "secret"), &what), s.fresh());
+        let r = good(a.extract_all(&to), &what);
+        let there = files_in(&to);
+        for (name, data) in &want {
+            match there.get(name) {
+                Some(is) => assert!(is == data, "{what}: {name} has other contents"),
+                None => assert!(lost.contains(name), "{what}: {name} has not come out, and only {lost:?} are damaged"),
+            }
+        }
+        assert_eq!(there.len() + r.skipped.len(), 12, "{what}: {:?}", r.skipped);
+        // whoever wants a single one gets it as well
+        for (i, e) in a.entries().iter().enumerate().filter(|(_, e)| !lost.contains(&e.path)) {
+            assert!(good(a.whole(i), &format!("{what}: {}", e.path)) == want[&e.path], "{what}: {}", e.path);
+        }
+        remove_all(&to).unwrap();
+    }
+}
+/// The same for 7z archives. There the smallest file tells whether the password is right, and if that is damaged, or lies behind the damage in the same block, others do.
+#[test]
+fn damaged_7z_files_with_a_password() {
+    if !with_7zip() {
+        return println!("the library of the system cannot open these");
+    }
+    let (s, mut c) = (Scratch::new("damaged 7z"), Content::new("damaged 7z"));
+    let folder = s.join("in");
+    for i in 0..12 {
+        save(folder.join(format!("{i:02}")), c.make(Kind::Text, 40_000 - 3000 * i));
+    }
+    let want = files_in(&folder);
+    let path = s.join("a.7z");
+    for level in [Level::Store, Level::Balanced] {
+        good(pack(&path, &folder, &CreateOptions { password: "secret".into(), level, ..Default::default() }), "create");
+        let sound = load(&path);
+        // the header lies behind the contents, and its place stands in front of them
+        let size = u64::from_le_bytes(sound[12..20].try_into().unwrap()) as usize;
+        let mut counts = Vec::new();
+        for k in 0..24 {
+            let at = 32 + size * k / 24 + 5;
+            let mut bad = sound.clone();
+            bad[at] ^= 0x10;
+            save(&path, &bad);
+            let what = format!("{level:?}, byte {at} of {size}");
+            fails(open_with(&path, "wrong"), Errc::WrongPassword, &format!("{what}: with a wrong password"));
+            let a = match open_with(&path, "secret") {
+                // nothing in there can be read
+                Err(e) if level != Level::Store && e.code == Errc::WrongPassword => {
+                    counts.push(0);
+                    continue;
+                }
+                a => good(a, &what),
+            };
+            let to = s.fresh();
+            let r = good(a.extract_all(&to), &what);
+            let there = files_in(&to);
+            assert!(there.iter().all(|(name, data)| want[name] == *data), "{what}: other contents");
+            assert_eq!(there.len() + r.skipped.len(), 12, "{what}: {:?}", r.skipped);
+            // the names have the same password, so no file can have another one
+            assert!(r.skipped.iter().all(|x| x.reason.detail != DAMAGED_OR_LOCKED), "{what}: {:?}", r.skipped);
+            counts.push(there.len());
+            remove_all(&to).unwrap();
+        }
+        match level {
+            // every file is packed by itself
+            Level::Store => assert!(counts.iter().all(|n| *n >= 11), "{counts:?}"),
+            // all together: what lies in front of the damage comes out
+            _ => assert!(counts.is_sorted() && counts[0] == 0 && counts[6] != 0 && counts[23] >= 10, "{counts:?}"),
+        }
+    }
+
+    // Those of Furl also hide the names, so opening them says enough about the password. This one, of 7-Zip 26.06, does not: `7z a -ms=2f -mx5 -psecret`, four files in two blocks. The second one is
+    // the smallest.
+    let sound = load(Path::new("tests/others/names-visible-secret.7z"));
+    let files_of = |a: &dyn Archive| -> Vec<bool> { (0..4).map(|i| a.whole(i).is_ok()).collect() };
+    save(&path, &sound);
+    let a = good(open_with(&path, "secret"), "as it is");
+    assert_eq!((a.entries().len(), files_of(&*a)), (4, vec![true; 4]));
+    drop(a);
+    // the first block has 176 bytes, the second one 208
+    for (at, left) in [
+        (32 + 3, [false, false, true, true]),
+        (32 + 100, [false, false, true, true]),
+        (32 + 170, [true, false, true, true]),
+        (32 + 176 + 3, [true, true, false, false]),
+        (32 + 176 + 150, [true, true, true, false]),
+    ] {
+        let mut bad = sound.clone();
+        bad[at] ^= 0x10;
+        save(&path, &bad);
+        fails(open_with(&path, "wrong"), Errc::WrongPassword, &format!("byte {at}: with a wrong password"));
+        let there = files_of(&*good(open_with(&path, "secret"), &format!("byte {at}")));
+        assert_eq!(there, left, "byte {at}");
+    }
+}
 /// Files that are in the way get another name, which must not be that of a file yet to come.
 #[test]
 fn names_that_are_taken() {
@@ -990,20 +1201,152 @@ fn gzip_files() {
     }
 }
 
-/// The library of Windows cannot unpack LZ4 and would start a program of that name instead. Nobody may hear that such a file is no archive.
+/// The library of Windows cannot unpack these, so Furl does it itself.
 #[test]
-fn files_packed_in_a_way_that_is_unknown_here() {
-    let s = Scratch::new("unknown-way");
-    // header, one block as it is, end
-    let text = b"hello, hello";
-    let mut lz4 = b"\x04\x22\x4d\x18\x60\x40\x82".to_vec();
-    lz4.extend_from_slice(&(text.len() as u32 | 1 << 31).to_le_bytes());
-    lz4.extend_from_slice(text);
-    lz4.extend_from_slice(&[0; 4]);
-    save(s.join("a.txt.lz4"), &lz4);
-    match open_with(s.join("a.txt.lz4"), "") {
-        Ok(a) => assert_eq!(good(a.whole(0), "LZ4"), text),
-        Err(e) => assert_eq!(e.code, Errc::Unsupported, "{e:?}"),
+fn lz4_files() {
+    let s = Scratch::new("lz4");
+    let p = s.join("notes.txt.lz4");
+    let is = |bytes: Vec<u8>, data: &[u8], what: &str| {
+        save(&p, bytes);
+        expect(&s, &p, of(&files([("notes.txt", data)]), Format::Other), what)
+    };
+    // from the program itself, with all checksums and with none
+    let text = "one two three four, one two three four, five. ".repeat(3);
+    for (hex, checks) in [
+        (
+            "04224d187c408a00000000000000802c000000ff056f6e652074776f20746872656520666f75722c201400015f666976652e1a00020f2e0030506976652e2021c7eb00000000000fc98534",
+            true,
+        ),
+        (
+            "04224d1860408229000000ff056f6e652074776f20746872656520666f75722c201400016f666976652e202e0044506976652e2000000000",
+            false,
+        ),
+    ] {
+        let bytes = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        let a = is(bytes, text.as_bytes(), "made by lz4");
+        assert_eq!((a.info().has_checksums, &a.info().format_name[..]), (checks, "LZ4"));
+    }
+    let mut content = Content::new("lz4");
+    let (small, large) = (content.make(Kind::Text, 3000), content.make(Kind::Mixed, 300_000));
+    let zeros = vec![0; 5_000_000];
+    for flags in (0..16).map(|n| n << 2) {
+        for blocks in [4, 7] {
+            for data in [&b""[..], b"x", &small, &large, &zeros] {
+                if data.len() > 1_000_000 && !matches!(flags, 0 | 0x3c) {
+                    continue; // takes its time
+                }
+                is(
+                    lz4(data, Lz4 { flags, blocks }),
+                    data,
+                    &format!("flags {flags:x}, blocks {blocks}, {}", data.len()),
+                );
+            }
+        }
+    }
+    // several one behind the other, of both kinds, with something in between that only others know
+    let all = Lz4 { flags: 0x3c, blocks: 4 };
+    let skipped = |n: u32| [&(0x184d_2a50 + n % 16).to_le_bytes()[..], &n.to_le_bytes(), &vec![7; n as usize]].concat();
+    let twice = [&small[..], &large].concat();
+    let (one, two) = (lz4(&small, all), lz4(&large, all));
+    for (what, bytes) in [
+        ("two", [&one[..], &two].concat()),
+        ("with something else", [&skipped(5)[..], &one, &skipped(0), &two, &skipped(300_000)].concat()),
+        ("old and new", [&old_lz4(&small)[..], &two].concat()),
+        ("new and old", [&one[..], &old_lz4(&large)].concat()),
+        ("old and old", [&old_lz4(&small)[..], &skipped(9), &old_lz4(&large)].concat()),
+    ] {
+        is(bytes, &twice, what);
+    }
+    is(old_lz4(&zeros.repeat(4)), &zeros.repeat(4), "old, with several blocks");
+    // copies from as far away as there are, through all blocks, and from so near that they copy themselves
+    let noise = content.make(Kind::Random, 65_535);
+    for blocks in 4..8 {
+        for (flags, what) in [(0, "blocks that know each other"), (0x20, "blocks that do not")] {
+            is(lz4(&noise.repeat(40), Lz4 { flags, blocks }), &noise.repeat(40), what);
+        }
+    }
+    let near: Vec<u8> = (1..70).flat_map(|n| noise[100 * n..][..n].repeat(400 / n + 3)).collect();
+    is(lz4(&near, all), &near, "copies of themselves");
+    // a TAR archive in it
+    save(s.join("a.tar.lz4"), lz4(&tar(&[entry("x/y.txt", &small)]), all));
+    let a = expect(&s, &s.join("a.tar.lz4"), of(&files([("x/y.txt", &small)]), Format::Other), "TAR");
+    assert_eq!((&a.info().format_name[..], a.info().can_change), ("TAR, LZ4", false));
+
+    let refused = |bytes: &[u8], code: Errc, what: &str| {
+        save(&p, bytes);
+        let r = open_with(&p, "").and_then(|a| a.check());
+        fails(r, code, what);
+    };
+    for i in 0..one.len() {
+        let mut bad = one.clone();
+        bad[i] ^= 1 << (i % 8);
+        save(&p, &bad);
+        assert!(open_with(&p, "").and_then(|a| a.check()).is_err(), "damage in byte {i} of {}", one.len());
+        if i > 4 {
+            refused(&one[..i], Errc::Corrupt, &format!("cut after {i} bytes"));
+        }
+    }
+    refused(&[&one[..], b"more"].concat(), Errc::Corrupt, "something behind it");
+    // the scripts of the Linux kernel write behind it how large it was
+    let of_kernel = |data: &[u8], size: usize| [&old_lz4(data)[..], &(size as u32).to_le_bytes()].concat();
+    for data in [&small[..], &large, &zeros.repeat(2)] {
+        is(of_kernel(data, data.len()), data, "an image of the kernel");
+        refused(&of_kernel(data, data.len() - 1), Errc::Corrupt, "a size that is not its own");
+        refused(&[&of_kernel(data, data.len())[..], b"more"].concat(), Errc::Corrupt, "something behind the size");
+    }
+    // tapes are filled up with zeros
+    for n in [1, 3, 4, 5, 100_000] {
+        for (what, bytes) in [("new", &one), ("old", &old_lz4(&small))] {
+            is([&bytes[..], &vec![0; n]].concat(), &small, &format!("{what} and {n} zeros"));
+            let more = [&bytes[..], &vec![0; n], b"x"].concat();
+            refused(&more, Errc::Corrupt, &format!("{what}, {n} zeros and something behind them"));
+        }
+    }
+    // the header with other blocks; its checksum is right
+    let head = |flags: u8, more: &[u8]| {
+        let head = [&[0x40 | flags, 0x40], more].concat();
+        [&LZ4.to_le_bytes()[..], &head, &[(xxh32(&head) >> 8) as u8]].concat()
+    };
+    let block = |bytes: &[u8]| [&head(0x20, b"")[..], &(bytes.len() as u32).to_le_bytes(), bytes, &[0; 4]].concat();
+    is(block(b"\x50hello"), b"hello", "a block by hand");
+    for (what, bytes) in [
+        ("a copy from nowhere", &b"\x50hello\x06\0\x10x"[..]),
+        ("a copy of nothing", b"\x50hello\0\0\x10x"),
+        ("letters that are not there", b"\x60hello"),
+        ("a length without an end", b"\xf0\xff\xff"),
+        ("half a distance", b"\x50hello\x01"),
+    ] {
+        refused(&block(bytes), Errc::Corrupt, what);
+    }
+    // the header allows 64 KB, and this would be 16 MB
+    let much = [&b"\x1fx\x01\0"[..], &[255; 65_000], &[0, 0]].concat();
+    refused(&block(&much), Errc::Corrupt, "more than a block may have");
+    let long = [&head(0x20, b"")[..], &(70_000u32 | 1 << 31).to_le_bytes(), &[0; 70_004]].concat();
+    refused(&long, Errc::Corrupt, "a block that is too long");
+    refused(&[head(0x21, b"\x01\x02\x03\x04"), vec![0; 4]].concat(), Errc::Unsupported, "a dictionary");
+}
+
+/// A program that knows archives has the marks of all their kinds in it, and the library takes it for one that unpacks itself. Packed on its own it is a file like any other, and not a damaged archive.
+#[test]
+fn programs_that_know_archives() {
+    let s = Scratch::new("programs");
+    let of_windows = load("../../third_party/7-Zip/7z.dll");
+    // the library looks at every sixteenth byte from 64 KB on
+    let some = [b'-'; 0x10020];
+    let of_linux = [&b"\x7fELF"[..], &some[4..], b"Rar!\x1a\x07\0", &some].concat();
+    let pack = |method, data: &[u8]| pack_part(method, Level::Fast, data, &never()).unwrap();
+    for (name, data) in [("7z.dll", &of_windows), ("7z.so", &of_linux)] {
+        let mut all = vec![(".gz", "GZIP", gzip(data))];
+        if can_be_made("a.tar.bz2") {
+            all.push((".bz2", "BZIP2", pack(Method::Bzip2, data)));
+            all.push((".xz", "XZ", pack(Method::Xz, data)));
+        }
+        for (ending, how, bytes) in all {
+            let p = s.join(format!("{name}{ending}"));
+            save(&p, bytes);
+            let a = expect(&s, &p, of(&files([(name, data)]), Format::Other), ending);
+            assert_eq!(a.info().format_name, how, "{name}{ending}");
+        }
     }
 }
 
@@ -1192,6 +1535,33 @@ fn archives_with_archives_in_them() {
     };
     for (name, what, bytes, files) in &outer {
         one(name, what, bytes, files);
+    }
+}
+/// Files packed with LZ4 or Zstandard can begin with something that is to be skipped, as those of pzstd do. A ZIP file that lies in there as it is does not pass for the whole archive then either.
+#[test]
+fn archives_behind_something_to_skip() {
+    let s = Scratch::new("to-skip");
+    let inner = Zip::default().make(&[member("inside.txt", "INNER")]);
+    let want = files([("before.txt", &b"before"[..]), ("packed.zip", &inner[..])]);
+    let tar = tar(&[entry("before.txt", "before"), entry("packed.zip", &inner)]);
+    // both can store what they are given as it is
+    let head = [0x60, 0x70];
+    let check = (xxh32(&head) >> 8) as u8;
+    let size = tar.len() as u32;
+    let lz4 = join(&[&LZ4.to_le_bytes(), &head, &[check], &(size | 1 << 31).to_le_bytes(), &tar, &[0; 4]]);
+    let zstd = join(&[b"\x28\xb5\x2f\xfd\xa0", &size.to_le_bytes(), &(size << 3 | 1).to_le_bytes()[..3], &tar]);
+    assert!(size < 128 << 10);
+    let skipped = |bytes: usize| join(&[&0x184d_2a50u32.to_le_bytes(), &(bytes as u32).to_le_bytes(), &vec![7; bytes]]);
+    for (name, packed) in [("a.tar.lz4", lz4), ("a.tar.zst", zstd)] {
+        if !can_be_made(name) && name.ends_with(".zst") {
+            continue;
+        }
+        let some = [vec![], skipped(4), skipped(0), [skipped(4), skipped(3000)].concat()];
+        for (i, front) in some.into_iter().enumerate() {
+            let path = s.join(format!("{i}/{name}"));
+            save(&path, join(&[&front, &packed]));
+            expect(&s, &path, just(&want), &format!("{name}, {} bytes in front", front.len()));
+        }
     }
 }
 /// With one thread: many of these tests run side by side, and the archives are small.
@@ -1384,24 +1754,8 @@ fn zip_files_of_macos_beyond_four_gigabytes() {
 #[test]
 fn zip_files_with_two_passwords() {
     let s = Scratch::new("two-passwords");
-    // others can do that, Furl does not: the files of two archives one behind the other, and then both directories
-    let part = |name: &str, password: &str| {
-        let (file, archive) = (s.join(name), s.join(format!("{name}.zip")));
-        save(&file, name);
-        let options = CreateOptions { password: password.into(), ..Default::default() };
-        good(make(&archive, &[input(&file, name)], &options), "create");
-        let mut b = load(&archive);
-        let end = b.split_off(b.len() - 22);
-        let directory = b.split_off(u32::from_le_bytes(end[16..20].try_into().unwrap()) as usize);
-        (b, directory)
-    };
-    let ((mut all, one), (more, mut two)) = (part("a.txt", "first"), part("b.txt", "second"));
-    two[42..46].copy_from_slice(&(all.len() as u32).to_le_bytes());
-    all.extend(more);
-    let (at, size) = (all.len() as u64, (one.len() + two.len()) as u64);
-    let end = [&b"PK\x05\x06"[..], &[0; 4], &[2, 0, 2, 0], &number(size, 4), &number(at, 4), &[0; 2]].concat();
     let p = s.join("two.zip");
-    save(&p, [all, one, two, end].concat());
+    save(&p, zip_with_two_passwords(&s));
     // the one of the first file opens the archive
     let x = good(open_with(&p, "first"), "open");
     let to = s.fresh();
@@ -1410,6 +1764,105 @@ fn zip_files_with_two_passwords() {
     assert_eq!(r.skipped.len(), 1);
     assert!(r.skipped[0].path.ends_with("b.txt"), "{:?}", r.skipped);
     assert_eq!(r.skipped[0].reason.code, Errc::WrongPassword, "{:?}", r.skipped);
+    // Nothing is known to be wrong with a file that has another password.
+    for (password, other) in [("first", "b.txt"), ("second", "a.txt")] {
+        let x = good(open_with(&p, password), password);
+        let r = good(x.test(NO_PROGRESS, &never()), password);
+        assert_eq!((r.files, r.skipped.len()), (1, 1), "{password}: {:?}", r.skipped);
+        let why = &r.skipped[0];
+        assert!(why.path.ends_with(other) && why.reason.leaves_it_open(), "{password}: {why:?}");
+        assert_eq!(why.reason.to_string(), DAMAGED_OR_LOCKED);
+    }
+    // The same if the end is missing, and with it the directory. Files behind the one with another password come out as well.
+    if !with_library() || library_is_old() {
+        return;
+    }
+    let all = load(&p);
+    let directory = all.windows(4).position(|x| x == b"PK\x01\x02").unwrap();
+    let cut = s.join("cut.zip");
+    // Furl only says behind a file how large it is, and nobody can find that without its password. So the second one ends the archive.
+    save(&cut, &all[..directory]);
+    let x = good(open_with(&cut, "first"), "open what is left of Furl's own");
+    assert!(x.entries().len() == 1 && x.info().damaged);
+    let to = s.fresh();
+    fails(x.extract_all(&to), Errc::Corrupt, "the directory is missing");
+    assert_eq!(files_in(&to), files([("a.txt", "a.txt")]));
+    fails(open_with(&cut, "third"), Errc::WrongPassword, "right for none");
+    // Others say it in front of the file.
+    let parts = [with_sizes_in_front(&all), with_sizes_in_front(&zip(&[member("c.txt", "c.txt")]))].concat();
+    save(&cut, parts.concat());
+    for (password, mine) in [("second", "b.txt"), ("first", "a.txt")] {
+        let x = good(open_with(&cut, password), password);
+        let to = s.fresh();
+        let why = fails(x.extract_all(&to), Errc::Corrupt, "the directory is missing");
+        assert!(why.detail != NOTHING_RECOVERED, "{why:?}");
+        assert_eq!(files_in(&to), files([(mine, mine), ("c.txt", "c.txt")]), "{password}");
+    }
+    fails(open_with(&cut, "third"), Errc::WrongPassword, "right for none of them");
+    let x = good(open_with(&cut, "first"), "open what is left");
+    let named = |name: &str| x.entries().iter().position(|e| e.path == name).unwrap() as u32;
+    let r = x.extract(&[named("a.txt"), named("b.txt")], &s.fresh(), &ExtractOptions::default(), NO_PROGRESS, &never());
+    let r = good(r, "two of them");
+    assert_eq!((r.files, r.skipped.len()), (1, 1), "{:?}", r.skipped);
+    assert_eq!(r.skipped[0].reason.to_string(), DAMAGED_OR_LOCKED);
+}
+
+/// Such as 3.7.2, which Ubuntu 24.04 has. In a ZIP file without its directory it gives up at the first file that it cannot read, also at one with another password, and says so.
+fn library_is_old() -> bool {
+    furl_engine::archive::other::library_version() < 3_008_000
+}
+/// A ZIP file that has lost its end, and whose first file is damaged on top of that. The password is right for the others all the same.
+#[test]
+fn cut_zip_files_with_a_password() {
+    if !with_library() || library_is_old() {
+        return;
+    }
+    let (s, mut c) = (Scratch::new("cut-with-password"), Content::new("cut-with-password"));
+    let folder = s.join("in");
+    (0..4).for_each(|i| save(folder.join(format!("{i}.txt")), c.make(Kind::Text, 3000 + i)));
+    let (p, want) = (s.join("a.zip"), files_in(&folder));
+    good(pack(&p, &folder, &CreateOptions { password: "secret".into(), ..Default::default() }), "create");
+    let sound = with_sizes_in_front(&load(&p));
+    // behind the header, the name and 11 bytes about the method: the salt, what tells whether the password is right, and the data
+    let begin = 30 + usize::from(sound[0][26]) + usize::from(sound[0][28]);
+    for at in [begin + 3, begin + 17, begin + 40, sound[0].len() - 3] {
+        let mut parts = sound.clone();
+        parts[0][at] ^= 4;
+        save(&p, parts.concat());
+        let to = s.fresh();
+        let a = good(open_with(&p, "secret"), &format!("byte {at}"));
+        fails(a.extract_all(&to), Errc::Corrupt, "the directory is missing");
+        let there = files_in(&to);
+        assert!(
+            there.len() == 3 && there.iter().all(|(name, data)| want[name] == *data),
+            "byte {at}: {:?}",
+            there.keys()
+        );
+        fails(open_with(&p, "wrong"), Errc::WrongPassword, &format!("byte {at}: with a wrong password"));
+    }
+}
+
+/// In 7z archives, too, each file can have a password of its own, but a wrong one looks like damage there. So Furl names both, for the files that it cannot read and for no others.
+#[test]
+fn a_7z_archive_with_two_passwords() {
+    if !with_7zip() {
+        return;
+    }
+    let (s, archive) = (Scratch::new("two-passwords-7z"), Path::new("tests/others/two-passwords.7z"));
+    let all = [("a.txt", "The price is 1333.", "first"), ("b.txt", "The price is 2666.", "second")];
+    for (mine, other) in [(0, 1), (1, 0)] {
+        let (name, text, password) = all[mine];
+        let a = good(open_with(archive, password), password);
+        let r = good(a.test(NO_PROGRESS, &never()), password);
+        assert_eq!((r.files, r.skipped.len()), (1, 1), "{password}: {:?}", r.skipped);
+        assert!(r.skipped[0].path.ends_with(all[other].0), "{password}: {:?}", r.skipped);
+        assert_eq!(r.skipped[0].reason.detail, DAMAGED_OR_LOCKED, "{password}");
+        let to = s.fresh();
+        let r = good(a.extract_all(&to), password);
+        assert_eq!(r.skipped.len(), 1, "{password}: {:?}", r.skipped);
+        assert_eq!(files_in(&to), files([(name, text)]), "{password}");
+    }
+    fails(open_with(archive, "third"), Errc::WrongPassword, "right for none");
 }
 
 /// Single flipped bits, missing ends, exchanged bytes: whatever `test()` says is in order must be right.
@@ -1469,6 +1922,350 @@ fn damage() {
                 }
             }
             println!("{:<10} {level:?}: {noticed} of {rounds} noticed", k.name);
+        }
+    }
+}
+
+/// A disk that does not read a place of an archive any more: that costs the files that need it, and no others, just as if somebody had overwritten the place. Many kinds have no checksums for contents. There the
+/// disk is the only one who tells, and what comes out must be right as well. Whoever changes such an archive gets it done as a whole or not at all.
+#[test]
+fn archives_on_a_disk_with_bad_sectors() {
+    const SECTOR: usize = 4096;
+    let (s, mut c) = (Scratch::new("bad-sectors"), Content::new("bad-sectors"));
+    let folder = s.join("in");
+    for i in 0..12 {
+        // some are smaller than a sector, some lie in several
+        let size = if i % 3 == 0 { 300 + c.rng.below(2000) } else { 5000 + c.rng.below(20_000) };
+        let kind = if i % 2 == 0 { Kind::Random } else { Kind::Text };
+        save(folder.join(format!("FILE{i:02}.DAT")), c.make(kind, size));
+    }
+    let want = files_in(&folder);
+    let list: Vec<(&str, &[u8])> = want.iter().map(|(name, data)| (&name[..], &data[..])).collect();
+    let members: Vec<TarMember> = list.iter().map(|(name, data)| entry(name, data)).collect();
+    // what it is called, its password, its bytes, and what is in it
+    let mut all: Vec<(String, &str, Vec<u8>, Files)> = Vec::new();
+    for k in kinds() {
+        for level in [Level::Balanced, Level::Store] {
+            good(pack(s.join(k.name), &folder, &at_level(level)), k.name);
+            all.push((k.name.into(), "", load(s.join(k.name)), want.clone()));
+        }
+        // the library of Linux cannot read 7z archives with a password
+        if k.format == Format::Zip || k.format == Format::SevenZip && (cfg!(windows) || with_7zip()) {
+            let o = CreateOptions { password: "secret".into(), ..CreateOptions::default() };
+            good(pack(s.join(k.name), &folder, &o), k.name);
+            all.push((k.name.into(), "secret", load(s.join(k.name)), want.clone()));
+        }
+    }
+    let one = |name: &str, data: &[u8]| files([(name, data)]);
+    let disk = [&list[1].1[..5 * 512], &c.make(Kind::Random, 90 * 512)].concat();
+    let text = c.make(Kind::Code, 300_000);
+    all.push(("a.tar.lz4".into(), "", lz4(&tar(&members), Lz4 { flags: 0x3c, blocks: 4 }), want.clone()));
+    all.push(("a.rar".into(), "", rar(&list), want.clone()));
+    all.push(("a.txt.gz".into(), "", gzip(&text), one("a.txt", &text)));
+    if with_library() {
+        all.push(("a.iso".into(), "", iso(&list), want.clone()));
+        all.push(("a.cpio".into(), "", cpio(&list), want.clone()));
+    }
+    if with_7zip() {
+        all.push(("a.vhd".into(), "", vhd(&disk), one("a.vhd", &disk)));
+    }
+    save(s.join("more.txt"), "more");
+    let request = UpdateRequest { add: vec![s.join("more.txt").into()], ..Default::default() };
+    // what is wrong, all of it at once
+    let faults = Mutex::new(Vec::new());
+    for (name, password, sound, want) in &all {
+        let open = |path: &Path| open_with(path, password);
+        let name = &if password.is_empty() { name.clone() } else { format!("secret/{name}") };
+        let path = s.join("sound").join(name);
+        save(&path, sound);
+        let (there, complaint) = salvage(&s, &*good(open(&path), name));
+        assert!(there == *want && !complaint, "{name}: {:?} came out, not {:?}", there.keys(), want.keys());
+        let sectors = sound.len().div_ceil(SECTOR);
+        let (costs, asked) = (AtomicU32::new(0), AtomicU32::new(0));
+        let look = |n: usize| {
+            let what = format!("{name}, sector {n} of {sectors}");
+            let fault = |of: String| faults.lock().unwrap().push(format!("{what}: {of}"));
+            let (bad, overwritten) = (s.fresh().join(name), s.fresh().join(name));
+            let place = n * SECTOR..((n + 1) * SECTOR).min(sound.len());
+            let refused = place.start as u64..place.end as u64;
+            let disk = BadDisk { file: bad.clone(), places: vec![refused], code: BAD_SECTOR, ..Default::default() };
+            // what is packed as a whole ends there, as nobody can say what of the rest is right
+            let is_packed = name.contains(".tar.") || name.ends_with(".gz");
+            let mut b = sound.clone();
+            if is_packed {
+                b.truncate(place.start);
+            } else {
+                b[place.clone()].iter_mut().for_each(|x| *x ^= 0x5a);
+            }
+            save(&overwritten, &b);
+            save(&bad, sound);
+            pretend_bad(disk.clone());
+            // what comes out, the first complaint of extracting and testing, and whether it can be changed
+            let left = |path: &Path| -> (Files, [Option<Error>; 2], bool) {
+                let a = match open(path) {
+                    Ok(a) => a,
+                    Err(e) => return (Files::new(), [Some(e.clone()), Some(e)], false),
+                };
+                let to = s.fresh();
+                let why = match a.extract_all(&to) {
+                    Ok(r) => r.skipped.into_iter().next().map(|x| x.reason),
+                    Err(e) => Some(e),
+                };
+                (files_in(&to), [why, a.check().err()], a.info().can_change)
+            };
+            let ((there, why, can_change), (mut others, others_why, _)) = (left(&bad), left(&overwritten));
+            asked.fetch_max(repair(&bad).unwrap().refused.len() as u32, Ordering::Relaxed);
+            for (name, data) in &there {
+                if want.get(name) != Some(data) {
+                    let right = want.get(name).map_or(&[][..], |x| x);
+                    let first = data.iter().zip(right).position(|(a, b)| a != b).unwrap_or(right.len().min(data.len()));
+                    let there = &data[first..(first + 8).min(data.len())];
+                    let of = right.len();
+                    fault(format!(
+                        "{name} has come out, and is wrong from {first} of {of} on, {} bytes: {there:?}",
+                        data.len()
+                    ));
+                }
+            }
+            others.retain(|name, data| want.get(name) == Some(data));
+            // whoever unpacks these is ours, and hands on everything up to there
+            let is_ours = name.ends_with(".gz") || name.ends_with(".lz4");
+            let is_enough = match is_packed {
+                true => others.keys().all(|name| there.contains_key(name)) && (!is_ours || there.len() == others.len()),
+                // behind a damaged header the library may find the next one or not
+                false => there.keys().eq(others.keys()) || name == "a.cpio" && contains(&sound[place], b"070701"),
+            };
+            // that of Linux does not say exactly where the bytes of a file lie in a RAR archive, and may not find the next one behind a damaged header
+            let is_vague = !cfg!(windows) && !with_7zip() && name == "a.rar";
+            let is_enough = is_enough || is_vague && there.keys().all(|name| others.contains_key(name));
+            if !is_enough {
+                let (there, others) = (there.keys(), others.keys());
+                fault(format!("{there:?} came out, and {others:?} of the other one; {why:?}; {others_why:?}"));
+            }
+            let is_all = there.len() == want.len();
+            if !is_all && why.iter().any(Option::is_none) {
+                fault("something is lost, and nobody hears of it".into());
+            }
+            costs.fetch_add(u32::from(!is_all), Ordering::Relaxed);
+
+            // whoever changes it
+            save(&bad, sound);
+            pretend_bad(disk);
+            let r = change(&bad, &request, &CreateOptions { password: password.to_string(), ..Default::default() });
+            repair(&bad);
+            match r {
+                Ok(_) => {
+                    let (mut there, complaint) = salvage(&s, &*good(open(&bad), &what));
+                    if there.remove("more.txt").as_deref() != Some(b"more") {
+                        fault("nothing was added".into());
+                    }
+                    if there != *want || complaint {
+                        fault("something was lost when it was changed, and nobody has said so".into());
+                    }
+                }
+                Err(e) if load(&bad) != *sound => fault(format!("it is another one, in spite of {e}")),
+                // whoever could open it hears what is in the way
+                Err(e) if can_change && !e.detail.contains("so nothing was changed") => fault(format!("{e:?}")),
+                Err(_) => {}
+            }
+            for p in [&bad, &overwritten] {
+                remove_all(p.parent().unwrap()).unwrap();
+            }
+        };
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            (0..8).for_each(|_| {
+                scope.spawn(|| {
+                    while let n = next.fetch_add(1, Ordering::Relaxed)
+                        && n < sectors
+                    {
+                        look(n);
+                    }
+                });
+            });
+        });
+        let (costs, asked) = (costs.into_inner(), asked.into_inner());
+        println!("{name}: {costs} of {sectors} sectors cost something, and the disk was asked {asked} times at most");
+        if costs as usize * 2 < sectors {
+            faults.lock().unwrap().push(format!("{name}: only {costs} of {sectors} sectors are needed"));
+        }
+        if asked > 20 {
+            faults.lock().unwrap().push(format!("{name}: the disk was asked {asked} times for the same place"));
+        }
+    }
+    let faults = faults.into_inner().unwrap();
+    assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
+}
+
+/// A download that has stopped halfway: every file that is complete in front of the cut comes out, none is wrong, and somebody says that something is missing.
+#[test]
+fn archives_that_are_cut_off() {
+    let (s, mut c) = (Scratch::new("cut-off"), Content::new("cut-off"));
+    // nothing to pack, copies of what came before, and words
+    let mut one = |i: usize| match i % 3 {
+        0 => c.make(Kind::Random, 22_000),
+        1 => c.make(Kind::Random, 700).repeat(28),
+        _ => c.make(Kind::Text, 17_000),
+    };
+    let want = files((0..16).map(|i| (format!("in/{i:02}.dat"), one(i))));
+    let members: Vec<TarMember> = want.iter().map(|(name, data)| entry(name, data)).collect();
+    let deflated = |data: &[u8]| {
+        let rng = &mut Rng::new("cut-off");
+        Wrap::Gzip.around(&Packer::usual(5).pack(data, rng), data, rng)
+    };
+    let in_blocks = |flags: u8, blocks: u8| move |data: &[u8]| lz4(data, Lz4 { flags, blocks });
+    type Pack<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
+    let ways: [(&str, &str, Pack); 7] = [
+        ("stored", "a.tar.gz", &|data| gzip(data)),
+        ("packed", "a.tar.gz", &deflated),
+        ("small blocks", "a.tar.lz4", &in_blocks(0x20, 4)),
+        ("small blocks that know each other", "a.tar.lz4", &in_blocks(0x3c & !0x20, 4)),
+        ("a large block", "a.tar.lz4", &in_blocks(0, 7)),
+        ("a large block with checksums", "a.tar.lz4", &in_blocks(0x3c, 7)),
+        ("the old kind", "a.tar.lz4", &old_lz4),
+    ];
+    for (what, name, pack) in ways {
+        let whole = pack(&tar(&members));
+        // Whoever packs only the files up to this one makes nearly the same, so that is how much it takes until this one is complete.
+        let takes: Vec<usize> = (1..=members.len()).map(|n| pack(&tar_part(&members[..n])).len() + 1500).collect();
+        let (path, mut most) = (s.join(name), 0);
+        for cut in (1..24).map(|n| whole.len() * n / 24 + n % 7) {
+            let what = format!("{name}, {what}, {cut} of {} bytes", whole.len());
+            save(&path, &whole[..cut]);
+            let complete = takes.iter().filter(|&&n| n <= cut).count();
+            most = most.max(complete);
+            let a = match open_with(&path, "") {
+                Ok(a) => a,
+                Err(e) => {
+                    assert!(complete == 0, "{what}: {complete} files are complete, and {e:?}");
+                    continue;
+                }
+            };
+            fails(a.check(), Errc::Corrupt, &what);
+            let (there, complaint) = salvage(&s, &*a);
+            assert!(complaint, "{what}: something is missing, and nobody says so");
+            for (name, data) in &there {
+                assert!(want[name] == *data, "{what}: {name} is wrong");
+            }
+            assert!(there.len() >= complete, "{what}: {} files instead of {complete}", there.len());
+        }
+        assert!(most > 12, "{name}, {what}: never more than {most} files were expected");
+        // The last bytes are checksums, marks for the end and zeros behind the last file.
+        for back in 1..=12 {
+            save(&path, &whole[..whole.len() - back]);
+            let what = format!("{name}, {what}, without the last {back} bytes");
+            let a = good(open_with(&path, ""), &what);
+            fails(a.check(), Errc::Corrupt, &what);
+            let (there, complaint) = salvage(&s, &*a);
+            assert!(complaint, "{what}: something is missing, and nobody says so");
+            same_files(&there, &want, &what);
+        }
+    }
+}
+
+/// What is packed as a whole has one checksum behind all of it. If that is wrong or missing, nobody can tell which file is damaged. So whoever extracts a single one hears of it as well, and what was there
+/// before stays.
+#[test]
+fn damaged_archives_replace_nothing() {
+    let (s, mut c) = (Scratch::new("replace"), Content::new("replace"));
+    let want = files([("notes.txt", c.make(Kind::Random, 40_000)), ("report.txt", b"The price is 1333.".to_vec())]);
+    let folder = s.join("in");
+    want.iter().for_each(|(name, data)| save(folder.join(name), data));
+    let all = tar(&[entry("report.txt", &want["report.txt"]), entry("notes.txt", &want["notes.txt"])]);
+    let price = |b: &[u8]| b.windows(4).position(|x| x == b"1333").expect("it is stored");
+    // the name, the sound one, and the byte that is wrong in the other one
+    let mut archives: Vec<(&str, Vec<u8>, usize)> = Vec::new();
+    for (name, b) in [("a.tar.gz", gzip(&all)), ("a.tar.lz4", lz4(&all, Lz4 { flags: 0x24, blocks: 4 }))] {
+        let at = price(&b);
+        archives.push((name, b, at));
+    }
+    for k in kinds().filter(|k| k.name.starts_with("a.tar.")) {
+        good(pack(s.join(k.name), &folder, &at_level(Level::Balanced)), k.name);
+        let b = load(s.join(k.name));
+        let middle = b.len() / 2;
+        archives.push((k.name, b, middle));
+    }
+    let extract = |a: &dyn Archive, which: &[u32], to: &Path| {
+        a.extract(which, to, &ExtractOptions::default(), NO_PROGRESS, &never())
+    };
+    for (name, sound, at) in archives {
+        let (path, mut bad) = (s.join("archives").join(name), sound.clone());
+        bad[at] ^= 8;
+        for (b, is_damaged) in [(&sound, false), (&bad, true)] {
+            save(&path, b);
+            let what = format!("{name}, damaged: {is_damaged}");
+            let a = match open_with(&path, "") {
+                Ok(a) => a,
+                // if the block with everything in it is damaged, nothing is there that could replace anything
+                Err(e) => {
+                    assert!(is_damaged && e.code == Errc::Corrupt, "{what}: {e:?}");
+                    continue;
+                }
+            };
+            let report = a.entries().iter().position(|e| e.path == "report.txt").map(|i| i as u32);
+            let Some(report) = report else {
+                assert!(is_damaged, "{what}: it is not listed");
+                continue;
+            };
+            for which in [vec![], vec![report]] {
+                let (old, new) = (s.fresh(), s.fresh());
+                save(old.join("report.txt"), "older");
+                let (over, beside) = (extract(&*a, &which, &old), extract(&*a, &which, &new));
+                let there = load(old.join("report.txt"));
+                if !is_damaged {
+                    good(over, &what);
+                    good(beside, &what);
+                    assert!(there == want["report.txt"], "{what}, {which:?}: it was not replaced");
+                    continue;
+                }
+                fails(over, Errc::Corrupt, &format!("{what}, {which:?}: over an older one"));
+                assert_eq!(&there[..], b"older", "{what}, {which:?}: it was replaced");
+                fails(beside, Errc::Corrupt, &format!("{what}, {which:?}: where nothing was"));
+            }
+            if is_damaged {
+                fails(a.whole(report as usize), Errc::Corrupt, &format!("{what}: somebody reads it"));
+            }
+        }
+    }
+    // Two of them are certain to show what is in front of the damage, and what people hear about it.
+    for (name, b) in [("b.tar.gz", gzip(&all)), ("b.tar.lz4", lz4(&all, Lz4 { flags: 0x24, blocks: 4 }))] {
+        let mut b = b;
+        let at = price(&b);
+        b[at] ^= 8;
+        save(s.join(name), &b);
+        let a = good(open_with(s.join(name), ""), name);
+        let report = a.entries().iter().position(|e| e.path == "report.txt").expect("it is listed") as u32;
+        let (old, new) = (s.fresh(), s.fresh());
+        save(old.join("report.txt"), "older");
+        let why = fails(extract(&*a, &[report], &old), Errc::Corrupt, name);
+        assert_eq!(why.detail, OLDER_ONES_STAY, "{name}: people hear that the older one has stayed");
+        let why = fails(extract(&*a, &[report], &new), Errc::Corrupt, name);
+        assert_ne!(why.detail, OLDER_ONES_STAY, "{name}: nothing was there");
+        assert_eq!(load(new.join("report.txt")), b"The price is 9333.".map(|b| b), "{name}: whoever wants it gets it");
+    }
+}
+
+/// What is unpacked can come in pieces of any size, and the name of the first file in a TAR archive can look like the beginning of a program.
+#[test]
+fn tar_archives_in_small_pieces() {
+    let s = Scratch::new("pieces");
+    let (one, other) = (entry("MZ-project.txt", "here is the first file"), entry("other.txt", "a second file"));
+    let all = tar(&[one, other]);
+    let members = files([("MZ-project.txt", "here is the first file"), ("other.txt", "a second file")]);
+    let program = [&b"MZ"[..], &[7; 3000]].concat();
+    let how = Lz4 { flags: 0x24, blocks: 4 };
+    type InTwo = fn(&[u8], &[u8], Lz4) -> Vec<u8>;
+    let ways: [(&str, InTwo); 2] =
+        [("gz", |a, b, _| [gzip(a), gzip(b)].concat()), ("lz4", |a, b, how| [lz4(a, how), lz4(b, how)].concat())];
+    for at in [1, 2, 100, 128, 257, 511, 512, 513] {
+        for (ending, in_two) in ways {
+            let p = s.join(format!("a.tar.{ending}"));
+            save(&p, in_two(&all[..at], &all[at..], how));
+            expect(&s, &p, just(&members), &format!("{ending}, a TAR archive cut at {at}"));
+            // a program stays one
+            let p = s.join(format!("setup.exe.{ending}"));
+            save(&p, in_two(&program[..at], &program[at..], how));
+            expect(&s, &p, just(&files([("setup.exe", &program)])), &format!("{ending}, a program cut at {at}"));
         }
     }
 }
@@ -1650,7 +2447,7 @@ fn archives_with_additional_codecs() {
     let [x] = &r.skipped[..] else { panic!("{:?}", r.skipped) };
     assert!(x.reason.is_unknown_method(), "{:?}", x.reason);
     if with_7zip() {
-        assert_eq!(x.reason.detail, "This archive is packed with ZPAQ, which Furl does not support.");
+        assert_eq!(x.reason.detail, "Furl doesn't support ZPAQ compression.");
     }
     // all that have a name, and one that has none
     let with_method = |number: &[u8]| {
@@ -1673,12 +2470,12 @@ fn archives_with_additional_codecs() {
             .concat()
     };
     for (number, name) in [
-        (&[4, 0xf7, 0x11, 2][..], "is packed with Brotli, which"),
-        (&[4, 0xf7, 0x11, 4], "is packed with LZ4, which"),
-        (&[4, 0xf7, 0x11, 5], "is packed with LZ5, which"),
-        (&[4, 0xf7, 0x11, 6], "is packed with Lizard, which"),
-        (&[0x3f, 0x3c, 0xef, 0xae, 4, 0x60], "is packed with Density, which"),
-        (&[0x3f, 0x11, 0x22, 0x33], "uses a method that"),
+        (&[4, 0xf7, 0x11, 2][..], "Brotli compression"),
+        (&[4, 0xf7, 0x11, 4], "LZ4 compression"),
+        (&[4, 0xf7, 0x11, 5], "LZ5 compression"),
+        (&[4, 0xf7, 0x11, 6], "Lizard compression"),
+        (&[0x3f, 0x3c, 0xef, 0xae, 4, 0x60], "Density compression"),
+        (&[0x3f, 0x11, 0x22, 0x33], "this archive's compression method"),
     ] {
         save(s.join("a.7z"), with_method(number));
         let r = good(open_with(s.join("a.7z"), ""), name);
@@ -1686,7 +2483,7 @@ fn archives_with_additional_codecs() {
         let [x] = &r.skipped[..] else { panic!("{name}: {:?}", r.skipped) };
         assert!(x.reason.is_unknown_method(), "{:?}", x.reason);
         if with_7zip() {
-            assert_eq!(x.reason.detail, format!("This archive {name} Furl does not support."));
+            assert_eq!(x.reason.detail, format!("Furl doesn't support {name}."));
         }
     }
 }

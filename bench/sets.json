@@ -41,6 +41,8 @@
   "wide": {"path": "wide", "role": "tune", "each": true},
   "micro": {"path": "micro", "role": "tune", "each": true, "small": true},
   "tables": {"path": "tables", "role": "tune", "each": true},
-  "blind": {"path": "blind", "role": "blind", "each": true}
+  "blind": {"path": "blind", "role": "blind", "each": true},
+  "wide2": {"path": "wide2", "role": "tune", "each": true},
+  "blind2": {"path": "blind2", "role": "blind", "each": true}
  }
 }

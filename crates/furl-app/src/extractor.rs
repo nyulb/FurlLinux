@@ -24,12 +24,12 @@ use crate::shell::platform::own_path;
 use crate::shell::window::{Options, Window};
 use crate::views::unfurl_view::suggested_folder_of;
 
-const HELP: &str = "This is an archive that unpacks itself. Start it to choose where its contents go.\n\n\
-    -o <folder>\tunpack into this folder\n\
-    -p <password>\tthe password, if it needs one\n\
-    -y\t\tunpack at once and replace files that are there already\n\
-    -s\t\tthe same without a window; ends with 0 if all went well\n\n\
-    Furl can open it as well: https://github.com/rockenrooster/Furl";
+const HELP: &str = "This is a self-extracting archive. Run it without options to choose a destination folder.\n\n\
+    -o <folder>\textract to this folder\n\
+    -p <password>\tpassword, if there is one\n\
+    -y\t\textract right away and overwrite existing files\n\
+    -s\t\tthe same without a window. Exit code 0 means success\n\n\
+    Furl can open it too: https://github.com/rockenrooster/Furl";
 
 #[derive(Default)]
 struct Line {
@@ -63,7 +63,7 @@ fn parse(mut arguments: impl Iterator<Item = OsString>) -> Line {
             "-y" if alone => line.wishes.at_once = true,
             "-s" if alone => line.silent = true,
             "-h" | "-?" if alone => line.help = true,
-            _ => line.odd = Some(format!("{} means nothing here.", a.to_string_lossy())),
+            _ => line.odd = Some(format!("Unknown option \"{}\". Use -? to see all options.", a.to_string_lossy())),
         }
     }
     line

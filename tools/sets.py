@@ -7,11 +7,24 @@ blind   the last word about a finished change. Nobody takes them by accident: th
 
 A set with "each" is a folder in which every folder or file is a set of its own, one for each kind of data: wide/csv, wide/ttf and so on. tools/wide.py makes those.
 """
-import json, os, sys, time
+import json, os, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# Where the sets lie: on an ordinary disk, never in a pool, as programs that are being worked on read them.
-DATA = os.environ.get("FURL_DATA", "S:/furl-test")
+
+
+def data_folder():
+    """Where the sets lie: on an ordinary disk, never in a pool, as programs that are being worked on read them. FURL_DATA says it, or `git config furl.data FOLDER` once for all worktrees."""
+    said = os.environ.get("FURL_DATA", "")
+    if not said:
+        try:
+            hidden = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+            said = subprocess.run(["git", "-C", ROOT, "config", "furl.data"], capture_output=True, text=True, **hidden).stdout.strip()
+        except OSError:
+            pass  # there is no Git
+    return said or os.path.join(ROOT, "target", "data")
+
+
+DATA = data_folder()
 LAB = os.environ.get("FURL_LAB", os.path.join(DATA, "lab"))
 
 

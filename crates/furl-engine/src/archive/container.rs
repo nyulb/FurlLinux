@@ -17,10 +17,13 @@ use std::sync::Arc;
 
 use super::crypto::Cipher;
 use super::decode::{unpack_parts, unpack_small};
-use super::index::{FIRST_VERSION, Group, Index, Item, LATEST_VERSION, Vintage, WITH_FORETELLING, WITH_VINTAGES};
-use super::io::{File, IN_USE, error_of};
+use super::index::{
+    Codec, FIRST_VERSION, Group, Index, Item, LATEST_VERSION, Vintage, WITH_FORETELLING, WITH_VINTAGES,
+};
+use super::io::{File, IN_USE, Refused, error_of, is_refusal};
 use super::ledger::{Book, VERSIONS, copy_of_header, is_book, pieces_of};
 use super::program::archive_behind;
+use super::same::{Content, Same};
 use crate::base::bytes::{ByteReader, ByteWriter};
 use crate::base::hash::hash_leaf;
 use crate::base::{Buffer, Fault, Res};
@@ -139,12 +142,17 @@ impl Header {
     }
     /// The one that stands there in a file. An archive that keeps versions has copies of it, and if the beginning of the file cannot be used, one of these counts. But not if it is as it should be, only of a
     /// version that nobody here knows.
-    pub fn read(file: &File, start: u64) -> Res<Self> {
+    pub fn read(file: &File, start: u64, refused: &Refused) -> Res<Self> {
         let mut h = [0; HEADER_SIZE];
-        let read = file.read_at(start, &mut h).map_err(Fault::from);
-        match read.and_then(|n| Self::unpack(&h[..n], file.path())) {
+        let read = file.read_at(start, &mut h);
+        if let Err(e) = &read
+            && is_refusal(e.os_code)
+        {
+            refused.note(start..start + HEADER_SIZE as u64, e.clone())?;
+        }
+        match read.map_err(Fault::from).and_then(|n| Self::unpack(&h[..n], file.path())) {
             Err(Fault::Error(e)) if start == 0 && !Self::is_whole(&h) => {
-                copy_of_header(file).unwrap_or(Err(Fault::Error(e)))
+                copy_of_header(file, refused).unwrap_or(Err(Fault::Error(e)))
             }
             header => header,
         }
@@ -158,6 +166,8 @@ pub struct Versions {
     pub open: fn(&mut Container, Option<u32>) -> Res,
     /// `Container::all_files`
     pub all_files: fn(&Container) -> Res<Vec<Item>>,
+    /// `same::among`
+    pub same: fn(&Container, Vec<Content>, &StopToken) -> Res<Same>,
 }
 
 /// An archive file opened for reading.
@@ -172,6 +182,8 @@ pub struct Container {
     /// If it keeps versions.
     pub book: Option<Box<Book>>,
     pub versions: Option<&'static Versions>,
+    /// What its disk does not read, as far as somebody has met it who wants all that is left.
+    pub refused: Refused,
 }
 impl Container {
     pub fn open(path: &Path, password: &str, stop: &StopToken) -> Res<Self> {
@@ -180,6 +192,17 @@ impl Container {
     /// `which`: a version, if it keeps several. The latest one if there is no number.
     pub fn of(
         file: File, password: &str, which: Option<u32>, versions: Option<&'static Versions>, stop: &StopToken,
+    ) -> Res<Self> {
+        Self::with(file, password, which, versions, Refused::together(), stop)
+    }
+    /// For whoever is going to change it where it lies. There the first thing that the disk refuses is the end. It may read it tomorrow, perhaps the newest version, and nobody must have written over that by
+    /// then because he took it for lost.
+    pub fn to_change(file: File, password: &str, stop: &StopToken) -> Res<Self> {
+        Self::with(file, password, None, Some(&VERSIONS), Refused::strict(), stop)
+    }
+    fn with(
+        file: File, password: &str, which: Option<u32>, versions: Option<&'static Versions>, refused: Refused,
+        stop: &StopToken,
     ) -> Res<Self> {
         let file = Arc::new(file);
         let path = file.path();
@@ -191,13 +214,13 @@ impl Container {
         {
             start = behind.start;
         }
-        let mut header = Header::read(&file, start)?;
+        let mut header = Header::read(&file, start, &refused)?;
         if header.keeps_versions {
             if !file.held() {
                 return Err(error_of(IN_USE[0], path).into());
             }
             // somebody may have moved things until now
-            header = Header::read(&file, start)?;
+            header = Header::read(&file, start, &refused)?;
         }
         if !has_room_for_index(&header, file_size.saturating_sub(start)) {
             return Err(corrupt(path));
@@ -215,31 +238,44 @@ impl Container {
                 return Err(Error::new(Errc::Unsupported, detail, path).into());
             };
             let index = Index::default();
-            let mut c = Self { start, header, file_size, cipher, index, book: None, versions, file: file.clone() };
+            let (file, book) = (file.clone(), None);
+            let mut c = Self { start, header, file_size, cipher, index, book, versions, file, refused };
             (how.open)(&mut c, which)?;
             return Ok(c);
         }
         if let Some(n) = which {
-            let detail = format!("There is no version {n}: this archive does not keep any.");
+            let detail = format!("Can't open version {n}. This archive has no version history.");
             return Err(Error::new(Errc::InvalidArgument, detail, path).into());
         }
         let index = read_index(&file, start, &header, cipher.as_deref(), true, stop)?;
-        Ok(Self { start, header, file_size, cipher, index, book: None, versions, file: file.clone() })
+        refused.has_read(start + header.index_at);
+        let (file, book) = (file.clone(), None);
+        Ok(Self { start, header, file_size, cipher, index, book, versions, file, refused })
     }
     /// Nothing but groups, whose payloads nobody asks for.
     #[cfg(test)]
     pub fn for_tests(groups: Vec<Group>) -> Self {
         let file = Arc::new(File::open(&std::env::current_exe().unwrap()).unwrap());
         let index = Index { groups, ..Default::default() };
-        let (header, versions) = (Header::default(), None);
-        Self { file, start: 0, header, file_size: 0, cipher: None, index, book: None, versions }
+        let (header, versions, refused) = (Header::default(), None, Refused::together());
+        Self { file, start: 0, header, file_size: 0, cipher: None, index, book: None, versions, refused }
     }
     /// Reads and, if needed, decrypts the payload of a block.
     pub fn read(&self, group: &Group, block: usize) -> Res<Buffer<u8>> {
+        self.load(group, block, None)
+    }
+    /// The same for whoever wants all that is left of an archive: what the disk does not read is damage like any other.
+    pub fn read_what_is_left(&self, group: &Group, block: usize, stop: &StopToken) -> Res<Buffer<u8>> {
+        self.load(group, block, Some(stop))
+    }
+    fn load(&self, group: &Group, block: usize, careful: Option<&StopToken>) -> Res<Buffer<u8>> {
         let plain_size = group.blocks[block].size as usize;
         let size = plain_size + if self.cipher.is_some() { Cipher::OVERHEAD } else { 0 };
         let mut stored = Buffer::<u8>::with_size(size);
-        if !self.read_payload(group, stored_from(group, block, self.cipher.is_some()), &mut stored)? {
+        // Only stored bytes do not need each other.
+        let whole = self.cipher.is_some() || group.blocks[block].codec != Codec::Stored;
+        let from = stored_from(group, block, self.cipher.is_some());
+        if !self.read_payload(group, from, &mut stored, careful.map(|stop| (whole, stop)))? {
             return Err(corrupt(self.file.path()));
         }
         if let Some(cipher) = &self.cipher {
@@ -252,10 +288,14 @@ impl Container {
         stored.clear_slack();
         Ok(stored)
     }
-    /// Bytes of a group's payload as they are stored, from one of them on. False if not all of them are there.
-    pub fn read_payload(&self, g: &Group, from: u64, to: &mut [u8]) -> Res<bool> {
+    /// Bytes of a group's payload as they are stored, from one of them on. False if not all of them are there. `careful`: see `Refused::read`.
+    fn read_payload(&self, g: &Group, from: u64, to: &mut [u8], careful: Option<(bool, &StopToken)>) -> Res<bool> {
+        let read = |at: u64, to: &mut [u8]| match careful {
+            Some((whole, stop)) => self.refused.read(&self.file, self.start + at, to, whole, stop),
+            None => Ok(self.file.read(self.start + at, to, true)?),
+        };
         if g.cuts.is_empty() {
-            return Ok(self.file.read(self.start + g.at + from, to, true)? == to.len());
+            return Ok(read(g.at + from, to)? == to.len());
         }
         let mut done = 0;
         for p in pieces_of(g, self.cipher.is_some()) {
@@ -264,7 +304,7 @@ impl Container {
                 continue;
             }
             let n = (to.len() - done).min((p.size - skip) as usize);
-            if self.file.read(self.start + p.at + skip, &mut to[done..done + n], true)? != n {
+            if read(p.at + skip, &mut to[done..done + n])? != n {
                 return Ok(false);
             }
             done += n;
@@ -327,12 +367,15 @@ pub fn read_index(
         return Err(Fault::Cancelled);
     }
     let parse = || {
-        let (groups, items) = halves_of(&packed, header.version)?;
+        let (groups, items) = halves_of(&packed, header.version).ok_or(Fault::Damaged)?;
         let packed_items = items.len() as u64;
-        let unpack = if header.version == FIRST_VERSION { unpack_small } else { unpack_parts };
+        let unpack: fn(&[u8]) -> Res<Vec<u8>> = match header.version {
+            FIRST_VERSION => |packed| unpack_small(packed).ok_or(Fault::Damaged),
+            _ => unpack_parts,
+        };
         Index::parse(&unpack(groups)?, &unpack(items)?, header.index_at, packed_items, header.version, overlaps)
     };
-    parse().ok_or_else(|| corrupt(path))
+    parse().map_err(|e| if e.is_damage() { corrupt(path) } else { e })
 }
 
 // Encrypted payloads are longer than the block says; blocks lie one behind the other.

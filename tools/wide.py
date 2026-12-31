@@ -3,7 +3,8 @@ each, and `micro`, the smallest of `wide`. Some kinds are made from these files:
 if it is there). For the sets of that name in bench/sets.json; tools/corpora.py then writes down what they consist of.
 
     python tools/wide.py make FOLDER... [--not PART,...] [--name WORD,...]      --not: leaves out paths with such a part; --name: and files that contain one of these words
-    python tools/wide.py fetch                                                  adds what nobody has installed: small public files, listed in bench/downloads.json
+    python tools/wide.py fetch                                                  adds small public files, listed in bench/downloads.json: kinds that are rarely installed,
+                                                                                and all of `wide2` and `blind2`, which have 56 more kinds
     python tools/wide.py show                                                   what is there of each kind
 
 `wide` is for looking at and for choosing. `blind` has other files, from other programs wherever there are several, none that is called the same and none that has much in common
@@ -27,6 +28,21 @@ DOWNLOADS = os.path.join(data.ROOT, "bench", "downloads.json")
 # the kinds in there, and their families
 FETCHED = {"camera-raw": "pictures", "maps-osm": "maps", "maps-shapes": "maps", "elevation": "maps", "spreadsheets": "documents", "hdf5": "science", "parquet": "science",
            "genomes": "science", "sequencing": "science", "mail": "text", "server-logs": "text"}
+# More kinds, collected later: `wide2` and `blind2`, so that the numbers for `wide` and `blind` stay comparable.
+FETCHED |= {kind: family for family, kinds in {
+    "pictures": "avif dicom heic jpeg-xl ktx2 psd",
+    "science": "arrow avro fits grib matlab molecules netcdf neural-tflite nifti orc r-data sas spss stata",
+    "maps": "geojson gpx-kml point-clouds point-clouds-packed",
+    "models": "cad-dxf cad-step gcode gerber models-3mf models-glb models-off-ply models-stl",
+    "text": "calendars-contacts music-xml-krn notebooks subtitles",
+    "documents": "excel-old music-scores opendocument outlook-letters powerpoint-old visio-publisher",
+    "system": "crash-dumps event-logs firmware-hex registry-hives",
+    "packed": "git-packs",
+    "programs": "programs-linux-arm64 programs-linux-x64 spir-v",
+    "code": "verilog-vhdl",
+    "3d-games": "minecraft swf",
+    "databases": "access outlook-pst windows-databases",
+}.items() for kind in kinds.split()}
 # never of use, or about somebody
 NOT = ("$recycle", "/logs/", "/log/", "crash", "dump", "userdata", "/cache", "cookies", "history", "/temp/", "/saved/", "serviceprofiles", "system32/config", "logfiles", "winevt",
        "/sru/", "system32/tasks", "/spool/", "catroot2", "/wdi/", "steam/config", "steam/appcache", "steam/depotcache", "installshield installation information", "/panther/")
@@ -296,7 +312,7 @@ class Chooser:
         if what in self.contents or not b.strip(b"\0") or any(w.encode() in low or w.encode("utf-16-le") in low for w in self.words):
             return False
         own = marks(b)
-        if side == "wide":
+        if side.startswith("wide"):
             self.known |= own
         elif len(own & self.known) * 4 > len(own):
             return False
@@ -546,6 +562,9 @@ def unpacked(x, path, b):
     if how == "zip":
         with zipfile.ZipFile(io.BytesIO(b)) as z:
             return [(x["name"] + e, z.read(i)) for e in x["pick"] for i in z.infolist() if i.filename.lower().endswith(e) and i.file_size < 64 * M]
+    if how == "tar.gz":
+        with tarfile.open(fileobj=io.BytesIO(b), mode="r:gz") as t:
+            return [(x["name"], t.extractfile(m).read()) for m in t if m.isfile() and os.path.basename(m.name) == x["pick"] and m.size < 64 * M]
     if how == "tar.bz2":
         with tarfile.open(fileobj=io.BytesIO(bz2.decompress(b))) as t:
             all_of_it = sorted((number(x["kind"], m.name), m) for m in t if m.isfile() and 2 * K <= m.size <= 200 * K)
@@ -568,7 +587,7 @@ def fetch():
             sys.exit(f"{x['kind']}/{x['side']}/{x['name']} is not what it was ({', '.join(wrong)})" + (": it changes after a while. The master copies have the old one" if x.get("changes") else ""))
         x.update(is_it)
     chooser, new = Chooser([]), collections.defaultdict(list)
-    for x, (path, b) in sorted(zip(todo, there), key=lambda t: t[0]["side"] != "wide"):  # so that nothing gets into `blind` that has something in common with `wide`
+    for x, (path, b) in sorted(zip(todo, there), key=lambda t: not t[0]["side"].startswith("wide")):  # so that nothing gets into `blind` that has something in common with `wide`
         for name, content in unpacked(x, path, b):
             size, cut = len(content), x.get("cut", 0)
             if "first" in x:
@@ -590,13 +609,13 @@ def fetch():
     with open(DOWNLOADS, "w", encoding="utf-8", newline="\n") as f:
         json.dump(everything, f, indent=1, ensure_ascii=False)
         f.write("\n")
-    make_micro({k.partition("/")[2] for k in new})
+    make_micro({k.partition("/")[2] for k in new if k.startswith("wide/")})
 
 
 def make_micro(only=None):
     """Of every kind one file of about 64 KB, or as much of the smallest one."""
     root = os.path.join(data.DATA, "wide")
-    for kind in sorted(only or os.listdir(root)):
+    for kind in sorted(os.listdir(root) if only is None else only):
         files = [(e.path, e.stat().st_size) for e in os.scandir(os.path.join(root, kind))]
         path, size = min(files, key=lambda f: (abs(f[1] - 64 * K) if f[1] <= 160 * K else f[1], f[0]))
         to = os.path.join(data.DATA, "micro", kind + os.path.splitext(path)[1])
@@ -607,7 +626,7 @@ def make_micro(only=None):
 
 
 def show():
-    for side in ("wide", "blind", "micro"):
+    for side in ("wide", "blind", "wide2", "blind2", "micro"):
         root, families = os.path.join(data.DATA, side), collections.defaultdict(list)
         if not os.path.isdir(root):
             continue

@@ -19,6 +19,7 @@ class Settings(private val context: Context) {
     private var themeNow by mutableStateOf(Theme.entries.getOrElse(kept.getInt("theme", 0)) { Theme.System })
     private var levelNow by mutableStateOf(kept.getInt("level", 2).coerceIn(1, 4))
     private var ultraNow by mutableStateOf(kept.getBoolean("ultra", false))
+    private var proveNow by mutableStateOf(kept.getBoolean("prove", false))
     private var threadsNow by mutableStateOf(kept.getInt("threads", 0).coerceIn(0, processors - 1))
     private var rememberNow by mutableStateOf(kept.getBoolean("remember", true))
 
@@ -41,6 +42,9 @@ class Settings(private val context: Context) {
             ultraNow = new
             kept.edit().putBoolean("ultra", new).apply()
         }
+    /** Whether new archives are unpacked once more before they count. */
+    var prove get() = proveNow
+        set(new) { proveNow = new; kept.edit().putBoolean("prove", new).apply() }
     /** How many of them may work, 0 for all. */
     var threads get() = threadsNow
         set(new) { threadsNow = if (new >= processors) 0 else new; kept.edit().putInt("threads", threadsNow).apply() }

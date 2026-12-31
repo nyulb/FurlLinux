@@ -165,6 +165,25 @@ pub fn input(source: impl Into<PathBuf>, archive_path: &str) -> Input {
 pub fn make(archive: impl AsRef<Path>, inputs: &[Input], options: &CreateOptions) -> Result<Stats> {
     create(archive.as_ref(), inputs, options, NO_PROGRESS, &never())
 }
+/// Two files, "a.txt" with the password "first" and "b.txt" with "second". Others can do that, Furl does not: these are the files of two archives one behind the other, and then both directories.
+pub fn zip_with_two_passwords(s: &Scratch) -> Vec<u8> {
+    let part = |name: &str, password: &str| {
+        let (file, archive) = (s.join(name), s.join(format!("{name}.zip")));
+        save(&file, name);
+        let options = CreateOptions { password: password.into(), ..Default::default() };
+        good(make(&archive, &[input(&file, name)], &options), "create");
+        let mut b = load(&archive);
+        let end = b.split_off(b.len() - 22);
+        let directory = b.split_off(u32::from_le_bytes(end[16..20].try_into().unwrap()) as usize);
+        (b, directory)
+    };
+    let ((mut all, one), (more, mut two)) = (part("a.txt", "first"), part("b.txt", "second"));
+    two[42..46].copy_from_slice(&(all.len() as u32).to_le_bytes());
+    all.extend(more);
+    let (at, size) = (all.len() as u32, (one.len() + two.len()) as u32);
+    let end = [&b"PK\x05\x06"[..], &[0; 4], &[2, 0, 2, 0], &size.to_le_bytes(), &at.to_le_bytes(), &[0; 2]].concat();
+    [all, one, two, end].concat()
+}
 pub fn pack(archive: impl AsRef<Path>, folder: &Path, options: &CreateOptions) -> Result<Stats> {
     make(archive, &inputs_in(folder), options)
 }

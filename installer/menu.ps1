@@ -26,7 +26,7 @@ public interface IShellFolder {
 public interface IContextMenu2 {
     void QueryContextMenu(IntPtr menu, uint index, uint first, uint last, uint flags);
     void InvokeCommand(); void GetCommandString();
-    void HandleMenuMsg(uint message, IntPtr w, IntPtr l);
+    [PreserveSig] int HandleMenuMsg(uint message, IntPtr w, IntPtr l);
 }
 [ComImport, Guid("00000001-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface IClassFactory { void CreateInstance(IntPtr outer, ref Guid id, [MarshalAs(UnmanagedType.IUnknown)] out object made); }
@@ -62,7 +62,7 @@ public static class Explorer {
             if (text.Length > 0) lines.Add(margin + text.ToString().Replace("&", ""));
             IntPtr below = GetSubMenu(menu, i);
             if (below == IntPtr.Zero) continue;
-            from.HandleMenuMsg(0x117, below, (IntPtr)i); // WM_INITMENUPOPUP: only now it gets its entries
+            from.HandleMenuMsg(0x117, below, (IntPtr)i); // WM_INITMENUPOPUP: only now it gets its entries. Some of Windows itself want nothing to do with that, and say so.
             List(from, below, margin + "    ", lines);
         }
     }

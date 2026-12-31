@@ -1,58 +1,87 @@
 # Roadmap
 
-What Furl is to become, what is being worked on, and what was decided. What is new in each version stands in [CHANGELOG.md](../CHANGELOG.md), ideas for smaller archives on the [dream sheet](DREAM-SHEET.md), and what trials have shown in [RESEARCH.md](RESEARCH.md).
+Where Furl is going, what's being worked on, and what has been decided. For what's new in each version, see the [changelog](../CHANGELOG.md). Ideas for smaller archives are on the [dream sheet](DREAM-SHEET.md), and results of past trials in [RESEARCH.md](RESEARCH.md).
 
-**The goal:** one level, Balanced (`-2`, the default), that makes smaller archives than 7-Zip at its strongest and is no slower than zstd at its default. It is a direction for every decision, not a condition for being done.
+| Level | Goal |
+|---|---|
+| **Balanced** `-2`, the default | Smaller archives than 7-Zip Ultra, and no slower than zstd at its default. This is the main goal, and every decision is measured against it. |
+| **Fast** `-1` | Smaller archives than zstd at its default, and faster in both directions. |
+| **Maximum** `-3` | Much smaller archives than 7-Zip Ultra, still many times as fast. |
+| **Ultra** `-4` | The smallest archives, even when compressing and extracting take longer. Ultra stays opt-in. |
 
-**The other levels:** Fast (`-1`) always beats zstd at its default, in size and in both times. Maximum (`-3`) is much smaller than 7-Zip and still many times as quick. Ultra (`-4`) is as small as people have patience for, and nobody gets it without having asked for it.
-
-**How we work:** every kind of data counts, not the sum. What is chosen with some data is confirmed with other data. What does not help is left out, and its numbers are written down. Every archive that a released version has made can be opened for ever.
+**How we work:** every kind of data counts, not the total. What we choose with some data, we confirm with other data. What doesn't help is left out, and its numbers are written down. Every archive made by a released version will open forever.
 
 ## Now
 
-**1.6 is out** since 29 December 2026: version 5 of the format, Ultra, smaller archives at all levels.
+**1.7 is out** since 30 December 2026: smaller archives for many kinds of files, backups that notice more changes, and more intact files from damaged archives and failing disks. The format is still version 5. 1.7.1 adds one correction: a backup now notices if you swap a folder for another one that looks the same.
+
+**1.8 is being made.** First, these two:
+
+- [ ] [#18](https://github.com/rockenrooster/Furl/issues/18): processors without AVX2, with the same download. That goes back to 2009, and many cheap laptops of today have none either. Furl looks at the processor and loads a second build of itself. Archives are the same, and most things take 10 to 20% longer there. Most of it is built. Before it is released, somebody has to try it on such a PC
+- [ ] **Full support for ZPAQ archives** (the owner on 29 December), including those made with [zpaqfranz](https://github.com/fcorbelli/zpaqfranz):
+  1. Open, list, extract and test `.zpaq` files, with every version in them, multi-part and encrypted archives.
+  2. Create them and add new versions, so that zpaq and zpaqfranz can read the result.
+  3. Convert a `.zpaq` archive with all its versions to `.furl`.
+
+  ZPAQ archives contain the code that unpacks them. Furl has to run that safely, with limits on memory and time, so this gets its own decoder in Rust and its own fuzzer tests. zpaqfranz is under the MIT License, so its code can serve as the reference.
 
 ## Next
 
-**Smaller archives, for all kinds of files.** First where 7-Zip or zstd is better today; the [dream sheet](DREAM-SHEET.md#what-comes-next) has the list.
+**Smaller archives, for all kinds of files.** Wide goes before deep (the owner on 29 December): what helps many kinds of data a little comes before what helps one of them a lot, unless that is cheap. What counts is the average over all kinds, and how many of them 7-Zip still makes smaller. With 1.7, the 339 folders of the [benchmarks by file type](BENCHMARKS-KINDS.md) are about 7% smaller than with 7-Zip Ultra on average, and 71 of them are still larger. The [dream sheet](DREAM-SHEET.md#what-comes-next) has the whole list.
 
-- [ ] Programs at Balanced: blocks that copy from each other, and a better search for a few megabytes
-- [ ] Old Word files at Maximum
-- [ ] Text of Wikipedia at Balanced: enwik8 is 5 % larger there than with 7-Zip Ultra (the owner on 29 December). Chosen with the rest of enwik9 and with other languages, so that enwik8 stays a test that Furl was not made for
-- [ ] Source code in one TAR file, and large texts at Ultra: larger blocks to sort, and what bsc-m03 does better behind the sort (the owner on 29 December)
-- [ ] Photographs at Balanced, textures of games, tables with prices: version 6 of the format
+- [ ] The better search that 1.7 has for up to 8 MB at Balanced, for up to 16 MB
+- [ ] Maximum is never larger than Balanced. 3 of 229 kinds still are by more than 0.5%, the worst by 1.8%
+- [ ] WAV files at Maximum and Ultra take up to twice as long to compress as in 1.6, and archives are no smaller for it. Furl now checks more carefully whether something is really sound, and a proper WAV file doesn't need that
+- [ ] Programs at Balanced: blocks that copy from each other, if that takes no longer than now
+- [ ] Find contents that are already in the archive when files are added later, also inside a ZIP. Within one go that works well: a ZIP of 1.2 MB of XML files next to the files themselves costs 7 KB. Saved as the next version it costs 35 KB, and added to an archive without versions 81 KB
+- [ ] Source code in one TAR file, and large texts at Maximum and Ultra: larger blocks to sort, and what bsc-m03 does better behind the sort (the owner on 29 December). bsc sorts the first gigabyte of Wikipedia in one piece and makes 164 MB of it, Furl sorts 16 MB at a time and makes 196 MB at Ultra. Larger blocks need more memory and a new version of the format
 
-**The app**
+**After that, version 6 of the format**
 
-- [ ] Quicker still: archives with a million files, the first rows of a very large folder at once, what the window costs a running job
-- [ ] Go back to an earlier version of a folder by writing only the files that are different
-- [ ] See what has changed between two versions
-- [ ] Test a new archive right after packing, for those who want to be sure
+- [ ] **Recipes** (the owner on 29 December). An archive says itself, for each block, with which simple steps its data has been taken apart: records into columns, numbers into bytes, differences to the neighbour, to the row above or to the picture before, some fifteen in all. Furl looks for the best recipe by itself. One mechanism for many kinds, and later versions can learn new ones without a new format. First a trial with some twenty kinds, [what it has to show](DREAM-SHEET.md#recipes)
+- [ ] Photographs at Balanced, textures of games, tables with prices
+
+**Damaged and incomplete archives**
+
+- [ ] Repair single wrong bits, the most common damage from faulty memory. Built, and still being tested
+- [ ] Repair larger damage: some percent more in an archive, from which Furl makes damaged places good again
+- [ ] Incomplete archives, such as interrupted downloads. Cut-off `.tar.gz` files give all their complete files since 1.7. Still open:
+  - Say that the end is missing, and to download or copy the archive again
+  - Half a `log.txt.gz`: keep the part that can still be read, under a name that says so. Furl leaves nothing today, 7-Zip keeps it
+  - Say when more files follow after the end of a TAR archive. Today Furl stops there without a word
+  - In version 6 of the format: get files out of a `.furl` archive without its end. Today the list of files is only there
+- [ ] Check whether damaged CAB, LZH and other archives that only Windows' library can read also lose intact files behind the damage
+- [ ] An archive with versions has a list of fingerprints that helps Furl find what it has already saved. If that list is wrong, for example because of faulty memory, Furl refuses to add another version. It could save one without the list
+
+**The app** (from the audit of 30 December)
+
+- [ ] "Changes": click a count (new, changed, moved, deleted) to filter the list, return to the same versions afterwards, cancel a long comparison, show full paths
+- [ ] "Recent": shorten long names in the middle, so that names ending in a date stay different
+- [ ] Say "Unfurl all" or "Unfurl 3" on the button, depending on the selection
+- [ ] Extract over identical files while reading them only once, not twice
+- [ ] Start tests and "Unfurl here" of very large archives without preparing a list that nobody sees
+- [ ] Show what's in a ZIP or 7z archive with a password before asking for it, if the file names aren't encrypted. The command line can do the same for `furl l`
 
 **Everywhere**
 
-- [ ] [#18](https://github.com/rockenrooster/Furl/issues/18): processors without AVX2, with the same download. That goes back to 2009, and many cheap laptops of today have none either. Furl looks at the processor and loads a second build of itself; archives are the same, and most things take 10 to 20 % longer there. Being built, for the next version. The author of [#16](https://github.com/rockenrooster/Furl/pull/16) tries it on such a PC before it is released
-- [x] 7z archives that were made with additional codecs for 7-Zip (the owner on 29 December): with Zstandard they open since 1.6, and a method that Furl does not know is no longer called damage. Brotli, LZ4, LZ5, Lizard, Density and ZPAQ are not known yet
-- [ ] Tell faulty memory from a damaged archive: a file whose checksum does not agree is unpacked once more, and if it is right then, Furl says that the memory of the PC may be faulty. While 1.6 was measured, exactly that cost an afternoon
-- [ ] Archives on a disk with bad sectors: everything that can still be read comes out
-- [ ] Repair damaged archives: some percent more in an archive, from which Furl makes damaged places good again
-- [ ] An own decoder for `.lz4`, so that no other library is needed for it
-- [ ] [#13](https://github.com/rockenrooster/Furl/issues/13): somebody who speaks Chinese reads the translation
+- [ ] More codecs in 7z archives: Zstandard works since 1.6. Brotli, LZ4, LZ5, Lizard and Density are not known yet
+- [ ] [#13](https://github.com/rockenrooster/Furl/issues/13): somebody who speaks Chinese reads the translation, also the texts that changed in 1.7
+- [ ] A full editing pass of [How Furl works](HOW-IT-WORKS.md), [the format](FORMAT.md) and [the development guide](DEVELOPMENT.md)
 
 **Numbers that people believe.** Done: data that Furl was not made with, 14 public collections, 13 programs, memory, processor time, few cores.
 
-- [x] Graphs in the same design for all tables of the three benchmark pages (the owner on 29 December)
 - [ ] What each part of Furl brings, switched off one at a time
 - [ ] From 1 KB to 100 GB, and a million files (`bench/scale.py`)
 - [ ] Repeat the public benchmark on a PC that has nothing of ours
 - [ ] Results of others, good and bad ones
 
-## Known gaps
+## Known limitations
 
 **Backups with several folders of the same name**
 
 - If one of them is away while files of the same name change again and again in the other one, at most twice as many old copies stay in the newest version as there are folders. The others are in earlier versions, which `--keep` leaves alone as long as that lasts.
-- A file that is replaced by one with the same name, size and date passes for unchanged. `--read-all` reads everything. The same goes for a new file in one folder that looks like that of another folder which is away. Version 6 of the format could note which folder each file came from.
+- Since 1.7.1, each version notes which file on the drive it saw, so Furl notices if another file with the same name, size and date has taken its place. There are two exceptions: the first version that you add to an archive from an older Furl, and drives that don't number their files reliably, such as FAT, exFAT, ReFS, network drives and drive pools. If you swap a folder for another one there, use `--read-all` once to read every file again. The note is short, so if you swap a single file, or a folder with only one file in it, Furl misses that about once in 4,000 times (once in 500 on Linux, if the file has unusual permissions).
+- On FAT, exFAT, network drives and drive pools, Furl can also miss a change to a file if its size and date stay the same. `--read-all` finds it.
 
 **Other programs that change something at just the wrong moment**
 
@@ -68,7 +97,7 @@ What Furl is to become, what is being worked on, and what was decided. What is n
 
 **Not tried, or not known**
 
-- If a disk refuses to read a place, Furl ends there: it cannot tell a bad sector from a drive that has gone.
+- Failing disks have only been tested with simulated read errors, not with a real one.
 - How long it takes to ask many files for size and date on a cold disk or a network drive.
 - The entry in the Windows 11 menu on many different PCs.
 - Two tests with a graphics card fail on a virtual Windows 10 without a real card.
@@ -99,7 +128,7 @@ What Furl is to become, what is being worked on, and what was decided. What is n
 - A pull request that we solve in our own way stays open until its issue is fixed.
 - No code from projects without a licence that allows it, such as [CompressionAlgo](https://github.com/Dizzident/CompressionAlgo), whose ideas have led to Ultra.
 
-## For the owner
+## Open decisions
 
 - For how many cores is the goal meant? Balanced packs as quickly as zstd with 16 cores, but takes longer for most data with 12 or fewer ([numbers](BENCHMARKS.md)). More speed would cost size.
 - `furl.exe` alone, without the `7z.dll` that comes with it, takes the one of an installed 7-Zip. Version 22.01 crashes with some damaged ZIP files, and Furl with it. Is Furl to refuse old ones?

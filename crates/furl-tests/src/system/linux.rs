@@ -124,6 +124,10 @@ pub fn link_to(there: &Path, link: &Path) -> bool {
     symlink(there, link).is_ok()
 }
 
+/// Here nobody can do that.
+pub fn unchanged_since(_path: &Path, _time: u64) -> bool {
+    false
+}
 pub fn hide_link(_link: &Path) {}
 
 /// There are none.

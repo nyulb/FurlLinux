@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::classify::{
     CELL, CLOSE_TRIAL, Look, Neighbours, Numbers, Recurring, SHAPE_TRIAL, Survey, TRIAL, Trial, TrialSpace,
     count_words, is_table_in_more, needs_strong_coding, stand_a_trial, try_matches, try_middle, try_numbers,
-    try_sorting,
+    try_sorting, try_sound,
 };
 use super::group::{BlockSink, FilePart, Job, Owner, RawBytes, pack_small};
 use super::index::{Block, CODE, Codec, Lane, LiveMap, Piece, Repeat, TARGETS};
@@ -118,6 +118,8 @@ pub struct Work {
     pub dense: bool,
     /// So much is probably going to be left.
     pub percent: u8,
+    /// Where the piece begins that this one was cut out of.
+    pub part_of: Option<u64>,
     pub data: Bytes,
     /// Of the group's memory, as long as it is needed.
     pub owner: Option<Arc<Owner>>,
@@ -145,6 +147,7 @@ impl Default for Work {
             separators: false,
             dense: false,
             percent: 25,
+            part_of: None,
             data: Bytes::Nowhere,
             owner: None,
             side: Vec::new(),
@@ -180,6 +183,72 @@ impl Work {
                 (Some((a, left)), Some((b, other))) => a.record() == b.record() && left.abs_diff(*other) * 8 <= *left,
                 (a, b) => a.is_none() && b.is_none(),
             }
+    }
+    /// Cuts a piece that is open into parts of up to `most` bytes, each of which can go its own way.
+    pub fn divide(self, most: usize, out: &mut Vec<Self>) {
+        let size = self.data().len();
+        let count = size.div_ceil(most);
+        // as in `Pieces::cut()`
+        let border = |i: usize| (size * i / count).next_multiple_of(16).min(size);
+        for i in 0..count {
+            let (from, to) = (border(i), border(i + 1));
+            let mut part = Self {
+                piece: Piece { offset: self.piece.offset + from as u64, size: (to - from) as u32, ..self.piece },
+                look: self.look,
+                separators: self.separators,
+                part_of: Some(self.piece.offset),
+                ..Self::default()
+            };
+            match &self.data {
+                Bytes::There(all) => {
+                    part.data = Bytes::There(RawBytes::new(all.ptr().wrapping_add(from), to - from));
+                    part.owner = self.owner.clone();
+                }
+                _ => {
+                    let mut own = Buffer::copy_of(&self.data()[from..to]);
+                    own.clear_slack();
+                    part.has(own, 0..to - from);
+                }
+            }
+            out.add(part);
+        }
+    }
+    /// Whether `next` is the next part of the same piece.
+    pub fn goes_on_in(&self, next: &Self) -> bool {
+        self.part_of.is_some()
+            && self.part_of == next.part_of
+            && self.piece.offset + u64::from(self.piece.size) == next.piece.offset
+    }
+    /// Whether the next part has the same numbers, seen from there.
+    pub fn is_same_in(&self, next: &Self) -> bool {
+        let size = self.piece.size as usize;
+        match (&self.table, &next.table) {
+            (Some((a, _)), Some((b, _))) => a.moved(size as i64) == b.moved(0),
+            (None, None) => match (&self.shape, &next.shape) {
+                (Some(a), Some(b)) => {
+                    let (a, frame) = (a.moved(size), u32::from(a.width) * u32::from(a.channels));
+                    samples::Shape { skip: a.skip % frame, ..a } == samples::Shape { skip: b.skip % frame, ..*b }
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    /// Appends the next part.
+    pub fn join(&mut self, next: Self) {
+        let (a, b) = (self.data().len(), next.data().len());
+        match (&self.data, &next.data) {
+            (Bytes::There(x), Bytes::There(_)) => self.data = Bytes::There(RawBytes::new(x.ptr(), a + b)),
+            _ => {
+                let mut own = Buffer::with_size(a + b);
+                own[..a].copy_from_slice(self.data());
+                own[a..].copy_from_slice(next.data());
+                own.clear_slack();
+                self.has(own, 0..a + b);
+            }
+        }
+        self.percent = ((usize::from(self.percent) * a + usize::from(next.percent) * b) / (a + b).max(1)) as u8;
+        self.piece.size += next.piece.size;
     }
     /// From here on its bytes are in that part of `own`.
     pub fn has(&mut self, own: Buffer<u8>, part: Range<usize>) {
@@ -401,6 +470,16 @@ pub struct Party {
     pub is_open: bool,
     /// They look like tables, but LZ is better if it sees everything.
     comes_again: bool,
+}
+/// How `Pieces::decide` tries the pieces.
+#[derive(Clone, Copy)]
+pub struct Asking {
+    /// With which LZ works afterwards.
+    pub effort: lz::Effort,
+    /// So many neighbouring bytes of a kind share an answer.
+    pub together: u64,
+    /// Tries all of a piece instead of some of it.
+    pub try_all: bool,
 }
 /// For `Pieces::decide`: sorting is not considered at all.
 pub const NEVER: u64 = !0;
@@ -645,8 +724,9 @@ impl<'a> Pieces<'a> {
     pub fn decide(
         &self, survey: &Survey, works: &mut [Work],
         sample: impl for<'b> Fn(&'b Work, usize, &'b mut Buffer<u8>) -> (&'b [u8], usize) + Sync, seen: usize,
-        least: u64, (effort, together): (lz::Effort, u64), arenas: &Stock<Arena>, certain: Option<Certain<'_>>,
+        least: u64, asking: Asking, arenas: &Stock<Arena>, certain: Option<Certain<'_>>,
     ) -> Res<Vec<Party>> {
+        let Asking { effort, together, try_all } = asking;
         let mut parties: Vec<Party> = Vec::new();
         let mut asked: Vec<usize> = Vec::new();
         // From this size on nothing outside of a file has a say in how it is packed. The thorough LZ sees all that goes there, and it does it no good to lose some
@@ -734,8 +814,19 @@ impl<'a> Pieces<'a> {
                 let (own, t) = unsafe { (&*apart.part(p.first, p.last - p.first), results.at(k)) };
                 let alone = self.are_of_one_file(own);
                 *t = answer(&self.job, arenas, middle(k), &sample, TRIAL, |w, (bytes, at), space| {
-                    let most = if w.shape.is_some() { SHAPE_TRIAL } else { TRIAL };
-                    try_middle(bytes, most, w.numbers(at), effort, alone, space)
+                    // The quick search gives up on what looks random, even if it repeats itself: a small sample leaves that to `Recurring`.
+                    let most = match w.shape {
+                        _ if try_all && w.look != Look::Random => usize::MAX,
+                        Some(_) => SHAPE_TRIAL,
+                        None => TRIAL,
+                    };
+                    let t = try_middle(bytes, most, w.numbers(at), effort, alone, space);
+                    match w.shape {
+                        Some(shape) if w.is_sound && !try_all && t.predicted > t.sorted.min(t.matched) => {
+                            try_sound(bytes, &shape, effort, space)
+                        }
+                        _ => t,
+                    }
                 })?;
                 Ok(())
             };
@@ -779,7 +870,7 @@ impl<'a> Pieces<'a> {
                     }
                     let size = match way {
                         Way::Sorting => try_sorting(bytes, space),
-                        Way::Numbers => try_numbers(bytes, w.numbers(at).unwrap()),
+                        Way::Numbers => try_numbers(bytes, w.numbers(at).unwrap(), false),
                         Way::Matches => {
                             let packed = w.look == Look::Random || w.dense || small;
                             let coded = try_matches(bytes, packed, space);
@@ -886,8 +977,8 @@ impl<'a> Pieces<'a> {
                 parties[i.saturating_sub(1)..parties.len().min(i + 2)].iter().any(|p| p.code && in_reach(p));
             let p = &mut parties[i];
             let own = &works[p.first..p.last];
-            // a short sample says little about a sound, unless that is so simple that LZ hardly leaves anything of it
-            let lane = if p.is_table || (own[0].is_sound && t.predicted <= t.sorted.min(t.matched) * 4) {
+            // LZ gains nothing from seeing other sounds, so it gets no bonus here
+            let lane = if p.is_table || (own[0].is_sound && t.predicted <= t.sorted.min(t.matched)) {
                 Lane::Samples
             } else {
                 t.verdict(next_to_code, effort != lz::Effort::Quick)
@@ -1049,6 +1140,10 @@ pub fn samples_payload(
 pub fn table_payload(bytes: &[u8], layout: &columns::Layout, space: &mut columns::Workspace) -> Option<Buffer<u8>> {
     Some(joined(&[&unsafe { columns::encode(bytes, layout, space) }?]))
 }
+/// Whether a piece packed as numbers came out much larger than its sample promised, in percent. The sample was not typical then, and LZ may do much better.
+pub fn is_no_promise_kept(packed: usize, size: u32, promised: u8) -> bool {
+    packed as u64 * 400 > u64::from(size) * (5 * u64::from(promised) + 20)
+}
 /// For a table that does not: single bytes, of which every fourth has something in common.
 pub fn no_table() -> samples::Shape {
     samples::Shape { width: 1, channels: 4, ..Default::default() }
@@ -1138,4 +1233,44 @@ pub fn put_dictionary(words: &Dictionary, sequence: &Sequence) -> Res {
     let payload = Buffer::copy_of(&pack_small(&words.serialize()));
     let block = Pieces::finish(Codec::Dictionary, Lane::Text, Vec::new(), &payload);
     sequence.put(Slot::Dictionary, 0, block, Payload::Own(payload))
+}
+#[test]
+fn parts_of_a_piece() {
+    const N: usize = 1_300_001;
+    let bytes: Vec<u8> = (0..N as u32).flat_map(|i| (i.wrapping_mul(i) >> 3).to_le_bytes()).take(N).collect();
+    let owner = Owner::new(|| ());
+    let shape = |skip| Some(samples::Shape { width: 2, channels: 3, skip, ..Default::default() });
+    for own in [false, true] {
+        let piece = Piece { offset: 4096, size: N as u32, ..Default::default() };
+        let mut whole = Work { piece, percent: 50, ..Default::default() };
+        if own {
+            whole.has(Buffer::copy_of(&bytes), 0..N);
+        } else {
+            whole.data = Bytes::There(RawBytes::new(bytes.as_ptr(), N));
+            whole.owner = Some(owner.clone());
+        }
+        let mut parts = Vec::new();
+        whole.divide(512 << 10, &mut parts);
+        assert_eq!(parts.len(), 3);
+        let mut at = 0;
+        for w in &mut parts {
+            assert_eq!((w.piece.offset, w.data().len()), (4096 + at as u64, w.piece.size as usize));
+            assert!(w.data() == &bytes[at..][..w.data().len()] && at % 16 == 0);
+            w.shape = shape(((6 - at % 6) % 6) as u32);
+            at += w.data().len();
+        }
+        assert_eq!(at, N);
+        assert!(parts[0].goes_on_in(&parts[1]) && !parts[0].goes_on_in(&parts[2]) && !parts[1].goes_on_in(&parts[0]));
+        assert!(parts[0].is_same_in(&parts[1]) && parts[1].is_same_in(&parts[2]));
+        parts[2].shape = shape((parts[2].shape.unwrap().skip + 1) % 6);
+        assert!(!parts[1].is_same_in(&parts[2]), "the same samples, one byte further on");
+        let all = parts.into_iter().reduce(|mut a, b| {
+            assert!(a.goes_on_in(&b));
+            a.join(b);
+            a
+        });
+        let all = all.unwrap();
+        assert_eq!((all.piece.offset, all.piece.size), (piece.offset, piece.size));
+        assert!(all.data() == bytes);
+    }
 }

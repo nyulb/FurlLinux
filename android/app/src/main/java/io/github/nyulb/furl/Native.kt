@@ -65,8 +65,8 @@ object Native {
     }
     fun close(archive: Long) { ask(3) { long(archive) } }
 
-    /** 0 threads are as many as there are processors. */
-    fun newJob(threads: Int = 0) = ask(4) { int(threads) }.long
+    /** 0 threads are as many as there are processors. `prove`: what is packed is unpacked once more before it counts. */
+    fun newJob(threads: Int = 0, prove: Boolean = false) = ask(4) { int(threads).byte(if (prove) 1 else 0) }.long
     class Progress(val phase: Int, val total: Long, val done: Long, val filesTotal: Int, val filesDone: Int, val seconds: Double, val current: String) {
         fun part() = if (total > 0) (done.toDouble() / total).toFloat().coerceIn(0f, 1f) else 0f
         fun percent() = (part() * 100).toInt()
@@ -80,8 +80,9 @@ object Native {
     fun resume(job: Long) { ask(8) { long(job) } }
     fun endJob(job: Long) { ask(9) { long(job) } }
 
-    class Stats(val files: Int, val folders: Int, val bytes: Long, val seconds: Double, val skippedCount: Int, val skipped: List<Pair<String, String>>)
-    private fun ByteBuffer.stats() = Stats(int, int, long, double, int, List(int) { text() to text() })
+    /** `diskFails` and `memoryFails`: people have to hear of that, even if all went well. */
+    class Stats(val files: Int, val folders: Int, val bytes: Long, val seconds: Double, val diskFails: Boolean, val memoryFails: Boolean, val skippedCount: Int, val skipped: List<Pair<String, String>>)
+    private fun ByteBuffer.stats() = Stats(int, int, long, double, get() != 0.toByte(), get() != 0.toByte(), int, List(int) { text() to text() })
     fun extract(archive: Long, job: Long, to: String, withoutPrefix: String, which: List<Int>) =
         ask(10) { long(archive).long(job).text(to).text(withoutPrefix).int(which.size); which.forEach { int(it) } }.stats()
     fun kinds(names: List<String>) = ask(12) { int(names.size); names.forEach { text(it) } }.let { a -> names.map { Kind.entries[a.get().toInt()] } }

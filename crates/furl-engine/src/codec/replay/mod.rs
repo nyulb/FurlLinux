@@ -622,8 +622,8 @@ pub fn play(notes: &[u8], bytes: &[u8], window: usize, to: &mut [u8]) -> bool {
         )
     })
 }
-fn play_with<G: Guess>(
-    notes: &[u8], bytes: &[u8], window: usize, to: &mut [u8], who: impl FnOnce(Manner, usize) -> G,
+fn play_with<'a, G: Guess>(
+    notes: &'a [u8], bytes: &[u8], window: usize, to: &mut [u8], who: impl FnOnce(Manner, usize) -> G,
     tokens: &mut Vec<u32>,
 ) -> bool {
     if window > WINDOW || window > bytes.len() {
@@ -638,15 +638,13 @@ fn play_with<G: Guess>(
     if how > 15 || u32::from(bits) >= 1 << skip {
         return false;
     }
-    // first all blocks, and then the exceptions
+    // First all blocks, and then the exceptions. A few kilobytes can hold a hundred million blocks with nothing in them, so nobody makes a list of these: they are read once more when it is their turn.
     struct Block<'a> {
         head: u8,
         count: usize,
         codes: (u64, &'a [u8]),
     }
-    let mut blocks: Vec<Block> = Vec::new();
-    let count = r.number_up_to(r.left() as u64 / 2);
-    for _ in 0..count {
+    let read_block = |r: &mut ByteReader<'a>| {
         let head = r.byte();
         let count = r.number_up_to(bytes.len() as u64) as usize;
         let mut codes = (0, &[][..]);
@@ -654,10 +652,13 @@ fn play_with<G: Guess>(
             let bits = r.number_up_to(8 * 320);
             codes = (bits, r.bytes(bits.div_ceil(8)));
         }
-        if !r.ok() || head > 15 || head & 3 == 3 || (head & 8 != 0 && head & 3 != 2) {
-            return false;
-        }
-        blocks.add(Block { head, count, codes });
+        let good = r.ok() && head < 16 && head & 3 != 3 && (head & 8 == 0 || head & 3 == 2);
+        good.then_some(Block { head, count, codes })
+    };
+    let count = r.number_up_to(r.left() as u64 / 2);
+    let mut blocks = r.clone();
+    if !(0..count).all(|_| read_block(&mut r).is_some()) {
+        return false;
     }
     let others = r.number_up_to(r.left() as u64);
     if !r.ok() {
@@ -674,7 +675,8 @@ fn play_with<G: Guess>(
     let mut foresight = who(*manner, inside);
     let mut out = BitWriter::new(to, bits, skip);
     let mut at = window;
-    for block in &blocks {
+    for _ in 0..count {
+        let Some(block) = read_block(&mut blocks) else { return false };
         let kind = u32::from(block.head & 3);
         out.put(u32::from(block.head >> 2 & 1) | kind << 1, 3);
         if kind == 0 {

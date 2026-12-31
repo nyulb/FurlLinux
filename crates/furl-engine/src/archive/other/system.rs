@@ -1,12 +1,13 @@
 //! Anything that libarchive can read, the library of the system.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::Receiver;
 use super::catalog::{Belongs, Catalog, Handover, Outcome, Parcel, SMALL, may_lack, name_without_ending, share_out};
 use super::pack::can_make;
 use super::reader::{Manner, Reader, tidy_name};
-use super::volumes::Volumes;
+use super::volumes::{Known, Volumes};
 use crate::archive::contents::{Contents, Kind, Listing, Request};
 use crate::archive::index::Item;
 use crate::archive::io::File;
@@ -18,8 +19,11 @@ pub struct LibraryArchive {
     pub catalog: Catalog,
     /// Of the archive itself. What is listed can still be had.
     damage: Option<Error>,
+    /// Packed as a whole: only a checksum behind everything tells whether the contents are right.
+    is_packed: bool,
     path: PathBuf,
     password: String,
+    known: Arc<Known>,
     /// It is read again for its contents: nobody may put another one in its place meanwhile.
     _held: Option<File>,
     manner: Manner,
@@ -48,12 +52,12 @@ fn link_error() -> Error {
 
 /// `no_directory`: it may be a ZIP file whose directory cannot be used. `another`: the one that is there belongs to something inside of it.
 pub fn open(
-    path: &Path, password: &str, stop: &StopToken, no_directory: bool, another: bool,
+    path: &Path, password: &str, known: &Arc<Known>, stop: &StopToken, no_directory: bool, another: bool,
 ) -> Res<Contents<LibraryArchive>> {
     let mut manner = Manner { no_directory: another, ..Default::default() };
     let held = File::open(path).ok();
     loop {
-        match read_list(path, password, stop, no_directory, manner)? {
+        match read_list(path, password, known, stop, no_directory, manner)? {
             Ok((mut list, mut kind)) => {
                 share_out(&mut list)?;
                 kind._held = held;
@@ -75,16 +79,69 @@ fn next_of_damaged(r: &mut Reader, any: bool, damage: &mut Option<Error>) -> Res
     }
 }
 
+/// Whether a password is right, as far as the files say that come by. The first one that has a password only has to begin well. If it does not, it can be damaged, or have a password of its own. Then another one has to be right to the
+/// last byte: with a wrong password the first ones can look right by chance.
+#[derive(Default)]
+struct Trying {
+    fits: bool,
+    /// What the first one has said, if it did not begin well.
+    why: Option<Error>,
+    tries: u32,
+}
+impl Trying {
+    const MOST: u32 = 8;
+    /// No other one that is larger is tried.
+    const LARGE: u64 = 64 << 20;
+
+    /// The reader is at a file with a password.
+    fn look(&mut self, r: &mut Reader, size: u64) -> Res {
+        let is_first = self.why.is_none();
+        if self.fits || !is_first && (self.tries == Self::MOST || size > Self::LARGE) {
+            return Ok(());
+        }
+        self.tries += 1;
+        let mut got = 0;
+        let read = r.content(|at, data| {
+            got = at + data.len() as u64;
+            Ok(!is_first)
+        });
+        match read {
+            Err(Fault::Error(e)) if matches!(e.code, Errc::WrongPassword | Errc::Corrupt) && !r.is_lost() => {
+                // that says more than damage
+                if is_first || e.code == Errc::WrongPassword {
+                    self.why = Some(*e);
+                }
+            }
+            read => {
+                read?;
+                self.fits = is_first || got == size;
+            }
+        }
+        Ok(())
+    }
+    /// An error if it is right for nothing.
+    fn verdict(self) -> Res {
+        match self.why.filter(|why| !self.fits && why.code == Errc::WrongPassword) {
+            Some(why) => Err(why.into()),
+            None => Ok(()),
+        }
+    }
+}
+
 type Read = Result<(Listing, LibraryArchive), Manner>;
 /// Another manner if it has to be read once more in that.
-fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, manner: Manner) -> Res<Read> {
-    let mut r = Reader::open(path, password, stop, manner)?;
+fn read_list(
+    path: &Path, password: &str, known: &Arc<Known>, stop: &StopToken, no_directory: bool, manner: Manner,
+) -> Res<Read> {
+    let mut r = Reader::open(path, password, known, stop, manner)?;
     let mut info = ArchiveInfo::default();
     let mut a = LibraryArchive {
         catalog: Catalog::default(),
         damage: None,
+        is_packed: false,
         path: path.to_path_buf(),
         password: password.into(),
+        known: known.clone(),
         _held: None,
         manner,
         sizes: Vec::new(),
@@ -97,7 +154,7 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
     };
     // For further names of the same file: the entry, and the one that its content comes with; links have none.
     let mut by_name: HashMap<String, (u32, Option<u32>)> = HashMap::new();
-    let mut checked = false;
+    let mut trying = Trying::default();
     while next_of_damaged(&mut r, !a.sizes.is_empty(), &mut a.damage)? {
         let encrypted = r.is_encrypted();
         info.encrypted |= encrypted;
@@ -134,7 +191,7 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
                     item.size = a.sizes[content as usize];
                 }
                 None => {
-                    let detail = "This is another name of a file that is not in the archive.";
+                    let detail = "The file this hard link refers to is missing from the archive.";
                     let missing = Error::new(Errc::Unsupported, detail, "");
                     a.links.insert(entry, if first.is_some() { link_error() } else { missing });
                 }
@@ -150,30 +207,40 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
             remember(None);
         } else {
             remember(Some(entry));
-            match r.size() {
-                Some(size) => item.size = size,
+            let read = match r.size() {
+                Some(size) => {
+                    item.size = size;
+                    if encrypted && size != 0 { trying.look(&mut r, size) } else { Ok(()) }
+                }
                 // nobody knows before everything has been unpacked
                 None => r.content(|at, data| {
                     item.size = at + data.len() as u64;
                     Ok(true)
-                })?,
+                }),
+            };
+            match read {
+                // Each file can have a password of its own. Nobody can tell where one ends that is not even told how large it is, so that is as if the archive ended here.
+                Err(Fault::Error(e)) if e.code == Errc::WrongPassword && trying.fits => {
+                    a.damage = Some(Error::new(Errc::Corrupt, "", path));
+                    break;
+                }
+                read => read?,
             }
-            // a wrong password shows with the first file that has one
-            if encrypted && item.size != 0 && !checked {
-                checked = true;
-                r.content(|_, _| Ok(false))?;
-            }
+            // whoever had to read all of it to know how large it is knows that as well
+            trying.fits |= encrypted && item.size != 0 && r.size().is_none();
         }
         a.sizes.add(item.size);
         a.begins.add(r.begin());
         // in TAR archives a backslash is a letter like any other
         a.catalog.add(&name, !is_tar(r.format()), item, 0)?;
     }
+    trying.verdict()?;
     a.begins.add(r.begin());
+    a.is_packed = r.is_packed();
     let corrupt = || Some(Error::new(Errc::Corrupt, "", path));
     // Some leave out the zeros at the end of a TAR archive. But if this is the first of several parts, and it ends with a whole file, the others are missing.
     if is_tar(r.format()) && !r.is_packed() && a.damage.is_none() {
-        let file = Volumes::open(path)?;
+        let file = Volumes::open(path, known)?;
         if file.is_alone(path) && r.begin() >= file.size() {
             a.damage = corrupt();
         }
@@ -207,7 +274,7 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
     }
     info.damaged = a.damage.is_some();
     // or what else there is would get lost
-    if info.damaged || Volumes::is_in_parts(path) || Volumes::single(path)?.without_program()?.has_program() {
+    if info.damaged || Volumes::is_in_parts(path) || Volumes::single(path, known)?.without_program()?.has_program() {
         info.can_change = false;
     }
     a.catalog.finish();
@@ -217,21 +284,22 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
             a.links_among[i] = true;
         }
     }
-    let list = Listing::new(path.to_path_buf(), core::mem::take(&mut a.catalog.items), info);
+    let list = Listing::new(path.to_path_buf(), core::mem::take(&mut a.catalog.items), info)?;
     Ok(Ok((list, a)))
 }
 
 const TAR_BLOCK: usize = 512;
 impl LibraryArchive {
     fn reader(&self, stop: &StopToken) -> Res<Reader> {
-        Reader::open(&self.path, &self.password, stop, self.manner)
+        Reader::open(&self.path, &self.password, &self.known, stop, self.manner)
     }
 
     /// Goes through the items that are `wanted` (one flag for each) of a TAR archive, byte by byte: nothing gets lost, not
-    /// even what nobody here knows about. An error if something else is needed by what is wanted.
+    /// even what nobody here knows about. An error if something else is needed by what is wanted. True if something goes in front of an entry that
+    /// the library may read differently without it, see `is_peculiar()`: then somebody has to look at what it makes of the new archive.
     pub fn copy_tar(
         &self, list: &Listing, wanted: &[bool], stop: &StopToken, put: &mut dyn FnMut(&[u8]) -> Res,
-    ) -> Res {
+    ) -> Res<bool> {
         let refuse = |detail: &str| Fault::from(Error::new(Errc::Unsupported, detail, &self.path));
         let belongs = &self.catalog.belongs;
         let mut stays: Vec<bool> = heap::gather(belongs.iter().map(|b| match b {
@@ -256,7 +324,7 @@ impl LibraryArchive {
             }
             stays[first as usize] = true;
         }
-        let mut r = Reader::open(&self.path, "", stop, Manner { one_file: true, ..Default::default() })?;
+        let mut r = Reader::open(&self.path, "", &self.known, stop, Manner { one_file: true, ..Default::default() })?;
         if !r.next()? {
             return Err(Fault::Damaged);
         }
@@ -265,6 +333,8 @@ impl LibraryArchive {
         // stay. `look` is where the next one may be, `until` where the last one ends.
         let (mut look, mut until, mut keep) = (0, 0, false);
         let mut after_global = false;
+        let (mut has_gone, mut is_doubtful) = (false, false);
+        let mut notes: Vec<u8> = Vec::new(); // the end of those that stand in front of an entry, as far as they have come
         let mut header: Vec<u8> = Vec::new();
         r.content(|mut at, mut data| {
             while !data.is_empty() {
@@ -272,7 +342,7 @@ impl LibraryArchive {
                     if data.iter().all(|&b| b == 0) {
                         return Ok(true);
                     }
-                    return Err(refuse("Something follows behind the end of this archive, so it cannot be changed."));
+                    return Err(refuse("Furl can't edit this archive because it contains extra data at the end."));
                 }
                 let up_to = |end: u64| (end - at).min(data.len() as u64) as usize;
                 let mut n = up_to(self.begins[e + 1]);
@@ -280,6 +350,11 @@ impl LibraryArchive {
                     n = n.min(up_to(until));
                     if keep {
                         put(&data[..n])?;
+                        if has_gone && !is_doubtful {
+                            notes.add_all(&data[..n]);
+                            is_doubtful = speak_of_holes(&notes);
+                            notes.drain(..notes.len().saturating_sub(HOLES.len() - 1));
+                        }
                     }
                 } else if at < look + TAR_BLOCK as u64 {
                     n = n.min(up_to(look + TAR_BLOCK as u64));
@@ -290,12 +365,15 @@ impl LibraryArchive {
                         let global = kind == b'g';
                         if global && after_global {
                             // not everybody takes two of them for the same entry
-                            return Err(refuse("This archive cannot be changed in this way."));
+                            return Err(refuse("Furl can't make this change to the archive."));
                         }
                         keep = global || stays[e];
                         if keep {
                             put(&header)?;
+                            is_doubtful |= has_gone && is_peculiar(&header);
                         }
+                        has_gone |= !stays[e];
+                        notes.clear();
                         if b"gxXKLNVA".contains(&kind) {
                             let size = tar_size(header[124..136].try_into().unwrap());
                             let size = size.checked_next_multiple_of(TAR_BLOCK as u64).unwrap_or(u64::MAX);
@@ -319,7 +397,7 @@ impl LibraryArchive {
             }
             Ok(true)
         })?;
-        if e == count { Ok(()) } else { Err(Fault::Damaged) }
+        if e == count { Ok(is_doubtful) } else { Err(Fault::Damaged) }
     }
 
     /// Goes through the items that are `wanted` (one flag for each), folders among them, in the order of the archive.
@@ -430,7 +508,8 @@ impl LibraryArchive {
             });
             match done {
                 Ok(()) => {}
-                Err(Fault::Error(e)) if matches!(e.code, Errc::Corrupt | Errc::Unsupported) => {
+                // It has been right for the first file that has one, see `open()`, but each can have a password of its own.
+                Err(Fault::Error(e)) if matches!(e.code, Errc::Corrupt | Errc::Unsupported | Errc::WrongPassword) => {
                     for &i in &to {
                         if e.code == Errc::Corrupt {
                             outcome.close(i, false)?;
@@ -469,6 +548,19 @@ impl LibraryArchive {
         Ok(())
     }
 }
+/// How notes in front of an entry of a TAR archive begin that say where a file has holes.
+const HOLES: &[u8] = b"GNU.sparse.";
+fn speak_of_holes(notes: &[u8]) -> bool {
+    (0..notes.len()).any(|i| notes[i] == b'G' && notes[i..].starts_with(HOLES))
+}
+/// What the library makes of most entries of a TAR archive only depends on what stands there. But it goes by what has come before to tell whether a hard link that names a size
+/// has contents as well, and what notes about holes mean that are not complete. Kinds that are hardly ever seen may be like that, too.
+fn is_peculiar(header: &[u8]) -> bool {
+    match header[156] {
+        b'1' => tar_size(header[124..136].try_into().unwrap()) != 0,
+        kind => !b"0\x00234567gxXKL".contains(&kind),
+    }
+}
 /// Digits, or a binary number with a mark in front.
 fn tar_size(field: [u8; 12]) -> u64 {
     if field[0] & 0x80 != 0 {
@@ -490,6 +582,9 @@ impl Kind for LibraryArchive {
     fn tells_in_the_end(&self) -> bool {
         true
     }
+    fn disk_fails(&self) -> bool {
+        self.known.any()
+    }
     fn decode(&self, list: &Listing, request: Request) -> Res {
         let mut wanted = heap::filled(false, list.items.len());
         for &i in &request.items {
@@ -509,7 +604,8 @@ impl Kind for LibraryArchive {
             let unpack = |others: &Handover| self.unpack_all(list, &request, wanted, &outcome, others);
             Handover::run(request.job.pool, unpack, &write)?;
         }
-        let all = request.items.len() >= list.info.files as usize;
+        // If the checksum behind everything is wrong or missing, any file can be the one that is damaged, and also the only one that somebody wants.
+        let all = self.is_packed || request.items.len() >= list.info.files as usize;
         outcome.verdict(&self.damage, all, request.limit.is_none())
     }
 }

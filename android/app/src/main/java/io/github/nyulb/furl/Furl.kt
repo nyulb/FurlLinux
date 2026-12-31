@@ -68,7 +68,7 @@ enum class JobKind(val doing: Int, val doneIn: Int) {
     val changes get() = this == Change || this == Forget
 }
 /** Something that takes a while. It has either an archive that is there already, or the draft of a new one. `said` is for what is only an errand: when it is over, a short message is all there is to it. */
-class Job(val kind: JobKind, val archive: Archive?, val draft: Draft?, val what: String, val said: String?, val lent: List<Uri>, threads: Int) {
+class Job(val kind: JobKind, val archive: Archive?, val draft: Draft?, val what: String, val said: String?, val lent: List<Uri>, settings: Settings) {
     val stripes = archive?.stripes ?: draft!!.stripes
     /** Where it goes, for people and for the app that shows folders. */
     var folder by mutableStateOf("")
@@ -78,7 +78,7 @@ class Job(val kind: JobKind, val archive: Archive?, val draft: Draft?, val what:
     var packed by mutableLongStateOf(0L)
     /** The archive as it is after a change. */
     var next: Archive? = null
-    val number = Native.newJob(threads)
+    val number = Native.newJob(settings.threads, settings.prove)
     var state by mutableStateOf(JobState.Running)
     var paused by mutableStateOf(false)
     var stats: Native.Stats? by mutableStateOf(null)
@@ -377,7 +377,7 @@ class Furl(private val app: Application) {
     fun unfurl(archive: Archive, items: List<Item>) {
         val within = if (items.isEmpty() || search != null) "" else folder
         val bytes = if (items.isEmpty()) archive.about.unpacked else items.sumOf { it.size }
-        work(Job(JobKind.Extract, archive, null, archive.name, null, emptyList(), settings.threads)) { job ->
+        work(Job(JobKind.Extract, archive, null, archive.name, null, emptyList(), settings)) { job ->
             var into: File? = null
             try {
                 putInPlace(job, archive.title, "", bytes) { to ->
@@ -436,7 +436,7 @@ class Furl(private val app: Application) {
     fun create(draft: Draft) {
         val files = draft.items.flatMap { it.all }
         val (level, password, keeps) = Triple(draft.level, draft.password.text.toString(), draft.versions)
-        work(Job(JobKind.Create, null, draft, draft.fileName, null, draft.items.map { it.uri }, settings.threads)) { job ->
+        work(Job(JobKind.Create, null, draft, draft.fileName, null, draft.items.map { it.uri }, settings)) { job ->
             val (done, at) = putInPlace(job, job.what.removeSuffix(".furl"), ".furl", draft.size) { to ->
                 lend(job, files)
                 Native.create(job.number, level, password, to.path, keeps, files)
@@ -452,7 +452,7 @@ class Furl(private val app: Application) {
             done.stats
         }
     }
-    fun test(archive: Archive) = work(Job(JobKind.Test, archive, null, archive.name, null, emptyList(), settings.threads)) { Native.test(archive.about.handle, it.number) }
+    fun test(archive: Archive) = work(Job(JobKind.Test, archive, null, archive.name, null, emptyList(), settings)) { Native.test(archive.about.handle, it.number) }
 
     private fun work(job: Job, run: suspend (Job) -> Native.Stats) {
         if (this.job != null || (screen !is Screen.Browse && screen !is Screen.Look && screen !is Screen.Create)) return Native.endJob(job.number)
@@ -473,7 +473,7 @@ class Furl(private val app: Application) {
                 job.error = if (job.state == JobState.Cancelled) "" else if (e is FurlException || e is PlaceGone || e.isDiskFull()) wordsFor(e, job.what) else e.message.orEmpty()
             }
             if (job.said == null) return@launch
-            val went = job.state == JobState.Finished && job.stats!!.skippedCount == 0
+            val went = job.state == JobState.Finished && job.stats!!.run { skippedCount == 0 && !diskFails && !memoryFails }
             if (!went && job.state != JobState.Cancelled) return@launch show()
             leaveJob(job)
             if (went && visible) Toast.makeText(app, job.said, Toast.LENGTH_SHORT).show()
@@ -485,7 +485,7 @@ class Furl(private val app: Application) {
     private fun items(n: Int) = app.resources.getQuantityString(R.plurals.items, n, count(n))
     /** Changes the archive where it is. If only others may do that, a copy of it is changed instead, once somebody has said yes to that: what cannot be put back in one go is never written over. */
     private fun alter(archive: Archive, kind: JobKind, said: String, lent: List<Uri>, change: (Job, String) -> Native.Stats) {
-        fun go(there: File?) = work(Job(kind, archive, null, archive.name, said, lent, settings.threads)) { job ->
+        fun go(there: File?) = work(Job(kind, archive, null, archive.name, said, lent, settings)) { job ->
             val file = there ?: copyOf(archive, job)
             // from here on nobody has it open
             archive.letGo()

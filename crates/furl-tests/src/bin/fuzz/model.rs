@@ -493,6 +493,21 @@ pub mod unlikely {
         m
     }
 
+    /// Whether the streams of some group need more lines of pictures than `docs/FORMAT.md` allows, so that nobody may open the archive. They are cut into much smaller units here than
+    /// Furl makes, and each of these needs whole lines, also for the 32 KB in front of it.
+    pub fn needs_too_many_lines(m: &Model) -> bool {
+        let needed = |x: &Remake| {
+            let Some(p) = x.picture else { return 0 };
+            let line = p.lines.size as u64 + 1;
+            let (begin, end) = (x.from - x.window - p.at, x.from + x.content - p.at);
+            (end.div_ceil(line) - begin / line) * line
+        };
+        m.index.groups.iter().any(|g| {
+            let notes: u64 = g.remakes.iter().map(|x| x.notes_size).sum();
+            g.remakes.iter().map(needed).sum::<u64>() > 8 * (g.opened - notes)
+        })
+    }
+
     /// Fills blocks with random content. Returns the live bytes of the group.
     fn add_blocks(g: &mut Group, payloads: &mut Vec<Bytes>, content: &mut Content, rng: &mut Rng) -> Bytes {
         let mut loose = Vec::new();

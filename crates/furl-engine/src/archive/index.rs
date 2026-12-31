@@ -7,9 +7,10 @@
 //! lists the pieces it restores.
 use super::group::RawBytes;
 use crate::Level;
-use crate::base::Buffer;
 use crate::base::bytes::{ByteReader, ByteWriter};
 use crate::base::heap::{self, Roomy};
+use crate::base::pool::{Priority, for_many};
+use crate::base::{Buffer, Fault, Res};
 pub use crate::codec::Vintage;
 use crate::codec::lines::{Lines, MOST_STEP};
 use crate::codec::{bwt, columns, foretell, jpeg, lz, mix, quick, replay, samples};
@@ -330,7 +331,9 @@ impl LiveMap {
     }
 }
 
-#[derive(Clone, Default, Debug)]
+/// Its lists can become large, so the programs have to use `copy()`, which can deal with a refusal. Only tests may `clone()`.
+#[cfg_attr(any(test, feature = "testing"), derive(Clone))]
+#[derive(Default, Debug)]
 pub struct Group {
     /// Position in the stream.
     pub start: u64,
@@ -356,7 +359,6 @@ pub struct Group {
     pub vintage: Vintage,
 }
 impl Group {
-    /// `clone()` for whoever has to deal with a refusal: these lists can become large.
     pub fn copy(&self) -> Self {
         let block = |b: &Block| Block { pieces: heap::copy_of(&b.pieces), ..*b };
         Self {
@@ -513,7 +515,8 @@ const fn most_letters(packed: u64) -> u64 {
     (1 << 28) + 4096 * packed
 }
 
-#[derive(Clone, Default, Debug)]
+#[cfg_attr(any(test, feature = "testing"), derive(Clone))]
+#[derive(Default, Debug)]
 pub struct Index {
     pub level: Level,
     pub created: u64,
@@ -700,15 +703,13 @@ impl Index {
     }
 
     /// Checks everything that decoding relies on: ranges, sums and orders, and that memory and time stay in proportion to
-    /// the archive. Nothing when anything is off. `packed`: what the items took in the archive. `overlaps`: whether copies may overlap as in some
+    /// the archive. `Damaged` when anything is off. `packed`: what the items took in the archive. `overlaps`: whether copies may overlap as in some
     /// archives of Furl 1.5.0, see `cut_overlaps()`. Never for what has just been made, or nobody would notice such a mistake any more.
-    pub fn parse(
-        groups: &[u8], items: &[u8], payload_end: u64, packed: u64, version: u8, overlaps: bool,
-    ) -> Option<Self> {
+    pub fn parse(groups: &[u8], items: &[u8], payload_end: u64, packed: u64, version: u8, overlaps: bool) -> Res<Self> {
         let mut index = Self::default();
-        index.parse_groups(groups, payload_end, version, overlaps)?;
+        index.parse_groups(groups, payload_end, version, overlaps).ok_or(Fault::Damaged)?;
         index.items = Self::read_items(&index.groups, items, packed)?;
-        Some(index)
+        Ok(index)
     }
 
     fn parse_groups(&mut self, data: &[u8], payload_end: u64, version: u8, overlaps: bool) -> Option<()> {
@@ -887,7 +888,7 @@ impl Index {
             // Nobody may refer to what is made again: `far` is what copies in here must not begin in.
             let mut far: Vec<(u64, u64)> =
                 heap::gather(g.remakes.iter().flat_map(|x| x.holes()).map(|x| (x.to, x.end())));
-            let mut closed = far.clone();
+            let mut closed = heap::copy_of(&far);
             let mut done = 0;
             for c in &mut g.repeats {
                 let (gap, distance) = (c.to, c.from);
@@ -936,8 +937,8 @@ impl Index {
     }
 
     /// `groups`: all there are. `packed`: what this took in the archive.
-    pub fn read_items(groups: &[Group], data: &[u8], packed: u64) -> Option<Vec<Item>> {
-        let check = |b: bool| b.then_some(());
+    pub fn read_items(groups: &[Group], data: &[u8], packed: u64) -> Res<Vec<Item>> {
+        let check = |b: bool| if b { Ok(()) } else { Err(Fault::Damaged) };
         let stream_end = groups.last().map_or(0, |g| g.start + g.raw_size);
         let mut r = ByteReader::new(data);
         let mut items = heap::filled(Item::default(), r.number_up_to(r.left() as u64 / 4) as usize);
@@ -948,21 +949,46 @@ impl Index {
         }
         let mut text = r.sized();
         check(r.ok())?;
+        // Every path begins like the one before it, so one thread has to go through all of them. What takes long is to make a string of each and to look at its letters: that is for several threads.
+        struct Part<'a> {
+            items: &'a mut [Item],
+            spans: &'a [(usize, usize)],
+            /// The one before the first of them.
+            path: Vec<u8>,
+            text: &'a [u8],
+        }
+        const PART: usize = 4096;
+        let mut parts = heap::list(items.len().div_ceil(PART));
         let mut path: Vec<u8> = Vec::new();
         let mut letters = 0;
-        for (f, (same, more)) in items.iter_mut().zip(spans) {
-            check(same <= path.len())?;
-            let (rest, after) = text.split_at_checked(more)?;
-            text = after;
-            path.truncate(same);
-            path.add_all(rest);
-            letters += path.len() as u64;
-            check(letters <= most_letters(packed))?;
-            // version 1.1 kept halves of characters, which some programs leave in names
-            f.path = String::from_utf8_lossy(&path).into_owned();
-            check(path_is_plain(&f.path))?;
+        for (items, spans) in items.chunks_mut(PART).zip(spans.chunks(PART)) {
+            parts.push(Part { items, spans, path: heap::copy_of(&path), text });
+            for &(same, more) in spans {
+                check(same <= path.len())?;
+                let (rest, after) = text.split_at_checked(more).ok_or(Fault::Damaged)?;
+                text = after;
+                path.truncate(same);
+                path.add_all(rest);
+                letters += path.len() as u64;
+                check(letters <= most_letters(packed))?;
+            }
         }
         check(text.is_empty())?;
+        let make = |_: usize, p: &mut Part| {
+            for (f, &(same, more)) in p.items.iter_mut().zip(p.spans) {
+                p.path.truncate(same);
+                p.path.add_all(p.text.split_off(..more).unwrap());
+                // version 1.1 kept halves of characters, which some programs leave in names
+                f.path = String::from_utf8_lossy(&p.path).into_owned();
+                check(path_is_plain(&f.path))?;
+            }
+            Ok(())
+        };
+        match for_many(parts.len() * PART) {
+            Some(pool) => pool.each_of(&mut parts, Priority::Urgent, make)?,
+            None => parts.iter_mut().try_for_each(|p| make(0, p))?,
+        }
+        drop(parts);
         for f in &mut items {
             let v = r.number();
             f.folder = v & 1 != 0;
@@ -986,7 +1012,7 @@ impl Index {
             while groups.next_if(|g| g.start + g.raw_size <= f.start).is_some() {}
             let mut at = f.start;
             loop {
-                let g = groups.peek()?;
+                let g = groups.peek().ok_or(Fault::Damaged)?;
                 check(g.start <= at)?;
                 at = g.start + g.raw_size;
                 if at >= expected {
@@ -999,7 +1025,7 @@ impl Index {
             f.checksum = r.fixed64();
         }
         check(r.ok() && r.at_end())?;
-        Some(items)
+        Ok(items)
     }
 }
 
@@ -1152,7 +1178,7 @@ mod tests {
             let (mut first, mut second) = (ByteWriter::new(), ByteWriter::new());
             index.serialize_groups(&mut first, version);
             index.serialize_items(&mut second);
-            Index::parse(first.data(), second.data(), 1 << 40, 1000, version, overlaps).map(|x| x.groups)
+            Index::parse(first.data(), second.data(), 1 << 40, 1000, version, overlaps).ok().map(|x| x.groups)
         };
         let read = |groups: &[Group], version: u8| read_with(groups, version, false);
         let near = [group(0, 100, 64, &[(20, 0, 10), (50, 50, 5), (60, 10, 30)]), group(200, 100, 164, &[])];
@@ -1168,7 +1194,7 @@ mod tests {
             index.serialize_items(&mut second);
             let back = Index::parse(first.data(), second.data(), 1 << 40, 1000, version, false);
             assert_eq!(
-                back.map(|x| x.level),
+                back.ok().map(|x| x.level),
                 (version == LATEST_VERSION).then_some(Level::Ultra),
                 "older ones had no Ultra"
             );
@@ -1236,6 +1262,31 @@ mod tests {
             large.at = 64 + source.size;
             large.repeats.iter_mut().for_each(|r| r.from = -(300 << 20));
             assert_eq!(read(&[source, large], WITH_FAR_COPIES).is_some(), fits, "{n} copies of 200 MB");
+        }
+    }
+
+    /// Several threads read a long list. It comes back as it was, and one bad name is noticed wherever it stands.
+    #[test]
+    fn very_many_files() {
+        let item = |i: usize| Item {
+            path: format!("folder {}/deep/{i:06} Käfer.txt", i / 700),
+            folder: i % 9 == 0,
+            modified: i as u64 * 7,
+            attributes: 32,
+            ..Default::default()
+        };
+        let items: Vec<Item> = (0..50_000).map(item).collect();
+        let read = |items: &[Item]| {
+            let mut w = ByteWriter::new();
+            Index::write_items(items, &mut w);
+            Index::read_items(&[], w.data(), w.len() as u64)
+        };
+        let known = |x: &Item| (x.path.clone(), x.folder, x.modified, x.attributes);
+        assert!(read(&items).unwrap().iter().map(known).eq(items.iter().map(known)));
+        for i in [0, 4095, 4096, 33_333, 49_999] {
+            let mut bad = items.clone();
+            bad[i].path = "folder/../x".into();
+            assert!(matches!(read(&bad), Err(Fault::Damaged)), "{i}");
         }
     }
 

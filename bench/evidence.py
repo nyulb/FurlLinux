@@ -14,17 +14,17 @@ import behind, chart
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCS = os.path.join(ROOT, "docs")
-# what the methods were chosen with, and what only came afterwards or was only used to confirm what had been chosen
-MADE_WITH = ["py", "silesia.tar", "packages", "x64", "media", "bigfolder"]
-CONFIRMED = ["go", "packages2", "photos2", "everyday-wav", "bigfolder2"]
-LATER = ["wide", "blind"]
+MORE = "benchmarks-kinds2.json"  # the kinds that were collected later, once they have been measured
+# what methods are chosen with (`wide` since 28 December 2026), and what is only measured once a change is finished
+MADE_WITH = ["py", "silesia.tar", "packages", "x64", "media", "bigfolder", "wide"]
+CONFIRMED = behind.KEPT_ASIDE
 OWN = {
-    "silesia.tar": ("Silesia, one large file", "the well-known mixture of texts, tables, programs and pictures as one TAR file"),
+    "silesia.tar": ("Silesia, one large file", "the well-known mix of texts, tables, programs and pictures as one TAR file"),
     "py": ("Python's source code", "of version 3.12.4"),
-    "packages": ("Packages", "60 for .NET, 119 for Java and 213 for Rust: ZIP and GZIP files, which Furl opens and makes again"),
+    "packages": ("Packages", "60 for .NET, 119 for Java and 213 for Rust: ZIP and GZIP files, which Furl opens and rebuilds"),
     "x64": ("Windows programs", "7z.dll, KernelBase.dll, Windows.UI.Xaml.dll, d3d11.dll, mshtml.dll, ntoskrnl.exe and shell32.dll"),
-    "media": ("Sounds and photographs", "70 sounds without compression and 36 photographs (JPEG)"),
-    "bigfolder": ("A large project in Rust", "with everything that the compiler has left there. 7-Zip Ultra had 12 threads, as it takes more memory than the PC has with 24"),
+    "media": ("Sounds and photographs", "70 uncompressed sounds and 36 photos (JPEG)"),
+    "bigfolder": ("A large project in Rust", "with everything the compiler left there. 7-Zip Ultra ran with 12 threads, because with 24 it needs more memory than the PC has"),
     "py.tar": ("Python's source code as one TAR file", "the same files as above"),
     "x64.tar": ("Windows programs as one TAR file", "the same files as above"),
     "media.tar": ("Sounds and photographs as one TAR file", "the same files as above"),
@@ -32,9 +32,9 @@ OWN = {
     "packages2": ("Other packages", "for .NET, Java and Rust; not used for choosing methods"),
     "photos2": ("Other photographs", "JPEG; not used for choosing methods"),
     "everyday-wav": ("Sounds of games and programs", "WAV files; not used for choosing methods"),
-    "bigfolder2": ("Another project in Rust", "not used for choosing methods. 7-Zip Ultra had 12 threads"),
-    "wide": ("173 kinds of files in one folder", "collected after the methods had been released"),
-    "blind": ("166 kinds of files in one folder", "collected after the methods had been released"),
+    "bigfolder2": ("Another project in Rust", "not used for choosing methods. 7-Zip Ultra ran with 12 threads"),
+    "wide": ("173 kinds of files in one folder", "we use these to find out where Furl can get better"),
+    "blind": ("166 kinds of files in one folder", "the same kinds, but other files. Not used for choosing methods"),
 }
 REFERENCE, ZSTD, BALANCED = "7-Zip -mx9", "zstd (default, -3)", "Furl -2 (default)"
 LEVELS = [("Furl -1", "Fast"), (BALANCED, "Balanced"), ("Furl -3", "Maximum"), ("Furl -4", "Ultra")]
@@ -62,6 +62,15 @@ GROUPS = {group: dict(kind.split("=") for kind in kinds.split("; ")) for group, 
     "Databases, science, maps": "sqlite=SQLite, of programs; sqlite-made=SQLite, large tables; parquet=Parquet; hdf5=HDF5; numpy=NumPy; float-fields=Fields of numbers (.fits, .mat); dat-of-any-kind=Files called .dat; bin-of-any-kind=Files called .bin; genomes=Genomes; sequencing=Sequencing; elevation=Elevation; maps-osm=OpenStreetMap; maps-shapes=Maps (shapefiles); neural-onnx=Neural networks (ONNX); neural-others=Neural networks, others; network-captures=Recorded network traffic",
     "Fonts and translations": "ttf=TrueType (.ttf); otf=OpenType (.otf); ttc=Collections (.ttc); woff=For the web (.woff); bitmap-fonts=Bitmap fonts; font-metrics=Font metrics (.afm); dictionaries=Dictionaries for spelling; language-models=Language models of Windows; locale-tables=Language tables (ICU, NLS); translations-mo=Translations (.mo); translations-mui=Translations of Windows (.mui); translations-qm=Translations of Qt (.qm); time-zones=Time zones",
 }.items()}
+# The same for `wide2` and `blind2`, which were collected later. They have their own part of the page, so that the numbers above stay comparable.
+MORE_GROUPS = {group: dict(kind.split("=") for kind in kinds.split("; ")) for group, kinds in {
+    "3D models and CAD": "cad-dxf=AutoCAD drawings (DXF); cad-step=CAD models (STEP); gcode=G-code for 3D printers; gerber=Circuit boards (Gerber); models-3mf=3D printing (3MF); models-glb=glTF, binary (GLB); models-off-ply=PLY, OFF, OBJ; models-stl=STL",
+    "More science and maps": "arrow=Apache Arrow; avro=Apache Avro; fits=Astronomy (FITS); geojson=GeoJSON; gpx-kml=GPS tracks (GPX, KML); grib=Weather (GRIB); matlab=MATLAB; molecules=Molecules (PDB, SDF); netcdf=NetCDF; neural-tflite=TensorFlow Lite; nifti=Brain scans (NIfTI); orc=Apache ORC; point-clouds=Laser scans (LAS); point-clouds-packed=Laser scans, packed (LAZ); r-data=R; sas=SAS; spss=SPSS; stata=Stata",
+    "Databases and system files": "access=Access; crash-dumps=Crash dumps (.dmp); event-logs=Windows event logs; firmware-hex=Firmware (Intel HEX); git-packs=Git packs; minecraft=Minecraft worlds; outlook-pst=Outlook mailboxes (.pst); registry-hives=Windows registry; windows-databases=Windows databases (ESE)",
+    "More programs": "programs-linux-arm64=Whole Linux programs, ARM64; programs-linux-x64=Whole Linux programs, 64 bits; spir-v=Shaders for Vulkan (SPIR-V); swf=Flash (SWF); verilog-vhdl=Verilog, VHDL",
+    "More office files, music, notes": "calendars-contacts=Calendars and contacts; excel-old=Excel up to 2003; music-scores=Music scores (MXL); music-xml-krn=Music as text; notebooks=Jupyter notebooks; opendocument=OpenDocument; outlook-letters=Outlook messages (.msg); powerpoint-old=PowerPoint up to 2003; subtitles=Subtitles; visio-publisher=Visio, Publisher",
+    "More pictures": "avif=AVIF; dicom=Medical pictures (DICOM); heic=HEIC; jpeg-xl=JPEG XL; ktx2=Textures (KTX2); psd=Photoshop",
+}.items()}
 
 
 def mean(proportions):
@@ -77,11 +86,11 @@ def tool(results, name, of):
 
 
 def signed(v):
-    return "same" if abs(v) < .0005 else f"{v:+.1%}".replace("%", " %").replace("-", "\u2212")
+    return "same" if abs(v) < .0005 else f"{v:+.1%}".replace("-", "\u2212")
 
 
 def than(v):
-    return f"{abs(v):.0%} {'smaller' if v < 0 else 'larger'}".replace("%", " %")
+    return f"{abs(v):.0%} {'smaller' if v < 0 else 'larger'}"
 
 
 def seconds(v):
@@ -93,6 +102,7 @@ class Numbers:
 
     def __init__(self, load):
         self.own, self.kinds, self.threads = load("benchmarks.json")["inputs"], load("benchmarks-kinds.json"), load("benchmarks-threads.json")
+        self.more = load(MORE) if os.path.exists(os.path.join(DOCS, MORE)) else {}
         with open(os.path.join(ROOT, "bench", "public.json"), encoding="utf-8") as f:
             self.about = json.load(f)
         public = load("benchmarks-public.json")["inputs"]
@@ -119,15 +129,16 @@ class Numbers:
     def sizes(self, results, sets, levels):
         return [self.against(results, sets, name, REFERENCE) - 1 for name, _ in levels]
 
-    def groups(self, levels):
-        """How much smaller or larger than with 7-Zip Ultra each group of kinds gets, in the mean of its folders, the best one first."""
-        if strange := {name.split("/")[1] for name in self.kinds} ^ {kind for kinds in GROUPS.values() for kind in kinds}:
-            sys.exit(f"evidence.py: GROUPS and the measured kinds do not agree: {sorted(strange)}")
-        return sorted(((group, self.of_folders(kinds, levels)) for group, kinds in GROUPS.items()), key=lambda row: row[1][0])
+    def groups(self, levels, more=False):
+        """How much smaller or larger than with 7-Zip Ultra each group of kinds gets, in the mean of its folders, the best one first. `more`: of the kinds that were collected later."""
+        groups = MORE_GROUPS if more else GROUPS
+        if strange := {name.split("/")[1] for name in (self.more if more else self.kinds)} ^ {kind for kinds in groups.values() for kind in kinds}:
+            sys.exit(f"evidence.py: the groups and the measured kinds do not agree: {sorted(strange)}")
+        return sorted(((group, self.of_folders(kinds, levels)) for group, kinds in groups.items()), key=lambda row: row[1][0])
 
     def of_folders(self, kinds, levels):
         """The same for some kinds. There are two folders of most, collected on different days."""
-        return [mean(k[name.split(" (")[0]] / k[REFERENCE] for at, k in self.kinds.items() if at.split("/")[1] in kinds) - 1 for name, _ in levels]
+        return [mean(k[name.split(" (")[0]] / k[REFERENCE] for at, k in {**self.kinds, **self.more}.items() if at.split("/")[1] in kinds) - 1 for name, _ in levels]
 
     def results(self, results, s, programs):
         """A row for each program that a set was measured with, the smallest archive first."""
@@ -153,7 +164,7 @@ def graphs(n):
     """By name: what draws it for a theme. Those with a folder in their name belong to a single set or group and lie next to its table."""
     after = [x for x in LEVELS[1:] if n.has(n.public, x[0])]
     of_kinds = [x for x in LEVELS[1:] if all(x[0].split(" (")[0] in k for k in n.kinds.values())]
-    of_own = [x for x in after if n.has(n.own, x[0], MADE_WITH + CONFIRMED + LATER)]
+    of_own = [x for x in after if n.has(n.own, x[0], MADE_WITH + CONFIRMED)]
     count, title = len({name.split("/")[1] for name in n.kinds}), "Smaller or larger than 7-Zip Ultra?"
     called = lambda levels: [c for _, c in levels]
     collections = sorted(((PUBLIC_NAMES[s], n.sizes(n.public, [s], after)) for s in n.public), key=lambda row: row[1][0])
@@ -161,7 +172,7 @@ def graphs(n):
     ways = {**{f"{k} thread" + "s" * (k != "1"): x for k, x in n.threads.items()}, f"All {n.cores * 2}": n.public}
     with_threads = lambda what: [(c, c.startswith("Furl"), [mean(tool(x, s, name)[what][0] / x[s]["bytes"] for s in few) * 1e8 for x in ways.values()]) for name, c in ((BALANCED, "Furl Balanced"), (ZSTD, "zstd"), (REFERENCE, "7-Zip Ultra"))]
     memory = [(c, c.startswith("Furl"), [mean(tool(n.public, s, name)["memory"][i] for s in n.public) for i in (0, 1)]) for name, c in MAIN if n.has(n.public, name)]
-    fit = [(what, n.sizes(results, sets, of_own)) for what, results, sets in ((f"{len(MADE_WITH)} sets that it was made with", n.own, MADE_WITH), (f"{len(CONFIRMED + LATER)} other sets of ours", n.own, CONFIRMED + LATER), (f"{len(n.public)} public collections", n.public, n.public))]
+    fit = [(what, n.sizes(results, sets, of_own)) for what, results, sets in ((f"{len(MADE_WITH)} sets used to improve Furl", n.own, MADE_WITH), (f"{len(CONFIRMED)} other sets of our own", n.own, CONFIRMED), (f"{len(n.public)} public datasets", n.public, n.public))]
     three = [("Size", "MB"), ("Time to pack", "s"), ("Time to unpack", "s")]
     # what else it takes, for a gigabyte of each set
     more = [(c, c.startswith("Furl"), [mean(t["cpu"] / x["bytes"] for t, x in all_) * 1e9, *(mean(t["memory"][i] for t, _ in all_) for i in (0, 1))])
@@ -180,7 +191,7 @@ def graphs(n):
     single = {f"own/{slug(s)}": partial(chart.beside, title=OWN[s][0], below=f"{large(n.own[s]['bytes'])}, smallest archive first", heads=three, rows=n.results(n.own, s, OWN_PROGRAMS)) for s in OWN if s in n.own}
     single |= {f"public/{slug(s)}": partial(chart.beside, title=PUBLIC_NAMES[s], below=f"{large(x['bytes'])}, smallest archive first", heads=three, rows=n.results(n.public, s, ALL_PROGRAMS)) for s, x in n.public.items()}
     single |= {f"kinds/{slug(group)}": partial(chart.both_sides, title=group, below=f"Size against 7-Zip Ultra, {len(kinds)} kinds of files", series=called(of_kinds), left=212,
-                                               rows=sorted(((what, n.of_folders([kind], of_kinds)) for kind, what in kinds.items()), key=lambda row: row[1][0])) for group, kinds in GROUPS.items()}
+                                               rows=sorted(((what, n.of_folders([kind], of_kinds)) for kind, what in kinds.items()), key=lambda row: row[1][0])) for group, kinds in {**GROUPS, **(MORE_GROUPS if n.more else {})}.items()}
     return {
         **single,
         "own": lambda t: chart.both_sides(t, title, f"Our own {len(own)} sets", own, called(of_own), left=236),
@@ -189,16 +200,16 @@ def graphs(n):
         "cores-pack": lambda t: chart.both_sides(t, "Packing on 8, 12 and 16 cores", "Time of Balanced against zstd", of_cores(0), ["8 cores", "12 cores", "16 cores"], heads=("Furl is quicker", "zstd is quicker")),
         "cores-unpack": lambda t: chart.both_sides(t, "Unpacking on 8, 12 and 16 cores", "Time of Balanced against zstd", of_cores(1), ["8 cores", "12 cores", "16 cores"], heads=("Furl is quicker", "zstd is quicker")),
         "formats": lambda t: chart.beside(t, "ZIP, 7z and TAR made by Furl", "The 212 MB of Silesia, version 1.5", [("Size", "MB"), ("Time to pack", "s"), ("Time to test", "s")], formats),
-        "programs-more": lambda t: chart.beside(t, "Processor time and memory", f"For 1 GB, average of {len(n.public)} public collections", [("Processor time to pack", "s"), ("Memory to pack", "MB"), ("Memory to unpack", "MB")], more),
-        "overview": lambda t: chart.beside(t, "What becomes of 1 GB", f"Average of {len(n.public)} public collections that Furl was not made with", three, n.programs(MAIN)),
+        "programs-more": lambda t: chart.beside(t, "Processor time and memory", f"For 1 GB, average of {len(n.public)} public datasets", [("Processor time to pack", "s"), ("Memory to pack", "MB"), ("Memory to unpack", "MB")], more),
+        "overview": lambda t: chart.beside(t, "Archive size and time per 1 GB", f"Average of {len(n.public)} public datasets that Furl was not made with", three, n.programs(MAIN)),
         "kinds": lambda t: chart.both_sides(t, title, f"Furl at Balanced, {count} kinds of files", n.groups([LEVELS[1]]), ["Balanced"]),
         "kinds-levels": lambda t: chart.both_sides(t, title, f"{count} kinds of files, in {len(n.kinds)} folders", n.groups(of_kinds), called(of_kinds)),
-        "public": lambda t: chart.both_sides(t, title, f"{len(n.public)} public collections", collections, called(after)),
-        "programs": lambda t: chart.beside(t, "All programs", f"What becomes of 1 GB, average of {len(n.public)} public collections, smallest archive first", three, sorted(n.programs(ALL_PROGRAMS), key=lambda row: row[2][0])),
-        "memory": lambda t: chart.beside(t, "How much memory it takes", f"Average of {len(n.public)} public collections", [("To pack", "MB"), ("To unpack", "MB")], memory),
-        "threads-pack": lambda t: chart.beside(t, "Packing with few threads", f"Seconds for 100 MB, average of {len(few)} public collections", [(w, "s") for w in ways], with_threads("pack")),
-        "threads-unpack": lambda t: chart.beside(t, "Unpacking with few threads", f"Seconds for 100 MB, average of {len(few)} public collections", [(w, "s") for w in ways], with_threads("unpack")),
-        "fit": lambda t: chart.both_sides(t, "Data that Furl was made with, and other data", "Size against 7-Zip Ultra", fit, called(of_own)),
+        "public": lambda t: chart.both_sides(t, title, f"{len(n.public)} public datasets", collections, called(after)),
+        "programs": lambda t: chart.beside(t, "All programs", f"Archive size and time per 1 GB, average of {len(n.public)} public datasets, smallest archive first", three, sorted(n.programs(ALL_PROGRAMS), key=lambda row: row[2][0])),
+        "memory": lambda t: chart.beside(t, "Memory usage", f"Average of {len(n.public)} public datasets", [("To pack", "MB"), ("To unpack", "MB")], memory),
+        "threads-pack": lambda t: chart.beside(t, "Compression with fewer threads", f"Seconds for 100 MB, average of {len(few)} public datasets", [(w, "s") for w in ways], with_threads("pack")),
+        "threads-unpack": lambda t: chart.beside(t, "Extraction with fewer threads", f"Seconds for 100 MB, average of {len(few)} public datasets", [(w, "s") for w in ways], with_threads("unpack")),
+        "fit": lambda t: chart.both_sides(t, "Data used during development, and other data", "Size against 7-Zip Ultra", fit, called(of_own)),
     }
 
 
@@ -216,35 +227,57 @@ def in_words(n):
     size = lambda name, other: n.against(n.public, n.public, name, other) - 1
     quick = lambda name, what: f"{1 / n.against(n.public, n.public, name, REFERENCE, what):.0f}"
     both = all(n.against(n.public, n.public, "Furl -1", ZSTD, what) < 1 for what in (pack, unpack))
-    lines = [f"- **Balanced**, the default: {than(size(BALANCED, REFERENCE))} than 7-Zip at its strongest, packed {quick(BALANCED, pack)} times as quickly and unpacked {quick(BALANCED, unpack)} times as quickly.",
-             f"- **Maximum:** {than(size('Furl -3', REFERENCE))} than 7-Zip at its strongest, packed {quick('Furl -3', pack)} times as quickly.",
-             f"- **Fast:** {than(size('Furl -1', ZSTD))} than zstd" + (", and quicker both ways." if both else ".")]
+    lines = [f"In our tests across {len(n.public)} public datasets, **Balanced**, the default setting, produced archives {than(size(BALANCED, REFERENCE))} than 7-Zip Ultra on average. Furl compressed the files {quick(BALANCED, pack)}x as fast and extracted them {quick(BALANCED, unpack)}x as fast.\n",
+             "- **Fast** " + ("compressed and extracted files faster than zstd and " if both else "") + f"produced archives {than(size('Furl -1', ZSTD))} than zstd.",
+             f"- **Maximum** produced archives {than(size('Furl -3', REFERENCE))} than 7-Zip Ultra and compressed files {quick('Furl -3', pack)}x as fast."]
     if n.has(n.public, "Furl -4"):
-        lines.append(f"- **Ultra,** if you switch it on: {than(size('Furl -4', REFERENCE))} than 7-Zip at its strongest. It takes longer, to unpack as well.")
+        lines.append(f"- **Ultra** produced the smallest archives, {than(size('Furl -4', REFERENCE))} than 7-Zip Ultra. Compression and extraction both took longer than with Maximum. Ultra is experimental and off by default.")
     return "\n".join(lines)
 
 
+def used_for(n):
+    """How Balanced does with the folders by kind that we look at to make Furl better, and with those that are only measured afterwards."""
+    return [f"{abs(mean(k['Furl -2'] / k[REFERENCE] for at, k in n.kinds.items() if at.startswith(side)) - 1):.1%}" for side in ("wide/", "blind/")]
+
+
 def in_the_explanation(n):
-    """The passages with numbers in docs/HOW-IT-WORKS.md."""
+    """The passages with numbers that stand between other text: in README.md, docs/GUIDE.md, docs/HOW-IT-WORKS.md and docs/BENCHMARKS.md."""
     own, mb = n.own, lambda b: f"{b / 1e6:,.0f} MB" if b >= 1e8 else f"{b / 1e6:.1f} MB"
     took = lambda s: f"{s:.{2 if s < 9.995 else 1 if s < 99.95 else 0}f} s"
     result = lambda name, of: f"{mb(tool(own, name, of)['size'])} in {took(tool(own, name, of)['pack'][0])}"
-    than = lambda v, more, less: f"{abs(v):.0%}".replace("%", " %") + " " + (more if v > 0 else less)
+    than = lambda v, more, less: f"{abs(v):.0%}" + " " + (more if v > 0 else less)
     levels = [x for x in LEVELS if tool(own, "py", x[0]) and tool(own, "bigfolder", x[0])]
     rows = ["| | " + " | ".join(f"{called} (`{of[5:7]}`)" for of, called in levels) + " | zstd | 7-Zip Ultra |", "|---|" + "---:|" * (len(levels) + 2)]
     for name, called in (("py", "101 MB of source code"), ("bigfolder", "A folder of 5.9 GB")):
         rows.append(f"| {called} | " + " | ".join(result(name, of) for of in [x[0] for x in levels] + [ZSTD, REFERENCE]) + " |")
     program = next(iter(own.values()))["furl"].replace("furl", "Furl")
-    rows += ["", f"Measured with {program} on a PC with 12 cores. zstd is made for speed and runs at its default here, 7-Zip Ultra is 7-Zip at its strongest (`-mx9`). [BENCHMARKS.md](BENCHMARKS.md) has all numbers."]
-    packed = f"Of {own['packages']['bytes'] / 1e6:.0f} MB of software packages Balanced makes {result('packages', BALANCED)}, Maximum {result('packages', 'Furl -3')}, and 7-Zip at its strongest {result('packages', REFERENCE)}."
-    others = [x for x in CONFIRMED + LATER if x in own]
+    rows += ["", f"Measured with {program} on a PC with {n.cores} cores. zstd runs at its default, which is made for speed. 7-Zip Ultra is the strongest setting of 7-Zip (`-mx9`). [BENCHMARKS.md](BENCHMARKS.md) has all the numbers."]
+    packed = f"For example, Balanced packs {own['packages']['bytes'] / 1e6:.0f} MB of software packages into {result('packages', BALANCED)}, and Maximum into {result('packages', 'Furl -3')}. 7-Zip Ultra gets to {result('packages', REFERENCE)}."
+    others = [x for x in CONFIRMED if x in own]
     size = n.against(own, others, BALANCED, REFERENCE) - 1
     times = sorted(tool(own, x, BALANCED)["pack"][0] / tool(own, x, ZSTD)["pack"][0] - 1 for x in own)
-    catch = f"In the [benchmarks](BENCHMARKS.md) Balanced makes archives that are {than(size, 'larger', 'smaller')} than those of 7-Zip at its strongest, on average for data that its methods were not chosen with. Packing takes from {than(times[0], 'more', 'less')} to {than(times[-1], 'more', 'less')} time than with zstd at its default. Four things make that possible:"
+    catch = f"In our [benchmarks](BENCHMARKS.md), Balanced makes archives {than(size, 'larger', 'smaller')} than 7-Zip Ultra on average, for data that we didn't use to choose its methods. Packing takes between {than(times[0], 'more', 'less')} and {than(times[-1], 'more', 'less')} time than with zstd at its default. Four things make that possible:"
     tar = [tool(own, "py.tar", BALANCED)[k] if k == "size" else tool(own, "py.tar", BALANCED)[k][0] for k in ("size", "pack")]
     size, time = tar[0] / tool(own, "py.tar", REFERENCE)["size"] - 1, tar[1] / tool(own, "py.tar", ZSTD)["pack"][0] - 1
-    weak = f"- **Source code in one `tar` file:** Balanced makes it {than(size, 'larger', 'smaller')} than 7-Zip at its strongest, and takes {than(time, 'longer', 'less time')} than zstd."
-    return {"how-levels": "\n".join(rows), "how-packed": packed, "how-catch": catch, "how-tar": weak}
+    weak = f"- **Source code in one `tar` file:** Balanced makes it {than(size, 'larger', 'smaller')} than 7-Zip Ultra, and takes {than(time, 'longer', 'less time')} than zstd."
+    # memory: of the large folder with all threads, and of a folder with programs with fewer
+    gb = lambda name, at: f"{tool(own, 'bigfolder', name)['memory'][at] / 1000:.1f} GB"
+    programs, fewer = "vlc-3.0.21", [n.public, n.threads["4"], n.threads["1"]]
+    less = lambda name: [f"{tool(x, programs, name)['memory'][0]} MB" for x in fewer]
+    of, balanced, fast = f"{n.public[programs]['bytes'] / 1e6:.0f} MB of programs", less(BALANCED), less("Furl -1")
+    memory = (f"- **Memory.** For a 5.9 GB folder, Balanced needed {gb(BALANCED, 0)} to pack and {gb(BALANCED, 1)} to extract, Maximum {gb('Furl -3', 0)} and {gb('Furl -3', 1)}. zstd needed about {gb(ZSTD, 0)}. "
+              "Part of what Maximum uses for large folders only saves time: up to half a gigabyte for the search for repeats that are far apart. On a PC with 8 GB, or if other programs need the memory, Furl makes do with less and goes through the data several times instead. The archive is the same. "
+              f"Fewer threads need less memory, too. To pack {of}, Balanced needed {balanced[0]} with {n.cores * 2} threads, {balanced[1]} with four (`-t 4`, or **CPU threads** in the settings) and {balanced[2]} with one. Fast needed {fast[0]}, {fast[1]} and {fast[2]}. "
+              "If there isn't enough memory, Furl tells you and leaves nothing half done.")
+    most = [f"{gb(x, 0)} at {called}" for x, called in levels]
+    limit = (f"- **Memory.** In a test with a 5.9 GB folder and {n.cores * 2} threads, Furl used {', '.join(most[:-1])} and {most[-1]}. Extraction used up to {max(gb(x, 1) for x, _ in levels)}. "
+             f"Fewer threads need less memory: compressing {of} at Balanced took {balanced[1]} with four threads (`-t 4`) instead of {balanced[0]}.")
+    few = n.threads["4"]
+    ahead = 1 / mean(tool(few, x, ZSTD)["pack"][0] / tool(few, x, BALANCED)["pack"][0] for x in few)
+    cores = f"Furl is made for PCs with many CPU cores. The fewer you have, the further zstd is ahead. With four threads, zstd compressed files {ahead:.1f}x as fast as Balanced in our tests, though into larger archives."
+    seen, unseen = used_for(n)
+    kinds = f"There are two folders of most file types, with different files. We use the first ones to find out where Furl can get better. The second ones are only measured once a change is finished, and Furl does just as well with them: at Balanced, they get {unseen} smaller on average than with 7-Zip Ultra, and the first ones {seen}. [All file types](BENCHMARKS-KINDS.md)"
+    return {"how-levels": "\n".join(rows), "how-packed": packed, "how-catch": catch, "how-tar": weak, "how-memory": memory, "memory-used": limit, "few-cores": cores, "kinds-used": kinds}
 
 
 def table(r):
@@ -253,7 +286,7 @@ def table(r):
     for name, t in r["tools"].items():
         name = "**Furl -2** (default)" if name.startswith("Furl -2") else name
         p, u, m = t["pack"], t["unpack"], t["memory"]
-        lines.append(f"| {name} | {t['size']:,} | {100 * t['size'] / raw:.2f} % | {p[0]:.3f} / {p[1]:.3f} s | {raw / p[0] / 1e6:,.0f} | {u[0]:.3f} / {u[1]:.3f} s | {raw / u[0] / 1e6:,.0f} | {m[0]:,} / {m[1]:,} MB |")
+        lines.append(f"| {name} | {t['size']:,} | {100 * t['size'] / raw:.2f}% | {p[0]:.3f} / {p[1]:.3f} s | {raw / p[0] / 1e6:,.0f} | {u[0]:.3f} / {u[1]:.3f} s | {raw / u[0] / 1e6:,.0f} | {m[0]:,} / {m[1]:,} MB |")
     return "\n".join(lines)
 
 
@@ -305,15 +338,15 @@ def public_page(n, pictures):
     each = "\n\n".join(folded(f"<b>{PUBLIC_NAMES[s]}</b>, {large(results[s]['bytes'])} ({s})", pictures[f"public/{slug(s)}"], shown=s == sets[0]) for s in sets)
     data = ["| | What | Files | Bytes | From | Terms |", "|---|---|---:|---:|---|---|"]
     data += [f"| {s} | {n.about[s]['what']} | {n.about[s]['files']:,} | {n.about[s]['bytes']:,} | [{n.about[s]['by']}]({n.about[s]['page']}) | {n.about[s]['terms']} |" for s in results]
-    return f"""# Benchmarks with data that everybody can fetch
+    return f"""# Benchmarks with public datasets
 
-{len(results)} public collections, {sum(x['bytes'] for x in results.values()) / 1e9:.1f} GB in {sum(x['files'] for x in results.values()):,} files. Others have chosen what is in them, not we.
+{len(results)} public datasets, {sum(x['bytes'] for x in results.values()) / 1e9:.1f} GB in {sum(x['files'] for x in results.values()):,} files. Anyone can download them, and others chose what is in them.
 
 {pictures['public']}
 
 {pictures['programs']}
 
-**How they were chosen.** To cover what people keep: text, source code, documents, programs, pictures, sound, tables, logs, models, many small files. The list was written down before anything of it had been measured, three days after the methods of Furl 1.5.6 had been released, and nothing was taken out afterwards.
+**How we chose them.** They should cover what people keep: text, source code, documents, programs, pictures, sound, tables, logs, models and many small files. We wrote the list before measuring any of it, three days after releasing the methods of Furl 1.5.6, and took nothing out afterwards.
 
 ## Do it yourself
 
@@ -324,32 +357,32 @@ python bench/public.py programs programs
 python bench/public.py measure data -- --programs programs --furl furl.exe
 ```
 
-That fetches 1.2 GB, checks every file, measures, compares everything that was unpacked with the original, and puts your sizes beside these. Sizes are the same on every PC. All of it takes hours, because of the slow programs; `python bench/public.py measure data enwik8 kodak -- ...` only takes two sets.
+This downloads 1.2 GB, checks every file, runs the benchmarks, compares everything it extracts with the original, and shows your sizes next to ours. Sizes are the same on every PC. The whole run takes hours, because some of the programs are slow. `python bench/public.py measure data enwik8 kodak -- ...` only measures two datasets.
 
 ## All numbers
 
 {n.furl}, 7-Zip 26.06, {versions}, on a PC with {n.cores} cores.
 
-What becomes of each collection:
+Each dataset on its own:
 
 {each}
 
-What else it takes:
+CPU time and memory:
 
 {pictures['programs-more']}
 
-All cores together: four cores for a second count as four. That is closer to what it costs in energy than the time on the clock.
+CPU time adds up all cores: four cores for one second count as four seconds. That says more about the energy used than the time on the clock.
 
 {folded("<b>Tables</b> of size, time, processor time and memory", tables)}
 
-{folded("<b>The data:</b> what it is, where it comes from, on what terms", "Nothing of it comes with Furl. Six small files of VLC also lie in the folders with [single kinds of files](BENCHMARKS-KINDS.md)." + chr(10), chr(10).join(data))}
+{folded("<b>The data:</b> what it is, where it comes from and its license", "None of it comes with Furl. Six small files from VLC are also in the folders of the [benchmarks by file type](BENCHMARKS-KINDS.md)." + chr(10), chr(10).join(data))}
 
-ZPAQ, by far the slowest, was only measured with the sets below 110 MB. zstd, LZ4, xz and Brotli only know single files and got folders by way of the `tar.exe` of Windows. BZip2 and PPMd are the methods of 7-Zip. Programs without another word ran with their default settings.
+ZPAQ is by far the slowest, so we only measured it with datasets below 110 MB. zstd, LZ4, xz and Brotli only handle single files, so folders went through the `tar.exe` that comes with Windows. BZip2 and PPMd are methods of 7-Zip. Unless noted otherwise, programs ran with their default settings.
 """
 
 
 def kinds_page(n, pictures):
-    raw, files = sum(k["bytes"] for k in n.kinds.values()), sum(k["files"] for k in n.kinds.values())
+    total = lambda what, of=n.kinds: sum(k[what] for k in of.values())
     levels = [x for x in LEVELS if all(x[0].split(" (")[0] in k for k in n.kinds.values())]
     head = ["| Kind | Folder | Files | Bytes | 7-Zip Ultra | zstd | " + " | ".join(called for _, called in levels) + " |", "|---|---|" + "---:|" * (4 + len(levels))]
     share = lambda v: signed(v - 1)
@@ -358,30 +391,41 @@ def kinds_page(n, pictures):
         cells = [share(k[t.split(" (")[0]] / k[REFERENCE]) for t in ("zstd", *(x for x, _ in levels))]
         return f"| {what} | {at.split('/')[1]}{' (2)' if at.startswith('blind') else ''} | {k['files']:,} | {k['bytes']:,} | {k[REFERENCE]:,} | " + " | ".join(cells) + " |"
 
-    each = []
-    for group, (size,) in n.groups([LEVELS[1]]):
-        kinds = sorted(GROUPS[group], key=lambda kind: n.of_folders([kind], [LEVELS[1]]))
-        lines = [folder(GROUPS[group][kind], at, k) for kind in kinds for at, k in n.kinds.items() if at.split("/")[1] == kind]
-        each.append(folded(f"<b>{group}</b>, {len(kinds)} kinds: {than(size)} than 7-Zip Ultra at Balanced", pictures[f"kinds/{slug(group)}"] + "\n", *head, *lines, shown=not each))
-    each = "\n\n".join(each)
-    better = lambda name: sum(k[name] < k[REFERENCE] * .9995 for k in n.kinds.values())
-    return f"""# Benchmarks with single kinds of files
+    def of_all(measured, names, more):
+        each = []
+        for group, (size,) in n.groups([LEVELS[1]], more):
+            kinds = sorted(names[group], key=lambda kind: n.of_folders([kind], [LEVELS[1]]))
+            lines = [folder(names[group][kind], at, k) for kind in kinds for at, k in measured.items() if at.split("/")[1] == kind]
+            each.append(folded(f"<b>{group}</b>, {len(kinds)} kinds: {than(size)} than 7-Zip Ultra at Balanced", pictures[f"kinds/{slug(group)}"] + "\n", *head, *lines, shown=not each and not more))
+        return "\n\n".join(each)
+    better = lambda name, of=n.kinds: sum(k[name] < k[REFERENCE] * .9995 for k in of.values())
+    more = "" if not n.more else f"""
+## {len({at.split('/')[1] for at in n.more})} more kinds
 
-{len(n.kinds)} folders, each with one kind of files and nothing else.
+{len(n.more)} folders with {total('bytes', n.more) / 1e6:,.0f} MB in {total('files', n.more):,} files, collected on 29 December 2026 from the test data of other open-source projects. They are kept apart from the ones above, so that those stay comparable from version to version.
+
+Balanced makes {better('Furl -2', n.more)} of them smaller than 7-Zip Ultra, Maximum {better('Furl -3', n.more)}.
+
+{of_all(n.more, MORE_GROUPS, True)}
+"""
+    return f"""# Benchmarks by file type
+
+{len(n.kinds)} folders, each with a single type of file.
 
 {pictures['kinds-levels']}
 
-Balanced makes {better('Furl -2')} of them smaller than 7-Zip Ultra, Maximum {better('Furl -3')}. What we do about the others stands on the [dream sheet](DREAM-SHEET.md).
+Balanced makes {better('Furl -2')} of them smaller than 7-Zip Ultra does, and Maximum {better('Furl -3')}. The [dream sheet](DREAM-SHEET.md) lists what we want to do about the others.
 
-**Nobody could have made Furl for these files.** They were collected on 27 and 28 December 2026, from installed programs, development kits and public files, after the methods of Furl 1.5 had been released. Most folders have a megabyte or two; in a large folder more repeats, and that is where Furl gains most.
-The files belong to others, so they cannot be published. For numbers that you can check there are the [public collections](BENCHMARKS-PUBLIC.md).
+**Did we tune Furl for these files?** For half of them. There are two folders of most file types, with files from different programs. We use the first ones to find out where Furl can get better. The second ones are only measured once a change is finished. The result is the same: at Balanced, the first ones get {used_for(n)[0]} smaller on average than with 7-Zip Ultra, and the second ones {used_for(n)[1]}.
 
-## Every kind
+We collected the files on 27 and 28 December 2026 from installed programs, development kits and public files. Most folders have a megabyte or two. Larger folders repeat more, and that's where Furl gains the most. The files belong to others, so we can't publish them. The [public datasets](BENCHMARKS-PUBLIC.md) have numbers you can check yourself.
 
-{raw / 1e6:,.0f} MB in {files:,} files. Sizes against 7-Zip Ultra, below zero is smaller. There are two folders of most kinds, collected on different days; a graph shows their mean, and the table below it each of them.
+## All file types
 
-{each}
-"""
+{total('bytes') / 1e6:,.0f} MB in {total('files'):,} files. Sizes are compared with 7-Zip Ultra: below zero means smaller. The graphs show the average of both folders. The tables list each of them, and (2) marks the second one.
+
+{of_all(n.kinds, GROUPS, False)}
+{more}"""
 
 
 def everything():
@@ -396,7 +440,7 @@ def everything():
     made[os.path.join(DOCS, "BENCHMARKS-KINDS.md")] = kinds_page(n, pictures[""])
     made[os.path.join(DOCS, "BENCHMARKS-PUBLIC.md")] = public_page(n, pictures[""])
     written = {"levels": in_words(n), "own-tables": own_tables(n, pictures[""]), "threads": few_threads(n.threads), "measured-with": f"Our own sets, with {next(iter(n.own.values()))['furl'].replace('furl', 'Furl')}, 7-Zip 26.06 and zstd 1.5.7.", **behind.tables(load), **in_the_explanation(n)}
-    for path, folder in ((os.path.join(ROOT, "README.md"), "docs/"), (os.path.join(DOCS, "BENCHMARKS.md"), ""), (os.path.join(DOCS, "DREAM-SHEET.md"), ""), (os.path.join(DOCS, "HOW-IT-WORKS.md"), "")):
+    for path, folder in ((os.path.join(ROOT, "README.md"), "docs/"), (os.path.join(DOCS, "BENCHMARKS.md"), ""), (os.path.join(DOCS, "DREAM-SHEET.md"), ""), (os.path.join(DOCS, "HOW-IT-WORKS.md"), ""), (os.path.join(DOCS, "GUIDE.md"), "")):
         with open(path, encoding="utf-8") as f:
             page = f.read()
         made[path] = behind.fill(page, {**written, **{f"graph-{name}": x for name, x in pictures[folder].items()}})

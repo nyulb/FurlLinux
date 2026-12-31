@@ -288,7 +288,8 @@ fn run_in(file: &[u8], from: usize, at: usize, most: usize, alphabet: Alphabet) 
             while setting.first == width && file[from..begin].ends_with(between) {
                 let before = begin - between.len();
                 let start = start_of(before, width + 2);
-                let line = before - start;
+                // nothing if that is the end of a line as programs write it: no letter in there counts
+                let line = before.saturating_sub(start);
                 if line < LEAST_FIRST || line > width {
                     break;
                 }
@@ -578,7 +579,9 @@ fn play_with(
     }
     let setting = Setting { alphabet, is_filled, width, first, between };
 
-    let mut inner = heap::filled(Inner::default(), r.number_up_to(r.left() as u64 / 6) as usize);
+    // Each of them takes 80 bytes of memory. Nobody opens a stream of less than 96 packed bytes, and long ones are cut into parts of about a megabyte of content, so four times as many as there can be are enough.
+    let most_streams = 64 + to.len() as u64 / 32;
+    let mut inner = heap::filled(Inner::default(), r.number_up_to(most_streams.min(r.left() as u64 / 6)) as usize);
     let most = to.len() as u64;
     inner.iter_mut().for_each(|x| x.at = r.number_up_to(most) as usize);
     inner.iter_mut().for_each(|x| x.size = r.number_up_to(most) as usize);
@@ -587,9 +590,9 @@ fn play_with(
     let sizes: Vec<u64> = heap::gather(inner.iter().map(|_| r.number_up_to(notes.len() as u64)));
     let counts: Vec<u64> = heap::gather(inner.iter().map(|_| r.number_up_to(notes.len() as u64)));
     for (x, n) in inner.iter_mut().zip(counts) {
-        check(n <= r.left() as u64)?;
+        // none of them is empty, nor is the last one, which is not listed
+        check(n <= r.left() as u64 && n < x.size.max(1) as u64)?;
         x.slices = heap::gather((0..n).map(|_| r.number_up_to(most) as u32));
-        // so that none of them is empty
         check(x.slices.iter().all(|s| *s != 0))?;
         check(x.slices.iter().map(|s| u64::from(*s)).sum::<u64>() < x.size.max(1) as u64)?;
     }

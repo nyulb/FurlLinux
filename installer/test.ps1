@@ -250,6 +250,25 @@ $tests = [ordered]@{
         Uninstall $new
         Test-Gone $new
     }
+    'could never run'   = {
+        # As up to 1.6.1 on Windows 10 before version 2004: all that the old copy does is to say that the processor is not good enough. These programs do that because they ask for one thing more than AVX2,
+        # which no processor has ever had.
+        Set-Path $new 'C:\Tools'
+        Install '/TASKS=""'
+        foreach ($program in 'furl.exe', 'FurlApp.exe') {
+            $bytes = [IO.File]::ReadAllBytes("$($new.App)\$program")
+            $looks = "$([char]0xF7)$([char]0xC3)$([char]0x28)$([char]1)$([char]0)$([char]0)" # test ebx, BMI1 | AVX2 | BMI2
+            $bytes[[Text.Encoding]::Latin1.GetString($bytes).IndexOf($looks, [StringComparison]::Ordinal) + 4] = 0x40
+            [IO.File]::WriteAllBytes("$($new.App)\$program", $bytes)
+        }
+        & "$($new.App)\furl.exe" --version 2>$null
+        Check 'it does not run any more' ($LASTEXITCODE -eq 2) $LASTEXITCODE
+        Install
+        Check 'the next version is as good as a new installation' ((Read-State) -eq 14 -and (Read-Path $new) -eq "C:\Tools;$($new.App)") "$(Read-State), $(Read-Path $new)"
+        Check 'and runs' ((& "$($new.App)\furl.exe" --version) -like 'furl *')
+        Uninstall $new
+        Test-Gone $new
+    }
     'move from AppData' = {
         Set-Path $new 'C:\Tools'
         Set-Path $old 'C:\Mine'

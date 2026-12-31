@@ -1,6 +1,5 @@
 //! Furl's own archives: listing and decoding.
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::collections::HashSet;
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -12,12 +11,13 @@ use super::index::{Group, Item, LANES, LiveMap, Repeat, group_at};
 use super::io;
 use super::progress::Status;
 use super::salvage;
+use super::same::Content;
 use crate::base::agenda::Agenda;
 use crate::base::aside::Aside;
 use crate::base::hash::{HASH_LEAF, hash_combine, hash_leaf};
-use crate::base::heap::{self, Roomy, RoomyTable};
+use crate::base::heap::{self, Roomy};
 use crate::base::memory;
-use crate::base::pool::{Pool, Priority, attempt, lock};
+use crate::base::pool::{Pool, Priority, attempt, for_many, list_of, lock};
 use crate::base::{Apart, Buffer, Fault, Handed, Res, Sent, trace};
 use crate::card::Help;
 use crate::*;
@@ -60,13 +60,6 @@ pub fn open(
         info.format = Format::SelfExtracting;
         info.format_name = "Furl, self-extracting".into();
     }
-    let mut starts = HashSet::new();
-    let mut is_new = |start: u64| {
-        starts.make_room();
-        starts.insert(start)
-    };
-    let twice = items.iter().filter(|f| f.size != 0 && !is_new(f.start)).map(|f| f.size).sum::<u64>();
-    info.bytes_deduplicated = twice;
     let names: [&str; LANES] = ["Stored", "Text", "Tables", "Programs", "Pictures and sound"];
     let mut shares = names.map(|name| MethodShare { name: name.into(), bytes_in: 0, bytes_packed: 0 });
     for g in &c.index.groups {
@@ -82,13 +75,14 @@ pub fn open(
         }
     }
     info.methods = shares.into_iter().filter(|s| s.bytes_in != 0).collect();
-    let mut list = Listing::new(path.to_path_buf(), items, info);
-    share_out(&mut list, &c.index.groups);
+    let pool = for_many(items.len());
+    let mut list = Listing::with(pool.as_ref(), path.to_path_buf(), items, info)?;
+    share_out(&mut list, &c.index.groups, pool.as_ref())?;
     Ok(Contents { list, kind: Own { c, whole: version.is_none() } })
 }
 
 /// The share of every file in the packed size: by the compression of the data it lies in.
-fn share_out(list: &mut Listing, groups: &[Group]) {
+fn share_out(list: &mut Listing, groups: &[Group], pool: Option<&Pool>) -> Res {
     struct Span {
         begin: u64,
         end: u64,
@@ -142,12 +136,12 @@ fn share_out(list: &mut Listing, groups: &[Group]) {
         0 => 0.0,
         i => before[i - 1] + spans[i - 1].ratio * (at.min(spans[i - 1].end) - spans[i - 1].begin) as f64,
     };
-    for (e, &i) in list.entries.iter_mut().zip(&list.order) {
-        let f = &list.items[i as usize];
-        if f.size != 0 {
-            e.packed = (packed_until(f.start + f.size) - packed_until(f.start) + 0.5) as u64;
-        }
-    }
+    let packed = list_of(pool, list.order.len(), |i| {
+        let f = &list.items[list.order[i] as usize];
+        if f.size == 0 { 0 } else { (packed_until(f.start + f.size) - packed_until(f.start) + 0.5) as u64 }
+    })?;
+    list.entries.iter_mut().zip(packed).for_each(|(e, packed)| e.packed = packed);
+    Ok(())
 }
 
 /// The part of an item that lies in one group.
@@ -274,11 +268,14 @@ impl Kept {
         })?;
         Ok(Self { places, data })
     }
-    pub fn copy(&self, at: u64, to: &mut [u8]) -> Res {
-        let i = self.places.partition_point(|x| x.0 <= at).checked_sub(1).ok_or(Fault::Damaged)?;
-        let (begin, place) = self.places[i];
+    /// Bytes of one of the stretches. `at`: among all that groups have.
+    pub fn bytes(&self, at: u64, size: usize) -> Option<&[u8]> {
+        let (begin, place) = self.places[self.places.partition_point(|x| x.0 <= at).checked_sub(1)?];
         let from = place + (at - begin) as usize;
-        to.copy_from_slice(self.data.get(from..from + to.len()).ok_or(Fault::Damaged)?);
+        self.data.get(from..from + size)
+    }
+    pub fn copy(&self, at: u64, to: &mut [u8]) -> Res {
+        to.copy_from_slice(self.bytes(at, to.len()).ok_or(Fault::Damaged)?);
         Ok(())
     }
 }
@@ -347,19 +344,39 @@ impl<'a> Lending<'a> {
     }
 }
 
+/// For tests: a PC whose memory is not good.
+pub struct Faulty {
+    /// So many stretches of groups are still finished before one bit in the next one is another one. Never if it is less than nothing.
+    pub after: AtomicI64,
+    /// Which byte that is: what is left of this number when it is divided by the size of the stretch.
+    pub at: AtomicU64,
+}
+pub static FAULTY: Faulty = Faulty { after: AtomicI64::new(-1), at: AtomicU64::new(0) };
+impl Faulty {
+    fn is_ahead(&self) -> bool {
+        self.after.load(Ordering::Relaxed) >= 0
+    }
+    /// # Safety
+    /// The stretch is there, has at least one byte, and nobody else has it.
+    unsafe fn meets(&self, stretch: *mut u8, size: u64) {
+        if self.after.fetch_sub(1, Ordering::Relaxed) == 0 {
+            *stretch.add((self.at.load(Ordering::Relaxed) % size) as usize) ^= 0x10;
+        }
+    }
+}
+
 /// Restores parts of a group that others copy from, which never takes a third group.
 pub fn restore(c: &Container, g: &Group, which: &Ranges, job: Job, chained: bool) -> Res<Kept> {
+    restore_with(&|b| c.read(g, b), g, which, job, chained)
+}
+fn restore_with(payload: &Payload, g: &Group, which: &Ranges, job: Job, chained: bool) -> Res<Kept> {
     let _span = trace::span("(restore again)");
     let wanted: Vec<Stretch> = heap::gather(which.iter());
     let mut memory = Buffer::<u8>::with_size(g.whole() as usize);
     let raw = Sent(memory.mut_ptr());
     let not_counted = AtomicU64::new(0);
-    let ends = Ends {
-        raw: &|| Ok(raw.get()),
-        payload: &|b| c.read(g, b),
-        ready: &|_, _| Ok(()),
-        earlier: &|_, _| Err(Fault::Damaged),
-    };
+    let earlier = |_: u64, _: &mut [u8]| Err(Fault::Damaged);
+    let ends = Ends { raw: &|| Ok(raw.get()), payload, ready: &|_, _| Ok(()), earlier: &earlier, goes_on: false };
     // to ask for no part of a group means all of it, and that can take others
     if !wanted.is_empty() {
         decode_group(g, &wanted, ends, Job { bytes_done: &not_counted, ..job }, chained, None)?;
@@ -367,8 +384,8 @@ pub fn restore(c: &Container, g: &Group, which: &Ranges, job: Job, chained: bool
     unsafe { Kept::new(g, which, raw.get(), job.pool) }
 }
 
-/// Reads files as if somebody extracted them, and says whether they are what they should be.
-pub fn read_back(c: &Container, files: &[Item], pool: &Pool, stop: &StopToken) -> Res {
+/// Reads files as if somebody extracted them, and says whether they are what they should be. `status` shows how far that is, if somebody wants to know.
+pub fn read_back(c: &Container, files: &[Item], pool: &Pool, stop: &StopToken, status: Option<&Status>) -> Res {
     struct Judge;
     impl Target for Judge {
         unsafe fn write(&self, _: u32, _: u64, _: &[u8]) -> Res {
@@ -379,10 +396,11 @@ pub fn read_back(c: &Container, files: &[Item], pool: &Pool, stop: &StopToken) -
         }
     }
     let _span = trace::span("(read back)");
-    let status = Status::new(Phase::Finishing, stop);
+    let own = Status::new(Phase::Finishing, stop);
+    let status = status.unwrap_or(&own);
     let job = Job { pool, stop, bytes_done: &status.bytes_done };
     let items = heap::gather(0..files.len() as u32);
-    decode_items(c, files, false, Request { items, target: &Judge, job, status: &status, limit: None })
+    decode_items(c, files, false, Request { items, target: &Judge, job, status, limit: None })
 }
 
 impl Kind for Own {
@@ -390,8 +408,17 @@ impl Kind for Own {
     fn sizes_are_certain(&self) -> bool {
         true
     }
+    fn has_hashes(&self) -> bool {
+        true
+    }
+    fn disk_fails(&self) -> bool {
+        self.c.refused.any()
+    }
     fn decode(&self, list: &Listing, request: Request) -> Res {
         decode_items(&self.c, &list.items, list.info.level >= Level::Maximum, request)
+    }
+    fn same(&self, files: Vec<Content>, stop: &StopToken) -> Res<Same> {
+        self.c.versions.map_or_else(|| Ok(Same::default()), |v| (v.same)(&self.c, files, stop))
     }
     fn may_lack(&self) -> Option<Error> {
         let detail = self.c.book.as_ref().filter(|_| self.whole)?.why_lost()?;
@@ -408,7 +435,7 @@ pub fn decode_items(c: &Container, items: &[Item], chained: bool, request: Reque
     if request.target.keeps_a_list() && request.limit.is_none() {
         return salvage::decode(c, items, chained, request);
     }
-    decode_on(c, items, chained, request, Way { at: &AtomicUsize::new(0), groups: None })
+    decode_on(c, items, chained, request, Way { at: &AtomicUsize::new(0), groups: None, careful: false })
 }
 /// What `salvage` has to know, and what it knows.
 pub struct Way<'a> {
@@ -416,7 +443,10 @@ pub struct Way<'a> {
     pub at: &'a AtomicUsize,
     /// Instead of those in the index.
     pub groups: Option<&'a [Group]>,
+    /// What the disk does not read is damage like any other.
+    pub careful: bool,
 }
+type Payload<'a> = dyn Fn(usize) -> Res<Buffer<u8>> + Sync + 'a;
 /// Ends at the first mistake.
 pub fn decode_on(c: &Container, items: &[Item], chained: bool, request: Request, way: Way) -> Res {
     let _span = trace::span("(contents)");
@@ -449,6 +479,7 @@ pub fn decode_on(c: &Container, items: &[Item], chained: bool, request: Request,
         parts
     };
     let groups = way.groups.unwrap_or(&c.index.groups);
+    let load = |g: &Group, b: usize| if way.careful { c.read_what_is_left(g, b, job.stop) } else { c.read(g, b) };
     let bytes: u64 = wanted.iter().map(|&i| size_of(item(i))).sum();
     let help = Help::ask(symbols_for_card(groups).min(bytes));
     let mut lending = Lending::new(groups);
@@ -488,7 +519,8 @@ pub fn decode_on(c: &Container, items: &[Item], chained: bool, request: Request,
             });
             for (from, which) in missing {
                 way.at.store(from, Ordering::Relaxed);
-                lending.kept[from] = Some(restore(c, &groups[from], &which, job, chained)?);
+                let g = &groups[from];
+                lending.kept[from] = Some(restore_with(&|b| load(g, b), g, &which, job, chained)?);
                 again.add(from);
             }
             way.at.store(k, Ordering::Relaxed);
@@ -513,7 +545,7 @@ pub fn decode_on(c: &Container, items: &[Item], chained: bool, request: Request,
         // it is work as well
         status.bytes_opened.fetch_add(g.opened, Ordering::Relaxed);
         let of_group = OfGroup {
-            c,
+            load: &|b| load(g, b),
             g,
             items,
             target,
@@ -524,6 +556,8 @@ pub fn decode_on(c: &Container, items: &[Item], chained: bool, request: Request,
             lending: &lending,
             help: help.as_ref(),
             writers: &writers,
+            // whoever knows of the damage hears of every file that has another checksum
+            goes_on: check && way.groups.is_some(),
         };
         let kept = of_group.decode(chained)?;
         for from in again {
@@ -549,7 +583,7 @@ pub fn decode_on(c: &Container, items: &[Item], chained: bool, request: Request,
         }
         // nobody writes to holes, so a file that lies over one never gets complete
         if s.left.load(Ordering::Relaxed) != 0 {
-            return Err(Error::new(Errc::Corrupt, "A part of the content is missing.", path).into());
+            return Err(Error::new(Errc::Corrupt, "Some file data is missing.", path).into());
         }
     }
     Ok(())
@@ -571,7 +605,7 @@ struct Common<'a> {
     part_size: u64,
 }
 struct OfGroup<'a> {
-    c: &'a Container,
+    load: &'a Payload<'a>,
     g: &'a Group,
     items: &'a [Item],
     target: &'a dyn Target,
@@ -585,6 +619,8 @@ struct OfGroup<'a> {
     help: Option<&'a Help>,
     /// Made when somebody needs them, see `OfGroup::writers()`.
     writers: &'a OnceLock<Option<Pool>>,
+    /// See `Ends`.
+    goes_on: bool,
 }
 /// How much is still to come of every part of the group, and of every leaf of those that have several.
 struct Left {
@@ -702,16 +738,19 @@ impl OfGroup<'_> {
                 let _span = trace::span("finish file");
                 let f = &self.items[p.item as usize];
                 let leaves: Vec<u64> = heap::gather(s.leaves.iter().map(|x| x.load(Ordering::Relaxed)));
-                let good = !check || hash_combine(&leaves, f.size) == f.checksum;
+                let is = if check { hash_combine(&leaves, f.size) } else { f.checksum };
+                let good = is == f.checksum;
                 if one_file && let Some(early) = lock(&early).take() {
                     enough.store(true, Ordering::Relaxed);
                     let _ = early.join();
                 }
-                target.close(p.item, good)?;
-                if !good {
+                if good {
+                    target.close(p.item, true)?;
+                    status.files_done.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    target.close_wrong(p.item, is)?;
                     s.bad.store(true, Ordering::Relaxed);
                 }
-                status.files_done.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             };
             let stays = one_file && self.keep.is_some();
@@ -781,6 +820,9 @@ impl OfGroup<'_> {
                 Ok(())
             };
             let ready = |offset: u64, size: u64| {
+                if FAULTY.is_ahead() && size != 0 {
+                    unsafe { FAULTY.meets(place()?.0.add(offset as usize), size) };
+                }
                 let first = parts.partition_point(|p| p.offset + p.size <= offset);
                 for (i, p) in parts.iter().enumerate().skip(first).take_while(|(_, p)| p.offset < offset + size) {
                     job.check()?; // there can be thousands of small files in it
@@ -794,7 +836,7 @@ impl OfGroup<'_> {
             let payload = |b: usize| {
                 let _span = trace::span("read");
                 status.bytes_packed.fetch_add(g.blocks[b].size.into(), Ordering::Relaxed);
-                self.c.read(g, b)
+                (self.load)(b)
             };
             // what repeats are copied from is needed until all of them have been made, and what is kept until it is
             let mut sources: Vec<usize> = Vec::new();
@@ -814,7 +856,7 @@ impl OfGroup<'_> {
             }
             let raw = || place().map(|(at, _)| at);
             let earlier = |at: u64, to: &mut [u8]| self.lending.copy(at, to);
-            let ends = Ends { raw: &raw, payload: &payload, ready: &ready, earlier: &earlier };
+            let ends = Ends { raw: &raw, payload: &payload, ready: &ready, earlier: &earlier, goes_on: self.goes_on };
             let kept = std::thread::scope(|scope| -> Res<Option<Kept>> {
                 /// Whatever happens, those who write do not wait for more.
                 struct End<'a, 'b>(&'a Agenda<'b>);

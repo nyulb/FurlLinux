@@ -198,6 +198,8 @@ fun JobScreen(job: Job, leave: () -> Unit, showFolder: (Uri) -> Unit, share: (Ur
                         }
                     }
                     Text(text, color = c.text2, textAlign = TextAlign.Center, lineHeight = 22.sp)
+                    if (stats?.diskFails == true) Warning(R.string.disk_fails)
+                    if (stats?.memoryFails == true) Warning(R.string.memory_fails)
                     if (stats != null && stats.skippedCount > 0) Column(Modifier.padding(top = 14.dp).heightIn(max = 130.dp).verticalScroll(rememberScrollState())) {
                         Text(pluralStringResource(if (job.kind.furls) R.plurals.left_out else R.plurals.skipped, stats.skippedCount, count(stats.skippedCount)), color = c.warn, fontSize = 13.sp)
                         stats.skipped.forEach { Text(it.second, color = c.text2, fontSize = 13.sp) }
@@ -234,6 +236,9 @@ fun JobScreen(job: Job, leave: () -> Unit, showFolder: (Uri) -> Unit, share: (Ur
         }
     }
 }
+@Composable
+private fun Warning(words: Int) =
+    Text(stringResource(words), Modifier.padding(top = 12.dp), color = LocalColors.current.warn, fontSize = 14.sp, lineHeight = 19.sp, textAlign = TextAlign.Center)
 @Composable
 private fun Headline(text: String) =
     Text(text, Modifier.padding(bottom = 8.dp), fontSize = 26.sp, lineHeight = 32.sp, fontWeight = FontWeight.SemiBold, color = LocalColors.current.text1, textAlign = TextAlign.Center)

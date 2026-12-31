@@ -204,7 +204,7 @@ impl<'a> Vandal<'a> {
                 let held = x.groups.last().map_or(0, Group::held_end);
                 let mut twin = Group { start: end, held, ..old.clone() };
                 let far = twin.repeats.iter_mut().filter(|c| c.is_far());
-                far.for_each(|c| c.from -= (held - old.held) as i64);
+                far.for_each(|c| c.from = c.from.wrapping_sub(held.wrapping_sub(old.held) as i64));
                 let mut more: Vec<Item> = x.items.iter().filter(inside).cloned().collect();
                 for f in &mut more {
                     f.path = format!("twins/{gi}/{}", f.path);

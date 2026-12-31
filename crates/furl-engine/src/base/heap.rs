@@ -297,8 +297,8 @@ pub mod testing {
     /// With whether somebody is prepared for it.
     pub static REFUSE: OnceLock<fn(usize, bool) -> bool> = OnceLock::new();
     pub static CARELESS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    /// Names of files take almost 100 KB at most.
-    const LARGE: usize = 128 << 10;
+    /// The name of a file takes 192 KB at most: 64 KB in a ZIP file, of old letters that take three bytes each in Unicode. If it grows letter by letter, that asks for 256 KB. The reserve is there for one of these.
+    const LARGE: usize = 300 << 10;
 
     thread_local! {
         /// How many `attempt()` this thread is in: whether it works for the engine.

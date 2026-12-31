@@ -359,7 +359,7 @@ impl Widget for HomeView {
             draw_ribbon(c, r.x - 20.0, r.right() + 20.0, y, RIBBON + 2.0 * lift, &wave, &bands);
         }
         let headline = match (dragging, held.single) {
-            (false, _) => t!("Drop files here to furl them"),
+            (false, _) => t!("Drop files here to \"furl\" them into an archive"),
             (true, true) => t!("Release to open"),
             (true, false) => t!("Release to create an archive"),
         };

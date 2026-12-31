@@ -120,8 +120,8 @@ def behind(work):
     text = tool.tables(made.get)
     row = lambda table, what: next((line for line in text[table].split("\n") if line.startswith(f"| **{what}**")), "")
     for what, good in [
-        ("a set and a kind without a plan", "nobody-knows-me +7.0 %<br>1 folder, +20.0 % (new-kind)" in row("larger", "No plan yet")),
-        ("a kind with a plan", "+3.0 % (csv)" in row("larger", "Numbers written as text")),
+        ("a set and a kind without a plan", "nobody-knows-me +7.0%<br>1 folder, +20.0% (new-kind)" in row("larger", "No plan yet")),
+        ("a kind with a plan", "+3.0% (csv)" in row("larger", "Numbers written as text")),
         ("what is as large", "json" not in text["larger"] + text["larger-each"]),
         ("a level that nobody has measured", all("| not measured |" in text[table] for table in ("behind", "larger", "standing"))),
         ("a set that takes longer", "nobody-knows-me **1.50** / **1.50**" in row("slower", "No plan yet") and "silesia" not in text["slower"]),
@@ -476,6 +476,7 @@ def trial(work):
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # it prints signs that a file may not take
     for tool in [suite, fuzz, linux, check_all, app_test, corpora, disks, readers, public, behind, evidence, *([compare, trial, scale, benchlock] if os.name == "nt" else [])]:  # benchmarks run on Windows only
         with tempfile.TemporaryDirectory(prefix="furl-selftest-") as work:
             tool(work)

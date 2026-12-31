@@ -9,13 +9,15 @@ use std::thread::JoinHandle;
 
 use super::Receiver;
 use super::library::*;
+use super::lz4::{Lz4, is_lz4, skipped_in_front};
 use super::seven_zip::SevenZip;
-use super::volumes::Volumes;
+use super::volumes::{Known, Volumes};
 use super::zip::crc32;
 use crate::archive::attributes::{HIDDEN, READ_ONLY, SYSTEM, from_mode};
 use crate::archive::index::path_is_plain;
 use crate::archive::io::{HAS_LINKS, HAS_MODES, name_from_outside};
-use crate::base::heap;
+use crate::archive::tar;
+use crate::base::heap::{self, Roomy};
 use crate::base::pool::{attempt, lock, wait};
 use crate::base::system::{encoded, old_code_pages};
 use crate::base::{Fault, Res};
@@ -90,12 +92,16 @@ pub fn from_utf8(s: &[u8]) -> Option<String> {
 // ---- what comes before the library
 
 /// Unpacks a file as a whole before the library sees it.
-trait Unpacker {
+pub trait Unpacker {
     /// The next stretch of the content, empty at the end.
     fn next(&mut self) -> Res<&[u8]>;
     /// How much of the file has been read, if it reads it itself.
     fn position(&self) -> Option<u64> {
         None
+    }
+    /// Whether something in what has been unpacked so far had no checksum.
+    fn lacks_checksums(&self) -> bool {
+        false
     }
 }
 
@@ -105,13 +111,24 @@ struct Input {
     at: Arc<AtomicU64>,
     buffer: Vec<u8>,
     stop: StopToken,
+    /// It is packed as a whole: what comes behind a place that the disk refuses makes no sense any more.
+    ends_at_refused: bool,
 }
 impl Portions for Input {
     fn next(&mut self) -> Res<&[u8]> {
         if self.stop.stopped() {
             return Err(Fault::Cancelled);
         }
-        let n = self.file.read_at(self.at.load(Ordering::Relaxed), &mut self.buffer)?;
+        let at = self.at.load(Ordering::Relaxed);
+        let mut n = self.file.read(at, &mut self.buffer, &self.stop)?;
+        if self.ends_at_refused
+            && let Some(refused) = self.file.first_refused(at..at + n as u64)
+        {
+            n = (refused - at) as usize;
+            if n == 0 {
+                return Err(Fault::DiskFailed);
+            }
+        }
         self.at.fetch_add(n as u64, Ordering::Relaxed);
         Ok(&self.buffer[..n])
     }
@@ -125,13 +142,15 @@ struct Gunzip {
     first: bool,
     inside: bool,
     ended: bool,
+    /// Why it can't go on. What was unpacked before that is handed over first.
+    broken: Option<Fault>,
     crc: u32,
     size: u32,
 }
 impl Gunzip {
     fn new(input: Input) -> Self {
         let (input, inflate) = (BitSource::new(input), Inflater::new(false));
-        Self { input, inflate, first: true, inside: false, ended: false, crc: 0, size: 0 }
+        Self { input, inflate, first: true, inside: false, ended: false, broken: None, crc: 0, size: 0 }
     }
     fn byte(&mut self) -> Res<u8> {
         self.input.byte().ok_or_else(|| self.input.fault())
@@ -179,7 +198,7 @@ impl Gunzip {
 }
 impl Unpacker for Gunzip {
     fn next(&mut self) -> Res<&[u8]> {
-        while !self.ended {
+        while !self.ended && self.broken.is_none() {
             if !self.inside {
                 if !self.begin_member()? {
                     self.ended = true;
@@ -189,12 +208,22 @@ impl Unpacker for Gunzip {
                 self.inside = true;
                 (self.crc, self.size) = (0, 0);
             }
-            let data = self.inflate.next(&mut self.input)?;
+            let data = match self.inflate.next(&mut self.input) {
+                // If the file is cut off or the disk refuses the rest, everything before that is right. Damage in the middle is only noticed some way behind it.
+                Err(fault @ (Fault::Damaged | Fault::DiskFailed)) if self.input.has_ended() => {
+                    self.broken = Some(fault);
+                    self.inflate.so_far()
+                }
+                data => data?,
+            };
             if !data.is_empty() {
                 self.crc = crc32(self.crc, data);
                 self.size = self.size.wrapping_add(data.len() as u32);
                 // the checker does not see that nothing else borrows it when this returns
                 return Ok(unsafe { &*core::ptr::from_ref(data) });
+            }
+            if self.broken.is_some() {
+                break;
             }
             self.input.to_byte_border();
             if self.number()? != self.crc || self.number()? != self.size {
@@ -202,7 +231,7 @@ impl Unpacker for Gunzip {
             }
             self.inside = false;
         }
-        Ok(&[])
+        self.broken.clone().map_or(Ok(&[]), Err)
     }
 }
 
@@ -230,8 +259,8 @@ struct Waiting {
 impl Fetched {
     const MOST: usize = 64 << 20;
 
-    fn new(library: &'static SevenZip, path: &Path, stop: &StopToken) -> Res<Self> {
-        let mut opened = library.open(path, "", stop)?;
+    fn new(library: &'static SevenZip, path: &Path, known: &Arc<Known>, stop: &StopToken) -> Res<Self> {
+        let mut opened = library.open(path, "", known, stop)?;
         if opened.items.len() != 1 {
             return Err(Error::new(Errc::Unsupported, "", path).into());
         }
@@ -301,6 +330,50 @@ impl Unpacker for Fetched {
     }
 }
 
+/// Something unpacked whose beginning has been looked at.
+struct Begun {
+    first: Vec<u8>,
+    is_handed_on: bool,
+    /// How it ended if there was no more than that.
+    ended: Option<Res>,
+    rest: Box<dyn Unpacker>,
+}
+impl Begun {
+    fn new(mut rest: Box<dyn Unpacker>) -> Self {
+        let (mut first, mut ended) = (Vec::new(), None);
+        // The pieces can be small, and it takes a whole header to know a TAR archive.
+        while first.len() < tar::BLOCK && ended.is_none() {
+            match rest.next() {
+                Ok([]) => ended = Some(Ok(())),
+                Ok(more) => first.add_all(more),
+                Err(fault) => ended = Some(Err(fault)),
+            }
+        }
+        Self { first, is_handed_on: false, ended, rest }
+    }
+    /// For Windows or for Linux. A TAR archive begins with the name of its first file, which can be anything.
+    fn is_program(&self) -> bool {
+        (self.first.starts_with(b"MZ") || self.first.starts_with(b"\x7fELF")) && !tar::begins(&self.first)
+    }
+}
+impl Unpacker for Begun {
+    fn lacks_checksums(&self) -> bool {
+        self.rest.lacks_checksums()
+    }
+    fn next(&mut self) -> Res<&[u8]> {
+        if !core::mem::replace(&mut self.is_handed_on, true) && !self.first.is_empty() {
+            return Ok(&self.first);
+        }
+        match &self.ended {
+            Some(ended) => ended.clone().map(|()| &[][..]),
+            None => self.rest.next(),
+        }
+    }
+    fn position(&self) -> Option<u64> {
+        self.rest.position()
+    }
+}
+
 /// What the library itself unpacks. It stops where the archive inside ends, but the checksum stands behind all that may
 /// follow. So one of its kind unpacks everything, and another one reads the archive.
 struct Whole {
@@ -308,8 +381,8 @@ struct Whole {
     ended: bool,
 }
 impl Whole {
-    fn new(path: &Path, stop: &StopToken) -> Res<Self> {
-        let mut reader = Reader::open(path, "", stop, Manner { one_file: true, ..Default::default() })?;
+    fn new(path: &Path, known: &Arc<Known>, stop: &StopToken) -> Res<Self> {
+        let mut reader = Reader::open(path, "", known, stop, Manner { one_file: true, ..Default::default() })?;
         let ended = !reader.next()?;
         Ok(Self { reader, ended })
     }
@@ -415,28 +488,47 @@ fn unsupported(path: &Path) -> Error {
 }
 
 impl Reader {
-    pub fn open(path: &Path, password: &str, stop: &StopToken, manner: Manner) -> Res<Self> {
-        let lib = Library::get()?;
-        let file = Volumes::open(path)?;
-        let file = Arc::new(if manner.no_directory { file.behind_program()? } else { file });
-        let input =
-            || Input { file: file.clone(), at: Arc::default(), buffer: heap::filled(0, 256 << 10), stop: stop.clone() };
+    pub fn open(path: &Path, password: &str, known: &Arc<Known>, stop: &StopToken, manner: Manner) -> Res<Self> {
+        Library::get()?;
+        let file = Volumes::open(path, known)?;
+        let file = if manner.no_directory { file.behind_program()? } else { file };
+        Self::of(file, path, password, known, stop, manner)
+    }
+    /// The same if somebody has opened the file already, or only a part of it counts.
+    pub fn of(
+        file: Volumes, path: &Path, password: &str, known: &Arc<Known>, stop: &StopToken, manner: Manner,
+    ) -> Res<Self> {
+        let (lib, file) = (Library::get()?, Arc::new(file));
         let mut head = [0; 6];
-        let there = file.read_at(0, &mut head)?;
+        let there = file.read(skipped_in_front(|at, to| file.read(at, to, stop))?, &mut head, stop)?;
         let begins = |with: &[u8]| head[..there].starts_with(with);
+        let packed = [&b"\x1f\x8b"[..], b"\x1f\x9d", b"BZh", b"\xfd7zXZ\0", b"\x28\xb5\x2f\xfd", b"LZIP", b"\x5d\0\0"];
+        let is_packed = packed.iter().any(|x| begins(x)) || is_lz4(|at, to| file.read(at, to, stop))?;
+        let input = || Input {
+            file: file.clone(),
+            at: Arc::default(),
+            buffer: heap::filled(0, 256 << 10),
+            stop: stop.clone(),
+            ends_at_refused: is_packed,
+        };
         let mut source = Box::new(Source { input: input(), unpacker: None, fault: None });
         let mut filter = NONE;
         let theirs = [(&b"\xfd7zXZ\0"[..], XZ), (b"BZh", BZIP2), (b"\x28\xb5\x2f\xfd", ZSTD)];
         // ZSTD only if nobody else can
-        let known = theirs.iter().find(|(x, f)| begins(x) && (*f != ZSTD || lib.read_support_filter_zstd.is_none()));
+        let by_others =
+            theirs.iter().find(|(x, f)| begins(x) && (*f != ZSTD || lib.read_support_filter_zstd.is_none()));
         if begins(b"\x1f\x8b\x08") {
             let own = Input { at: source.input.at.clone(), ..input() };
             source.unpacker = Some(Box::new(Gunzip::new(own)));
             filter = GZIP;
-        } else if let Some((_, by)) = known
+        } else if is_lz4(|at, to| file.read(at, to, stop))? {
+            let own = Input { at: source.input.at.clone(), ..input() };
+            source.unpacker = Some(Box::new(Lz4::new(own)));
+            filter = LZ4;
+        } else if let Some((_, by)) = by_others
             && let Some(library) = SevenZip::get()
         {
-            match Fetched::new(library, path, stop) {
+            match Fetched::new(library, path, known, stop) {
                 Ok(fetched) => {
                     source.unpacker = Some(Box::new(fetched));
                     filter = *by;
@@ -445,14 +537,21 @@ impl Reader {
                 Err(fault) => return Err(fault),
             }
         }
-        let checked =
-            [&b"\xfd"[..], b"BZh", b"LZIP", b"\x28\xb5\x2f\xfd", b"\x04\x22\x4d\x18"].iter().any(|x| begins(x));
+        let checked = [&b"\xfd"[..], b"BZh", b"LZIP", b"\x28\xb5\x2f\xfd"].iter().any(|x| begins(x));
         if checked && source.unpacker.is_none() && !manner.one_file {
-            let whole = Whole::new(path, stop)?;
+            let whole = Whole::new(path, known, stop)?;
             filter = whole.reader.filter();
             if filter != NONE {
                 source.unpacker = Some(Box::new(whole)); // else it does not know how
             }
+        }
+
+        // The library looks for an archive in every program. One that knows archives has the marks of all kinds in it, such as 7z.dll, and then it finds a damaged one.
+        let mut is_program = false;
+        if let Some(unpacker) = source.unpacker.take() {
+            let begun = Begun::new(unpacker);
+            is_program = begun.is_program();
+            source.unpacker = Some(Box::new(begun));
         }
 
         let missing = [
@@ -460,11 +559,10 @@ impl Reader {
             (b"BZh", lib.read_support_filter_bzip2),
             (b"\x28\xb5\x2f\xfd", lib.read_support_filter_zstd),
             (b"LZIP", lib.read_support_filter_lzip),
-            (b"\x04\x22\x4d\x18", lib.read_support_filter_lz4),
         ];
         let still_packed = filter == NONE && missing.iter().any(|(x, by)| begins(x) && by.is_none());
         // 7-Zip knows some of them, so if it does not take one there is something wrong with it
-        let damaged = known.is_some() && SevenZip::get().is_some();
+        let damaged = by_others.is_some() && SevenZip::get().is_some();
         let still_packed = still_packed.then_some(if damaged { Errc::Corrupt } else { Errc::Unsupported });
 
         let a = unsafe { (lib.read_new)() };
@@ -496,7 +594,6 @@ impl Reader {
                 lib.read_support_filter_xz,
                 lib.read_support_filter_lzip,
                 lib.read_support_filter_zstd,
-                lib.read_support_filter_lz4,
                 lib.read_support_filter_rpm,
                 lib.read_support_format_empty,
                 lib.read_support_format_raw,
@@ -517,7 +614,8 @@ impl Reader {
                 lib.read_support_format_iso9660,
                 if manner.no_directory { lib.read_support_format_zip_streamable } else { lib.read_support_format_zip },
             ];
-            for support in filters.iter().chain(if manner.one_file { &[][..] } else { &formats }).flatten() {
+            let is_a_file = manner.one_file || is_program;
+            for support in filters.iter().chain(if is_a_file { &[][..] } else { &formats }).flatten() {
                 support(a);
             }
             // Names that do not say what they are written in are in UTF-8 nowadays.
@@ -549,7 +647,8 @@ impl Reader {
     fn fault(&mut self) -> Fault {
         if let Some(fault) = self.source.fault.take() {
             self.lost = true;
-            return if matches!(fault, Fault::Damaged) { self.error(Errc::Corrupt) } else { fault };
+            // what lies on a place that the disk refuses is lost, like any damage
+            return if matches!(fault, Fault::Damaged | Fault::DiskFailed) { self.error(Errc::Corrupt) } else { fault };
         }
         let said = unsafe { text_at((self.lib.error_string)(self.a)) }.unwrap_or(b"");
         let said = String::from_utf8_lossy(said).into_owned();
@@ -564,7 +663,7 @@ impl Reader {
             if !about("ncrypt") {
                 return unsupported(&self.path).into();
             }
-            let detail = "This archive is encrypted in a way that Furl does not support.";
+            let detail = "Furl doesn't support this archive's encryption method.";
             return Error::new(Errc::Unsupported, detail, &self.path).into();
         }
         if about("allocate") || about("ut of memory") {
@@ -599,7 +698,7 @@ impl Reader {
                     match unpacker.next() {
                         Ok([]) => break,
                         Ok(_) => {}
-                        Err(Fault::Damaged) => return Err(self.error(Errc::Corrupt)),
+                        Err(Fault::Damaged | Fault::DiskFailed) => return Err(self.error(Errc::Corrupt)),
                         Err(fault) => return Err(fault),
                     }
                 }
@@ -672,8 +771,9 @@ impl Reader {
     }
     /// For the contents.
     pub fn has_checksums(&self) -> bool {
-        let mut head = [0; 8];
-        if !matches!(self.source.input.file.read_at(0, &mut head), Ok(8)) {
+        let (mut head, input) = ([0; 8], &self.source.input);
+        let read = |at: u64, to: &mut [u8]| input.file.read(at, to, &input.stop);
+        if !skipped_in_front(read).is_ok_and(|at| matches!(read(at, &mut head), Ok(8))) {
             return false;
         }
         match self.filter() {
@@ -681,7 +781,7 @@ impl Reader {
             // whoever packed it had the choice, and the header says so
             XZ => return head[7] & 15 != 0,
             ZSTD => return head[4] & 4 != 0,
-            LZ4 => return head[4] & (4 | 16) != 0,
+            LZ4 => return !self.source.unpacker.as_ref().is_some_and(|x| x.lacks_checksums()),
             _ => {}
         }
         // of the successor of RAR the library does not check files that are just stored
@@ -812,11 +912,30 @@ impl Reader {
             if r == END {
                 return Ok(());
             }
+            if self.is_refused(size) {
+                return Err(self.error(Errc::Corrupt));
+            }
             if size != 0 && !take(at, unsafe { core::slice::from_raw_parts(data.cast(), size) })? {
                 return Ok(());
             }
             at += size as u64;
         }
+    }
+    /// Whether the disk has not read all of what the library has just handed out. Many kinds have no checksums, and nobody else would notice.
+    fn is_refused(&self, size: usize) -> bool {
+        // what is packed ends there
+        if self.source.unpacker.is_some() || self.source.input.ends_at_refused {
+            return false;
+        }
+        let (at, size) = (unsafe { (self.lib.filter_bytes)(self.a, 0) }.max(0) as u64, size as u64);
+        let place = match self.kind() {
+            // the library only passes over these bytes when somebody asks for the next ones
+            TAR | CPIO | AR | WARC | ISO | RAW => at..at + size,
+            // here it has done so, and what is just stored is not checked
+            RAR5 => at.saturating_sub(size)..at + size,
+            _ => return false,
+        };
+        self.source.input.file.first_refused(place).is_some()
     }
     /// The same for `one_file`, one stretch at a time. Empty at the end.
     pub fn stretch(&mut self) -> Res<&[u8]> {

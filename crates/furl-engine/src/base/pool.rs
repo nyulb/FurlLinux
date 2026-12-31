@@ -1,6 +1,8 @@
 //! A small thread pool with priorities and a blocking parallel loop.
 use core::any::Any;
 use core::cell::Cell;
+use core::cmp::Ordering as Order;
+use core::mem::{MaybeUninit, forget};
 use core::ptr::null;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::collections::VecDeque;
@@ -9,8 +11,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use super::disk::{DiskFailed, with_disk};
+use super::heap::Roomy;
 use super::memory::{self, NoMemory};
-use super::{Apart, Fault, Res, Sent, heap, per_thread, system};
+use super::{Apart, Fault, Res, Sent, heap, per_thread, system, topology};
 use crate::api::Signal;
 use crate::{Errc, Error, StopToken};
 
@@ -33,7 +36,7 @@ fn fault_of(why: Box<dyn Any + Send>) -> Fault {
     }
     let what = why.downcast_ref::<&str>().map(|s| s.to_string());
     let what = what.or_else(|| why.downcast_ref::<String>().cloned()).unwrap_or_default();
-    Fault::from(Error { code: Errc::Io, detail: format!("Furl has made a mistake: {what}"), ..Default::default() })
+    Fault::from(Error { code: Errc::Io, detail: format!("{}: {what}", crate::INTERNAL_ERROR), ..Default::default() })
 }
 
 /// Calls f() and turns all that can go wrong in it into a `Fault`: no memory, a disk that fails while a file is
@@ -347,6 +350,83 @@ impl Drop for Pool {
     }
 }
 
+// ---- long lists
+
+/// With fewer things than that one thread is through before others have begun.
+const MANY: usize = 20_000;
+
+/// Threads for a single step outside of a job, such as making the list of a million files. None if there are too few things for that, and also if there is no memory for threads: then whoever asks does it alone.
+pub fn for_many(things: usize) -> Option<Pool> {
+    if things >= MANY { for_tasks(16) } else { None }
+}
+/// The same for a few tasks that take long enough each, and no more threads than that.
+pub fn for_tasks(n: usize) -> Option<Pool> {
+    let threads = topology::processor_count().min(n.min(16) as u32);
+    if threads > 1 { Pool::new(threads).ok() } else { None }
+}
+/// A list of what `make` says for every number below n, by the threads of the pool, if there is one.
+pub fn list_of<T: Send>(pool: Option<&Pool>, n: usize, make: impl Fn(usize) -> T + Sync) -> Res<Vec<T>> {
+    /// If something goes wrong, what is there already has to go as well.
+    struct Part<'a, T>(&'a mut [MaybeUninit<T>], usize);
+    impl<T> Drop for Part<'_, T> {
+        fn drop(&mut self) {
+            self.0[..self.1].iter_mut().for_each(|x| unsafe { x.assume_init_drop() });
+        }
+    }
+    let mut all = heap::list(n);
+    let Some(pool) = pool else {
+        (0..n).for_each(|i| all.push(make(i)));
+        return Ok(all);
+    };
+    let size = n.div_ceil(4 * pool.size()).max(1);
+    let mut parts = heap::gather(all.spare_capacity_mut()[..n].chunks_mut(size).map(|room| Part(room, 0)));
+    pool.each_of(&mut parts, Priority::Urgent, |k, Part(room, made)| {
+        for (i, x) in room.iter_mut().enumerate() {
+            x.write(make(k * size + i));
+            *made += 1;
+        }
+        Ok(())
+    })?;
+    parts.into_iter().for_each(forget);
+    unsafe { all.set_len(n) };
+    Ok(all)
+}
+/// `sort_unstable_by()`, by the threads of the pool, if there is one. `order` must not call two of them equal, or where they come depends on the number of threads.
+pub fn sort_by<T: Copy + Send + Sync>(
+    pool: Option<&Pool>, all: &mut [T], order: impl Fn(&T, &T) -> Order + Sync,
+) -> Res {
+    let Some(pool) = pool.filter(|_| all.len() >= 1000) else {
+        all.sort_unstable_by(order);
+        return Ok(());
+    };
+    // A few of them, put in order, are the borders between lists that have nothing to do with each other any more.
+    let n = pool.size();
+    let mut some = heap::gather(all.iter().step_by((all.len() / (32 * n)).max(1)).copied());
+    some.sort_unstable_by(&order);
+    let borders = heap::gather((1..n).map(|i| some[i * some.len() / n]));
+    let size = all.len().div_ceil(n);
+    let mut parts: Vec<Vec<Vec<T>>> = heap::gather(all.chunks(size).map(|_| Vec::new()));
+    pool.each_of(&mut parts, Priority::Urgent, |k, lists| {
+        *lists = heap::gather((0..n).map(|_| heap::list(size / n)));
+        for x in all.chunks(size).nth(k).unwrap() {
+            lists[borders.partition_point(|b| order(b, x).is_lt())].add(*x);
+        }
+        Ok(())
+    })?;
+    let (mut places, mut rest) = (heap::list(n), all);
+    for i in 0..n {
+        places.push(rest.split_off_mut(..parts.iter().map(|lists| lists[i].len()).sum()).unwrap());
+    }
+    pool.each_of(&mut places, Priority::Urgent, |i, place| {
+        let mut to = &mut place[..];
+        for lists in &parts {
+            to.split_off_mut(..lists[i].len()).unwrap().copy_from_slice(&lists[i]);
+        }
+        place.sort_unstable_by(&order);
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::AtomicU32;
@@ -474,5 +554,57 @@ mod tests {
         let r = pool.each(50, Priority::Normal, |i| if i == 49 { Err(Errc::Io.into()) } else { Err(Fault::Damaged) });
         assert!(matches!(r, Err(Fault::Error(e)) if e.code == Errc::Io));
         assert!(pool.each(50, Priority::Normal, |_| Ok(())).is_ok());
+    }
+    /// Lists made and sorted by several threads are the same as those of one, whatever is in them.
+    #[test]
+    fn long_lists() {
+        let mut x = 1u64;
+        let mut number = || {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            x >> 33
+        };
+        for threads in [1, 3, 8] {
+            let pool = Pool::new(threads).unwrap();
+            for n in [0, 1, 999, 1000, 1001, 30_000] {
+                let words = list_of(Some(&pool), n, |i| format!("{i}")).unwrap();
+                assert!(words.len() == n && words.iter().enumerate().all(|(i, x)| *x == format!("{i}")));
+                assert_eq!(words, list_of(None, n, |i| format!("{i}")).unwrap());
+                let random: Vec<u64> = (0..n).map(|_| number()).collect();
+                let (up, down): (Vec<u64>, Vec<u64>) = (0..n as u64).map(|i| (i, n as u64 - i)).unzip();
+                let few: Vec<u64> = random.iter().map(|x| x % 3).collect();
+                let all_but_one: Vec<u64> = (0..n).map(|i| u64::from(i == n / 2)).collect();
+                for keys in [random, up, down, few, all_but_one] {
+                    // the second number tells equals apart
+                    let mut all: Vec<(u64, usize)> = keys.into_iter().zip(0..).collect();
+                    let mut other = all.clone();
+                    sort_by(Some(&pool), &mut all, |a, b| a.cmp(b)).unwrap();
+                    other.sort_unstable();
+                    assert!(all == other, "{n} with {threads} threads");
+                }
+            }
+        }
+    }
+    /// If one of the threads cannot go on, nothing of what is there already stays behind.
+    #[test]
+    fn a_list_that_is_not_finished() {
+        static THERE: AtomicU32 = AtomicU32::new(0);
+        struct Thing;
+        impl Drop for Thing {
+            fn drop(&mut self) {
+                THERE.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let make = |i: usize| {
+            if i == 7000 {
+                memory::no_memory();
+            }
+            THERE.fetch_add(1, Ordering::Relaxed);
+            Thing
+        };
+        let pool = Pool::new(4).unwrap();
+        assert!(matches!(list_of(Some(&pool), 10_000, make), Err(Fault::NoMemory)));
+        assert_eq!(THERE.load(Ordering::Relaxed), 0);
+        assert_eq!(list_of(Some(&pool), 5000, make).unwrap().len(), 5000);
+        assert_eq!(THERE.load(Ordering::Relaxed), 0);
     }
 }

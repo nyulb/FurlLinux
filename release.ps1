@@ -105,9 +105,10 @@ try {
 
     $assets = ($names + 'Furl-Setup.exe.manifest.json', 'Furl-Setup.exe.manifest.sig', 'SHA256SUMS.txt') | ForEach-Object { Join-Path $dist $_ }
     $text = Join-Path $dist 'notes.md'
-    $notes += "`n`n**Install:** download ``Furl-Setup.exe`` and start it. It installs Furl for everybody who uses the PC, so Windows asks for administrator rights. Furl can update itself afterwards. Windows may warn because the program is not signed with a bought certificate.`n`n" +
-        "**Without installing:** unpack ``Furl-$version.zip`` anywhere and start ``FurlApp.exe``.`n`n" +
-        "**Linux** (the command line tool): unpack ``furl-$version-linux-x64.tar.gz``, or ``-linux-arm64.tar.gz`` for a processor of that kind, and start ``./furl``. ``SHA256SUMS.txt`` has the checksums."
+    $notes += "`n`n**Windows:** run ``Furl-Setup.exe``. It installs Furl for all users of the PC, so Windows asks for permission. After that, Furl can update itself. Windows may warn you about an unknown publisher, because Furl isn't signed with a paid certificate.`n`n" +
+        "**Without installing:** unzip ``Furl-$version.zip`` and start ``FurlApp.exe``.`n`n" +
+        "**Linux** (command line only): unpack ``furl-$version-linux-x64.tar.gz``, or ``furl-$version-linux-arm64.tar.gz`` on an ARM64 processor, and run ``./furl``.`n`n" +
+        "You can check your download with ``SHA256SUMS.txt``."
     [IO.File]::WriteAllText($text, $notes)
     Run git push origin HEAD
     Run git tag $tag

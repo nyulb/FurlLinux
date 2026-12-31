@@ -15,23 +15,23 @@ pub const LINE_END: &str = "\n";
 /// the libraries that the package for Windows brings along are those of the system.
 pub const IN_HELP: [(&str, &str); 6] = [
     (
-        ".furl (small and quick), .furl.exe (unpacks itself, for people without
-Furl), .zip, .7z, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst. RAR, ISO, CAB, LZH and many others can be opened, but
-not made.",
-        ".furl (small and quick), .zip, .7z, .tar, .tar.gz, .tar.bz2,
-.tar.xz, .tar.zst. RAR, ISO, CAB, LZH and many others can be opened, but not made. All but .furl and most of .zip needs
-the library libarchive.so.13, which many systems have, and 7z.so (7-Zip 23 or later) opens some more.",
+        ".furl (small and quick), .furl.exe (self-extracting, for people without
+Furl), .zip, .7z, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst. Furl can also open RAR, ISO, CAB, LZH and many others,
+but not create them.",
+        ".furl (small and quick), .zip, .7z, .tar, .tar.gz, .tar.bz2, .tar.xz,
+.tar.zst. Furl can also open RAR, ISO, CAB, LZH and many others, but not create them. Everything except .furl and most
+.zip files needs the library libarchive.so.13, which many systems have. 7z.so (7-Zip 23 or later) opens some more.",
     ),
     ("(.furl, .furl.exe, .zip, .7z)", "(.furl, .zip, .7z)"),
     (
         "  --links-outside <what>
-                  links that lead out of what is named here: follow (default) packs what they lead to as well, skip
-                  leaves them out and names them, ask waits for an answer\n",
+                  links that point outside the files named here: follow (default) includes the files they point to,
+                  skip leaves them out and lists them, ask lets you decide\n",
         "",
     ),
-    ("  -sfx            make an archive that unpacks itself, whatever its name\n", ""),
-    ("  --open <name>   a file in there that is to be opened when it has unpacked itself, for example setup.exe\n", ""),
-    ("  --no-card       do without the graphics card, which helps to extract a gigabyte of text and more\n", ""),
+    ("  -sfx            create a self-extracting archive, regardless of the file extension\n", ""),
+    ("  --open <name>   suggest a file to open after extraction, such as setup.exe\n", ""),
+    ("  --no-card       don't use the graphics card, which helps to extract a gigabyte of text or more\n", ""),
 ];
 
 /// Whether somebody sees what is written.

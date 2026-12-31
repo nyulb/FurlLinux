@@ -24,40 +24,41 @@ const HELP: &str = "Furl {version} - rolls files up tight
   furl d <archive> <names>...              delete from the archive
   furl i <archive>                         show details
 
-  furl s <archive> <files or folders>...   make a snapshot: an archive that keeps every version of them. Only what has
-                                           changed is read and stored
+  furl s <archive> <files or folders>...   save a new version of files and folders. Only what has changed is read and
+                                           stored
   furl v <archive>                         list its versions
+  furl v <archive> <number> [<number>]     show what changed since the version before, or between two versions
   furl f <archive> <numbers>...            forget versions and free their space, for example 3 or 1-9
-  furl m <archive> <drives>...             experimental: make an image of whole drives (C:), or of files with the
-                                           contents of a disk (.vhdx, .img), and keep it as another version. It is
-                                           extracted as a virtual disk (.vhdx), which Windows opens like a drive.
-                                           With --disk a PC can start from it
+  furl m <archive> <drives>...             experimental: save an image of whole drives (C:) or of disk image files
+                                           (.vhdx, .img) as a new version. It extracts to a virtual disk (.vhdx),
+                                           which Windows opens like a drive. With --disk, a PC can start from it
 
-The name of a new archive decides on its kind: .furl (small and quick), .furl.exe (unpacks itself, for people without
-Furl), .zip, .7z, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst. RAR, ISO, CAB, LZH and many others can be opened, but
-not made.
+The file extension sets the archive format: .furl (small and quick), .furl.exe (self-extracting, for people without
+Furl), .zip, .7z, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst. Furl can also open RAR, ISO, CAB, LZH and many others,
+but not create them.
 
 Options
   -0 -1 -2 -3     store, fast, balanced (default), maximum
   -4              ultra, experimental: smaller still, but takes much longer, also to extract. Only for .furl
   -p <password>   encrypt (.furl, .furl.exe, .zip, .7z), or open an encrypted archive
   -o <folder>     where to extract to (default: current folder)
-  -t <threads>    how many threads to use (default: all)
-  -x <pattern>    leave out matching names, also of files named here, e.g. -x *.tmp
+  -t <threads>    how many CPU threads to use (default: all)
+  -x <pattern>    leave out matching names, including files named here, for example -x *.tmp
   -c <text>       comment
-  -v <number>     another version than the latest one, for x, l, t and i
+  -v <number>     use this version instead of the latest one, for x, l, t and i
   --keep <n>      forget all but the last n versions, for s, m and f
-  --read-all      read all files for a snapshot, also those whose size and date are as before
-  --disk          for m: all of the disk that the drive lies on, with what a PC needs to start from it
+  --read-all      read every file again, even if its size and date haven't changed
+  --disk          for m: save the whole disk that the drive is on, with everything a PC needs to start from it
+  --test          test a new archive before it replaces the old one. If anything is wrong, nothing changes
   --links-outside <what>
-                  links that lead out of what is named here: follow (default) packs what they lead to as well, skip
-                  leaves them out and names them, ask waits for an answer
-  -sfx            make an archive that unpacks itself, whatever its name
-  --open <name>   a file in there that is to be opened when it has unpacked itself, for example setup.exe
-  --background    let everything else go first that needs the processor or the disk
+                  links that point outside the files named here: follow (default) includes the files they point to,
+                  skip leaves them out and lists them, ask lets you decide
+  -sfx            create a self-extracting archive, regardless of the file extension
+  --open <name>   suggest a file to open after extraction, such as setup.exe
+  --background    let other programs use the CPU and disk first
   -y              replace existing files without asking
   -s              skip existing files
-  --no-card       do without the graphics card, which helps to extract a gigabyte of text and more
+  --no-card       don't use the graphics card, which helps to extract a gigabyte of text or more
   -q              quiet
 ";
 
@@ -158,7 +159,7 @@ type Code = i32;
 fn fail(e: Error) -> Code {
     complain!("furl: {}", plain(&e.to_string()));
     if e.code == Errc::OutOfMemory {
-        complain!("furl: with fewer threads it takes less, for example -t 4, and -1 takes the least");
+        complain!("furl: fewer threads need less memory, for example -t 4, and -1 needs the least");
     }
     if e.code == Errc::Cancelled { 130 } else { 1 }
 }
@@ -193,6 +194,10 @@ impl Options {
             show!("\r{:70}\r", "");
         }
     }
+    /// What the last line says about it.
+    fn tested(&self) -> &str {
+        if self.create.prove { ", tested" } else { "" }
+    }
     fn archive(&self) -> &Path {
         Path::new(&self.names[0])
     }
@@ -208,16 +213,21 @@ impl Options {
         self.open_at(self.archive())
     }
     fn open_at(&self, archive: &Path) -> Result<Box<dyn Archive>> {
-        let open = |path: &Path, password: &str, stop: &StopToken| match self.version {
+        self.open_as(archive, self.version)
+    }
+    /// Asks for a password if that takes one, but only once.
+    fn open_as(&self, archive: &Path, version: Option<u32>) -> Result<Box<dyn Archive>> {
+        let open = |path: &Path, password: &str, stop: &StopToken| match version {
             Some(n) => open_version(path, password, n, stop),
             None => open(path, password, stop),
         };
-        let a = open(archive, &self.create.password, stop());
+        let a = open(archive, self.typed.get().unwrap_or(&self.create.password), stop());
         match a {
             Err(e)
                 if matches!(e.code, Errc::PasswordRequired | Errc::WrongPassword)
                     && self.terminal
-                    && self.create.password.is_empty() =>
+                    && self.create.password.is_empty()
+                    && self.typed.get().is_none() =>
             {
                 show!("Password: ");
                 let password = answer(true);
@@ -242,8 +252,18 @@ fn report_skipped(skipped: &[Skipped]) {
     }
 }
 
+/// The last thing that somebody reads.
+fn tell_of_this_pc(r: &Stats) {
+    if r.disk_fails {
+        complain!("furl: {DISK_FAILS}");
+    }
+    if r.memory_fails {
+        complain!("furl: {MEMORY_FAILS}");
+    }
+}
+
 fn links(n: usize) -> String {
-    if n == 1 { "1 link leads".into() } else { format!("{n} links lead") }
+    if n == 1 { "1 link points".into() } else { format!("{n} links point") }
 }
 /// About those that lead out of what was named. Nobody should pass on more than intended without knowing.
 fn report_links(o: &Options, all: &[LinkOutside]) {
@@ -256,10 +276,10 @@ fn report_links(o: &Options, all: &[LinkOutside]) {
             let count = links(all.len());
             let such = if all.len() == 1 { "" } else { "such as " };
             say!(
-                "{count} out of what was named here ({such}{}). What is there was packed as well.",
+                "{count} outside the files you named ({such}{}). Furl included the files there too.",
                 path_of(&first.path)
             );
-            say!("--links-outside skip leaves it out.");
+            say!("Use --links-outside skip to leave them out.");
         }
         _ => {}
     }
@@ -270,14 +290,14 @@ fn ask_about_links(all: &[LinkOutside], more: bool) -> AboutLinks {
     let _screen = SCREEN.lock();
     show!("\r{:70}\r", "");
     match more {
-        false => say!("{} out of what was named here:", links(all.len())),
-        true => say!("Behind these, {} somewhere else again:", links(all.len())),
+        false => say!("{} outside the files you named:", links(all.len())),
+        true => say!("In the folders you included, {} somewhere else:", links(all.len())),
     }
     all.iter().take(SHOWN).for_each(|x| say!("  {} -> {}", path_of(&x.path), path_of(&x.to)));
     if all.len() > SHOWN {
         say!("  and {} more", all.len() - SHOWN);
     }
-    show!("Pack what is there as well? [y]es, [n]o, [c]ancel? ");
+    show!("Include the files and folders these links point to? [y]es, [n]o, [c]ancel: ");
     match answer(false).unwrap_or_default().trim().chars().next() {
         Some('y' | 'Y') => AboutLinks::Follow,
         Some('n' | 'N') => AboutLinks::LeaveOut,
@@ -337,7 +357,7 @@ fn add(o: &Options) -> Code {
     }
     let archive = Path::new(&archive);
     if !o.create.open_after.is_empty() && (archive.exists() || format_of(archive) != Some(Format::SelfExtracting)) {
-        complain!("furl: --open is only for new archives that unpack themselves (.furl.exe)");
+        complain!("furl: --open is only for new self-extracting archives (.furl.exe)");
         return 2;
     }
     let inputs: Vec<Input> = o.names[1..].iter().map(|n| PathBuf::from(n).into()).collect();
@@ -364,21 +384,23 @@ fn add(o: &Options) -> Code {
         let name = path_of(Path::new(archive.file_name().unwrap_or_default()));
         let (before, after) = (bytes(r.bytes_in), bytes(r.bytes_packed));
         let gain = gain(r.bytes_in, r.bytes_packed);
-        say!("{name}: {} files, {before} -> {after} ({gain}), {}", r.files, speed(&r));
+        say!("{name}: {} files, {before} -> {after} ({gain}), {}{}", r.files, speed(&r), o.tested());
     }
+    tell_of_this_pc(&r);
     Code::from(!r.skipped.is_empty())
 }
 
 /// What a snapshot has brought.
-fn tell_version(archive: &Path, r: &Stats) {
+fn tell_version(o: &Options, archive: &Path, r: &Stats) {
     let Some(v) = &r.version else { return };
     let name = path_of(Path::new(archive.file_name().unwrap_or_default()));
     let (all, read, added, size) = (bytes(v.bytes), bytes(v.read), bytes(v.added), bytes(r.bytes_packed));
     say!(
-        "{name}: version {}: {} files, {all}. New or changed: {read}. Added {added}, {size} now, {:.2} s",
+        "{name}: version {}: {} files, {all}. New or changed: {read}. Added {added}, {size} now, {:.2} s{}",
         v.number,
         v.files,
-        r.seconds
+        r.seconds,
+        o.tested()
     );
 }
 /// What an image was made of.
@@ -458,7 +480,7 @@ fn after_snapshot(o: &Options, archive: &Path, r: &Stats, images: &[ImageInfo]) 
     }
     let in_use = tell_in_use(images);
     if !o.quiet {
-        tell_version(archive, r);
+        tell_version(o, archive, r);
     }
     // A drive that is missing, or a single file that cannot be read any more, is reason to keep the earlier backups, and so is a drive that may be damaged in the new one. What has never been in the
     // archive is none, like links that lead to nothing, or nothing would ever be forgotten.
@@ -519,6 +541,7 @@ fn forget_some(o: &Options, archive: &Path, numbers: &[(u32, u32)]) -> Code {
                     bytes(before.saturating_sub(r.bytes_packed))
                 );
             }
+            tell_of_this_pc(&r);
             Code::from(!flaw.is_empty())
         }
         Err(e) => fail(e),
@@ -530,7 +553,7 @@ fn forget_versions(o: &Options) -> Code {
         let text = name.to_string_lossy();
         let (first, last) = text.split_once('-').unwrap_or((&text, &text));
         let (Ok(first), Ok(last)) = (first.parse::<u32>(), last.parse::<u32>()) else {
-            complain!("furl: {} is no number of a version", plain(&text));
+            complain!("furl: {} isn't a version number", plain(&text));
             return 2;
         };
         if first > last {
@@ -545,6 +568,75 @@ fn forget_versions(o: &Options) -> Code {
     }
     forget_some(o, o.archive(), &numbers)
 }
+/// What is different in a version from the one before it, or in one from any other.
+fn changes(o: &Options, a: &dyn Archive) -> Code {
+    let there: Vec<u32> = a.info().versions.iter().map(|v| v.number).collect();
+    let mut numbers = Vec::new();
+    for name in &o.names[1..] {
+        let text = name.to_string_lossy();
+        match text.parse::<u32>() {
+            Ok(n) if there.contains(&n) => numbers.push(n),
+            Ok(n) => {
+                complain!("furl: there is no version {n}");
+                return 1;
+            }
+            Err(_) => {
+                complain!("furl: {} isn't a version number", plain(&text));
+                return 2;
+            }
+        }
+    }
+    let (first, second) = match numbers[..] {
+        [n] => match there.iter().rev().find(|x| **x < n) {
+            Some(before) => (*before, n),
+            None => {
+                complain!("furl: version {n} is the first one, so there's nothing to compare it with");
+                return 1;
+            }
+        },
+        [first, second] => (first, second),
+        _ => {
+            complain!("furl: name one version or two");
+            return 2;
+        }
+    };
+    let both = |n| o.open_as(o.archive(), Some(n));
+    let (before, after) = match (both(first), both(second)) {
+        (Ok(before), Ok(after)) => (before, after),
+        (Err(e), _) | (_, Err(e)) => return fail(e),
+    };
+    let all = match differences(&*before, &*after, stop()) {
+        Ok(all) => all,
+        Err(e) => return fail(e),
+    };
+    let (before, after) = (before.entries(), after.entries());
+    let count = |what: Change| all.iter().filter(|d| d.change == what).count();
+    let kinds = [(Change::New, "new"), (Change::Changed, "changed"), (Change::Moved, "moved"), (Change::Gone, "gone")];
+    let counts: Vec<String> =
+        kinds.iter().filter(|k| count(k.0) != 0).map(|k| format!("{} {}", count(k.0), k.1)).collect();
+    if !o.quiet {
+        let counts = if counts.is_empty() { "nothing is different".into() } else { counts.join(", ") };
+        say!("From version {first} to version {second}: {counts}");
+    }
+    let mut out = String::new();
+    for d in &all {
+        let (old, new) = (d.before.map(|i| &before[i as usize]), d.after.map(|i| &after[i as usize]));
+        let Some(e) = new.or(old) else { continue };
+        let (size, end) = if e.is_folder() { (String::new(), "/") } else { (bytes(e.size), "") };
+        let more = match (d.change, old) {
+            (Change::Changed, Some(old)) if old.size != e.size => format!("  ({} before)", bytes(old.size)),
+            (Change::Moved, Some(old)) => format!("  (from {})", plain(&shown_path(&old.path))),
+            _ => String::new(),
+        };
+        out += &format!("{:<8}{size:>12}  {}{end}{more}\n", format!("{:?}", d.change), plain(&shown_path(&e.path)));
+        if out.len() > 1 << 16 {
+            show!("{out}");
+            out.clear();
+        }
+    }
+    show!("{out}");
+    tell_damage(a.info())
+}
 fn versions(o: &Options) -> Code {
     let a = match o.open() {
         Ok(a) => a,
@@ -552,8 +644,11 @@ fn versions(o: &Options) -> Code {
     };
     let i = a.info();
     if i.versions.is_empty() && i.flaw.is_empty() {
-        complain!("furl: this archive does not keep versions. furl s adds one, and then it does");
+        complain!("furl: this archive has no versions yet. Use furl s to save one");
         return 1;
+    }
+    if o.names.len() > 1 {
+        return changes(o, &*a);
     }
     let mut out =
         format!("{:>7}  {:16}  {:>9}  {:>9}  {:>9}  {:>9}\n", "Version", "Made", "Files", "Size", "Changed", "Added");
@@ -575,7 +670,7 @@ fn versions(o: &Options) -> Code {
 fn tell_damage(i: &ArchiveInfo) -> Code {
     match (i.damaged, &i.flaw[..]) {
         (false, _) => return 0,
-        (_, "") => complain!("furl: this archive is damaged, and something may be missing in this list"),
+        (_, "") => complain!("furl: this archive is damaged, so files may be missing from this list"),
         (_, flaw) => complain!("furl: {flaw}"),
     }
     1
@@ -620,12 +715,24 @@ fn extract(o: &Options) -> Code {
     let options = ExtractOptions {
         threads: o.create.threads,
         on_conflict: if o.replace && !o.skip { None } else { Some(&on_conflict) },
+        compare: !o.skip, // whatever is there stays anyway
         ..Default::default()
     };
     let to = if o.folder.as_os_str().is_empty() { Path::new(".") } else { &o.folder };
     let r = match o.watch(|progress| a.extract(&which, to, &options, progress, stop())) {
         Ok(r) => r,
-        Err(e) => return fail(e),
+        Err(e) => {
+            let is_damage = e.code == Errc::Corrupt;
+            let known = [OLDER_ONES_STAY, NOTHING_RECOVERED].into_iter().find(|x| e.detail == *x);
+            let code = fail(e);
+            if let Some(what) = known {
+                complain!("furl: {what}");
+            } else if is_damage {
+                let folder = if o.folder.as_os_str().is_empty() { "the current folder".into() } else { path_of(to) };
+                complain!("furl: the files that could be recovered are in {folder}. Some may be missing or damaged");
+            }
+            return code;
+        }
     };
     report_skipped(&r.skipped);
     let i = a.info();
@@ -639,15 +746,21 @@ fn extract(o: &Options) -> Code {
         || o.names[1..].iter().any(|n| n.to_string_lossy().contains(['*', '?'])) || !lists_names(&*a, &o.names[1..]);
     let lacks = i.damaged && i.flaw.is_empty() && r.skipped.is_empty() && by_pattern();
     if lacks {
-        complain!("furl: this archive is damaged, and something may be missing");
+        complain!("furl: this archive is damaged, so files may be missing");
     }
     let left = left.into_inner();
     if left != 0 {
-        complain!("furl: {left} files were there already and stay as they are; -y replaces them");
+        complain!("furl: skipped {left} files that already exist. Use -y to replace them");
     }
     if !o.quiet {
-        say!("{} files, {}, {}", r.files, bytes(r.bytes_in), speed(&r));
+        let there = match r.unchanged {
+            0 => String::new(),
+            1 => ", 1 of them already existed".into(),
+            n => format!(", {n} of them already existed"),
+        };
+        say!("{} files, {}, {}{there}", r.files, bytes(r.bytes_in), speed(&r));
     }
+    tell_of_this_pc(&r);
     Code::from(!r.skipped.is_empty() || missing || is_older || lacks || left != 0)
 }
 
@@ -683,37 +796,44 @@ fn test(o: &Options) -> Code {
         Ok(r) => r,
         // it need not be damage, see `ledger::Lost`
         Err(e) if e.code == Errc::Corrupt && !a.info().flaw.is_empty() && o.version.is_none() => {
-            complain!("furl: {} -v tests one of the versions that are there", a.info().flaw);
+            complain!("furl: {} Use -v to test one of the readable versions", a.info().flaw);
             return 1;
         }
         Err(e) => return fail(e),
     };
     if !r.skipped.is_empty() {
-        let mut damaged = false;
+        let mut not_tested = 0;
         for x in &r.skipped {
-            let is_damage = !x.reason.is_unknown_method();
-            damaged |= is_damage;
-            let what = if is_damage { "damaged" } else { "not tested" };
+            let is_open = x.reason.leaves_it_open();
+            not_tested += usize::from(is_open);
+            let what = if is_open { "not tested" } else { "damaged" };
             complain!("{what}: {}: {}", path_of(&x.path), plain(&x.reason.detail));
         }
-        if damaged {
-            complain!("furl: this archive is damaged. {} files are in order, those named here are not", r.files);
-        } else {
-            complain!(
-                "furl: this archive could not be tested. {} files are in order, of the others nobody can say",
+        match r.skipped.len() - not_tested {
+            0 => complain!(
+                "furl: this archive couldn't be fully tested. {} files are fine, and Furl can't check the others",
                 r.files
-            );
+            ),
+            _ if not_tested == 0 => {
+                complain!("furl: this archive is damaged. {} files are fine, the ones listed here are not", r.files);
+            }
+            damaged => complain!(
+                "furl: this archive is damaged. {} files are fine, {damaged} are damaged, {not_tested} couldn't be tested",
+                r.files
+            ),
         }
+        tell_of_this_pc(&r);
         return 1;
     }
     if !o.quiet {
         let verdict = if a.info().has_checksums {
             "Everything is in order."
         } else {
-            "Everything can be read, but archives of this kind have no checksums."
+            "Furl could read all the files, but this archive has no checksums, so it can't verify their contents."
         };
         say!("{verdict} {} files, {}, {}", r.files, bytes(r.bytes_in), speed(&r));
     }
+    tell_of_this_pc(&r);
     0
 }
 
@@ -743,24 +863,24 @@ fn info(o: &Options) -> Code {
         say!("Repeated   {} stored only once", bytes(i.bytes_deduplicated));
     }
     if i.bytes_opened != 0 {
-        say!("Opened     {} that had been packed before, inside of files", bytes(i.bytes_opened));
+        say!("Opened     {} that was already compressed inside files", bytes(i.bytes_opened));
     }
     if own {
         say!("Level      {}", ["store", "fast", "balanced", "maximum", "ultra"][i.level as usize]);
     }
     say!("Encrypted  {}", if i.encrypted { "yes" } else { "no" });
     if !i.has_checksums {
-        say!("Checksums  none for the contents of files");
+        say!("Checksums  none for file contents");
     }
     if i.damaged {
-        say!("Damaged    {}", if i.flaw.is_empty() { "yes, something may be missing" } else { &i.flaw });
+        say!("Damaged    {}", if i.flaw.is_empty() { "yes, files may be missing" } else { &i.flaw });
     }
     if i.created != 0 {
         say!("Created    {}", date(i.created));
     }
     let opens = archive::program::settings_of(a.path()).open;
     if !opens.is_empty() {
-        say!("Opens      {} when it has unpacked itself", plain(&opens));
+        say!("Opens      {} after extraction", plain(&opens));
     }
     if !i.comment.is_empty() {
         say!("Comment    {}", comment_of(&i.comment, 11));
@@ -837,6 +957,7 @@ fn parse(o: &mut Options, mut arguments: impl Iterator<Item = OsString>) -> Opti
             "-sfx" | "--sfx" => o.unpacks_itself = true,
             "--no-card" => o.no_card = true,
             "--read-all" => o.create.read_all = true,
+            "--test" => o.create.prove = true,
             "--disk" => o.whole_disk = true,
             "--background" => run_in_background(true), // at once: on Linux it only counts for threads that come later
             "--links-outside" => {
@@ -846,7 +967,7 @@ fn parse(o: &mut Options, mut arguments: impl Iterator<Item = OsString>) -> Opti
                     "skip" => LinksOutside::LeaveOut,
                     "ask" if o.terminal => LinksOutside::Ask(Arc::new(ask_about_links)),
                     "ask" => {
-                        complain!("furl: --links-outside ask is only for a terminal, where somebody can answer");
+                        complain!("furl: --links-outside ask needs a terminal where you can answer");
                         return Some(2);
                     }
                     _ => {

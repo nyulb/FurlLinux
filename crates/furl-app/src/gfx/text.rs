@@ -311,13 +311,21 @@ impl TextEngine {
     pub fn measure(&self, text: &str, style: impl Into<TextStyle>) -> Size {
         self.measure_in(text, style, UNLIMITED)
     }
+    /// Whether there is more to see than an empty box.
+    #[cfg(feature = "dev")]
+    pub fn has_icon(&self, icon: Icon) -> bool {
+        self.icon(icon).is_none_or(|sign| sign.index != 0)
+    }
 
     pub fn icon(&self, icon: Icon) -> Option<IconGlyph> {
         let (face, ascent) = self.icons.as_ref().filter(|_| icon.is_some())?;
         let index = *self.glyphs.borrow_mut().entry(icon).or_insert_with(|| {
-            let mut index = 0;
-            _ = unsafe { face.GetGlyphIndices(&u32::from(icon.0), 1, &mut index) };
-            index
+            let find = |icon: Icon| {
+                let mut index = 0;
+                _ = unsafe { face.GetGlyphIndices(&u32::from(icon.0), 1, &mut index) };
+                Some(index).filter(|&index| index != 0)
+            };
+            find(icon).or_else(|| icon.stand_in().and_then(find)).unwrap_or(0)
         });
         Some(IconGlyph { face: face.clone(), index, ascent: *ascent })
     }

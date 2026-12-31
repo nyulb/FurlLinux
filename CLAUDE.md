@@ -98,13 +98,29 @@ The dev profile is too slow for the codecs. TEMP has to lie on an ordinary disk.
 | look, words or behaviour of the app | `docs/DESIGN.md` |
 | how things fit together, or a rule | the `CLAUDE.md` of that folder |
 
-**The changelog is for people who use Furl, not for those who write it.** Somebody has to see within half a minute what a release means for them.
+**Write the way people talk.** This goes for the app, its messages and everything that others read on GitHub: changelog, release notes, documents, issues, pull requests, replies and commit messages.
 
-- One change, one item: one or two short sentences, what it did or could not do, and what it does now. No inner workings, no names from the code, no story of how it was found.
-- Everyday words, and the whole thing said: "Adding a file with `-p` to an archive without a password stored it unprotected. Furl now refuses." Not "refuse_password() checks the header".
-- In this order, under headings that are left out if there is nothing: `### Important` (lost data, passwords, whatever somebody has to do something about, and what), `### New`, `### Better`, `### Fixed`. What concerns the most people comes first.
-- The app shows the items without the headings, so each has to make sense by itself, and one that is important says so in its first word.
-- What concerns hardly anybody goes into one item together, or stays in the commit. Before a release, read all of it once from the top as somebody who has never seen the code, and shorten it.
+- **Keep friendly wording when it's already clear.** "Give the archive a name" is better than "Enter an archive name". Change a sentence when it leaves a question open, uses an unfamiliar term or hides a consequence, not to make it shorter or more official.
+- **Say which file, folder, archive or version you mean.** Words like "it", "this" and "the rest" often make the reader stop.
+- **Before something is deleted or replaced, say what.** After a failure, say what worked, what didn't and what people can do next. Never invent a cause or a promise.
+- Use the words people know and search for, such as "self-extracting archive" and "settings". Always keep **furl** and **unfurl** as the app's verbs, and show their result the first time: files go into an archive when you furl them, and into a folder when you unfurl them.
+- In changelogs, issues and replies, say what it means for the reader and stop. No history, no inner workings, no names from the code.
+- Numbers the usual way: 7%, 4x faster, 1.5 GB.
+- Read it aloud. If nobody would say it like that, rewrite it. If the original reads better, keep it.
 
-A commit says in its first line what is different now, in words that somebody who uses Furl understands, and below that why. When you are done, say plainly what you
+| Not like this | Like this |
+|---|---|
+| The switch for Ultra in the settings was off again when you opened Furl the next time. Now it stays as you have set it. | Fixed the Ultra setting turning itself off after a restart. |
+| 7z archives open as well if they are packed with Zstandard, as a 7-Zip with additional codecs makes them. Furl called them damaged. | Furl can now open 7z archives that use Zstandard. |
+| A test with machine code has nothing else in it any more, whatever linker has made its program | Fix the ARM64 test data: use only the code section |
+
+**The changelog** tells people within half a minute what a release means for them.
+
+- One line for each change, about 20 words at most. A second sentence only if people have to do something.
+- Headings, left out if empty, in this order: `### Important` (lost data, security, anything people have to act on), `### New`, `### Improved`, `### Fixed`. What matters to most people comes first.
+- The app shows the lines without the headings, so each one has to make sense on its own.
+- About ten lines for a release. Small things share one line ("Several smaller fixes") or stay in the commit.
+- Before a release, read all of it once from the top and shorten it.
+
+A commit message starts with one short line on what changes, then why, if that is not obvious. When you are done, say plainly what you
 have tried and what you have not.

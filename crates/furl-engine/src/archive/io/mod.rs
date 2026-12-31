@@ -3,6 +3,7 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 mod names;
+mod refused;
 mod scan;
 #[cfg(windows)]
 mod windows;
@@ -18,13 +19,18 @@ use linux as system;
 use windows as system;
 
 pub use names::{lower, lower_wide, numbered, wildcard_match};
+pub use refused::{
+    BadDisk, NOTHING, Refused, cannot_be_changed, is_about_refused, nothing_was_changed, pretend_bad, repair,
+    set_patience,
+};
 pub use scan::{
-    Agreed, Entered, Found, Lead, Links, Missed, Outward, Places, Scanned, is_excluded, name_of, of_a_link, refresh,
-    scan, source_of,
+    Agreed, Entered, Found, Lead, Links, Missed, Outward, Places, Scanned, identify, is_excluded, name_of, of_a_link,
+    refresh, scan, source_of,
 };
 pub use system::*;
 
 use crate::base::Sent;
+use crate::base::hash::hash_leaf;
 use crate::base::heap;
 use crate::base::pool::{lock, wait};
 use crate::{Errc, Error, Result, numbered_archive};
@@ -60,17 +66,24 @@ pub fn about_the_name(e: Error) -> Error {
     };
     Error { code: Errc::InvalidArgument, detail: detail.into(), ..e }
 }
-const TOO_LONG: &str = "This name is too long for the disk.";
+const TOO_LONG: &str = "This file name is too long for the file system.";
 /// Of a file or folder, as every disk has it that people use.
 const LONGEST_NAME: usize = 255;
 
 /// Only on Linux, of what is in no disk. See `is_made_up` there.
-pub const MADE_UP: &str = "The system makes this up when somebody reads it and does not say how much it is, so nobody can tell whether all of it was read. It is not in the archive.";
+pub const MADE_UP: &str =
+    "Furl skipped this system file because its size is unknown, and Furl can't verify that it read the entire file.";
 
 /// Whether two paths lead to the same file or folder. False if one of them leads nowhere.
 pub fn same_file(a: &Path, b: &Path) -> bool {
     let a = identity(a);
     a.is_some() && a == identity(b)
+}
+
+/// Tells files apart on one disk and on several, whatever they are called and wherever they are moved: made of the number that a disk has for each file, and of what tells the disk from others. A version of an archive keeps a part of it
+/// (`attributes::with_mark`), so if this ever gives other numbers, all files are read once more. Only for disks that keep these numbers when they are away for a while.
+pub fn which_of(disk: u64, number: u64) -> u64 {
+    hash_leaf([disk, number].map(u64::to_le_bytes).as_flattened(), 0).max(1)
 }
 
 /// What stands where a new file is wanted: enough to notice when it is another one, or has other contents.
@@ -131,6 +144,13 @@ pub fn set_part_size(bytes: u64) {
     PART_SIZE.store(bytes, Ordering::Relaxed);
 }
 
+/// What disks read at once, or a multiple of it, and where it has to lie in memory for that.
+#[repr(align(4096))]
+struct Sector([u8; Self::SIZE]);
+impl Sector {
+    const SIZE: usize = 4096;
+}
+
 /// Below this a plain read is quicker than setting up a mapping.
 const MAP_FROM: u64 = 256 * 1024;
 
@@ -146,10 +166,12 @@ impl File {
             let n = step.min(to.len() - done);
             let part = &mut to[done..done + n];
             let from = offset + done as u64;
-            // the plain way also tells what went wrong
             let got = match together.then(|| self.read_beside_others(from, part)).flatten() {
-                Some(got) => got,
-                None => self.read_at(from, part)?,
+                Some(Ok(got)) => got,
+                // a disk that cannot read something takes its time to say so, and would do that once more
+                Some(Err(code)) if is_refusal(code) => return Err(error_of(code, self.path())),
+                // the plain way also tells what went wrong
+                _ => self.read_at(from, part)?,
             };
             if got != 0 {
                 seen(&part[..got], done);
@@ -160,6 +182,12 @@ impl File {
             }
         }
         Ok(done)
+    }
+    /// Whether the disk itself can read here, and not only the memory of the PC, which may have it still.
+    fn answers_at(&self, offset: u64) -> bool {
+        let mut some = Sector([0; Sector::SIZE]);
+        refused::refuses(self.path(), offset, Sector::SIZE).is_none()
+            && self.read_past_the_cache(offset, &mut some).unwrap_or_else(|| self.read_at(offset, &mut some.0).is_ok())
     }
     /// The same without anybody watching.
     pub fn read(&self, offset: u64, to: &mut [u8], together: bool) -> Result<usize> {
@@ -252,15 +280,13 @@ impl FrontToBack {
     }
 }
 
-/// Makes a folder, and those above it that are missing. It may be there already.
-pub fn make_folder(p: &Path) -> Result {
+/// Makes a folder, and those above it that are missing. False if it is there already.
+pub fn make_folder(p: &Path) -> Result<bool> {
     let name = name_for(p);
-    let make = || {
-        if create_folder(&name).map_err(|e| error_of(e, p))? || facts_of(p)?.folder {
-            Ok(())
-        } else {
-            Err(Error::new(Errc::AlreadyExists, "", p))
-        }
+    let make = || match create_folder(&name).map_err(|e| error_of(e, p))? {
+        true => Ok(true),
+        false if facts_of(p)?.folder => Ok(false),
+        false => Err(Error::new(Errc::AlreadyExists, "", p)),
     };
     match (make(), p.parent()) {
         (Err(e), Some(above)) if e.code == Errc::NotFound && !above.as_os_str().is_empty() && above != p => {
@@ -280,6 +306,11 @@ pub fn local_path(folder: &Path, name: &str) -> PathBuf {
 #[cfg(test)]
 thread_local!(static FLUSHED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) });
 
+/// It is another one than a moment ago.
+pub fn changed_meanwhile(path: &Path) -> Error {
+    let detail = "The archive changed while Furl was working. Your changes weren't saved. Try again.";
+    Error::new(Errc::InvalidArgument, detail, path)
+}
 /// What stands where an archive is going to be made or changed. Two jobs that change the same one at the same time both begin with what is there, and what one of them has added would be gone with the other.
 #[derive(Default)]
 pub struct Original {
@@ -311,8 +342,7 @@ impl Original {
     }
     /// Another file takes its place, if it is as it was.
     fn give_way(self, from: &Name, to: &Name, path: &Path) -> Result {
-        let detail = "Somebody else has made or changed this archive in the meantime. It stays as it is now, without what was to go into it here. Try again.";
-        let changed = || Error::new(Errc::InvalidArgument, detail, path);
+        let changed = || changed_meanwhile(path);
         let Self { mut held, facts } = self;
         // it stays while the file is closed for a moment
         let _claim = held.as_ref().map(|file| file.claim());

@@ -5,9 +5,11 @@ use std::path::Path;
 use std::process::Command;
 
 use furl_engine::archive::other::crc32;
-use furl_tests::handmade::{Member, Zip, entry, member, tar, zip};
+use furl_engine::{DAMAGED_OR_LOCKED, NOTHING_RECOVERED, OLDER_ONES_STAY};
+use furl_tests::handmade::{Member, Zip, entry, gzip, member, tar, zip};
 use furl_tests::{
     Content, Kind, Scratch, a_folder, files_in, in_old_letters, load, make, remove_all, same_files, save,
+    zip_with_two_passwords,
 };
 
 /// Exit code, output, complaints.
@@ -206,7 +208,7 @@ fn a_folder_over_a_file() {
     save(s.join("long.zip"), zip(&[member(&long, "1"), member(format!("{long}/a"), "2"), member("good", "3")]));
     let (code, _, complaint) = furl(s.path(), &["x", "long.zip", "-o", "out"]);
     assert!(code == 1 && !complaint.contains("not found"), "{complaint}");
-    assert!(complaint.matches("This name is too long for the disk.").count() >= 2, "{complaint}");
+    assert!(complaint.matches("This file name is too long for the file system.").count() >= 2, "{complaint}");
     assert_eq!(files_in(&s.join("out")), furl_tests::files([("good", "3")]));
 }
 
@@ -229,6 +231,35 @@ fn what_damage_leaves_out() {
             assert_eq!((got, complaint.contains("damaged")), (code, code == 1), "{args:?}: {complaint}");
         }
         assert_eq!(files_in(&s.join("3")).len(), 1);
+        // packed as a whole: what is complete comes out, and people hear where it is
+        let packed = gzip(tar(&["a.txt", "docs/b.txt", "docs/c.txt"].map(|name| entry(name, [7; 9000]))));
+        save(s.join("cut.tar.gz"), &packed[..packed.len() * 3 / 4]);
+        let (code, _, complaint) = run(&["x", "cut.tar.gz", "-o", "5"]);
+        let told = "\"cut.tar.gz\" is damaged.\nfurl: the files that could be recovered are in 5. Some may be missing or damaged\n";
+        assert!(code == 1 && complaint.replace('\r', "").ends_with(told), "{complaint}");
+        assert_eq!(files_in(&s.join("5")).len(), 2);
+        // One wrong bit in there: whoever names a file hears of it as well, and what is there already stays.
+        let mut bad = gzip(tar(&[entry("report.txt", "The price is 1333."), entry("notes.txt", [7; 900])]));
+        let at = bad.windows(4).position(|x| x == b"1333").unwrap();
+        bad[at] ^= 8;
+        save(s.join("bad.tar.gz"), bad);
+        for names in [&[][..], &["report.txt"], &["rep*"]] {
+            save(s.join("6/report.txt"), "older");
+            let (code, _, complaint) = run(&[&["x", "bad.tar.gz", "-o", "6", "-y"][..], names].concat());
+            assert!(code == 1 && complaint.contains(OLDER_ONES_STAY), "{names:?}: {complaint}");
+            assert_eq!(load(s.join("6/report.txt")), b"older", "{names:?}");
+        }
+        let (code, _, complaint) = run(&["x", "bad.tar.gz", "report.txt", "-o", "7"]);
+        assert!(code == 1 && complaint.contains("recovered are in 7. Some may be missing or damaged"), "{complaint}");
+        assert_eq!(load(s.join("7/report.txt")), b"The price is 9333.");
+        // It ends in the middle of the only file that somebody wants. Nobody is sent to look for what is not there, and the older one stays.
+        for (folder, there) in [("8", None), ("9", Some(&b"older"[..]))] {
+            there.into_iter().for_each(|text| save(s.join(folder).join("docs/c.txt"), text));
+            let (code, _, complaint) = run(&["x", "cut.tar.gz", "docs/c.txt", "-o", folder, "-y"]);
+            assert!(code == 1 && complaint.contains(NOTHING_RECOVERED), "{complaint}");
+            assert!(!complaint.contains("recovered are in"), "{complaint}");
+            assert_eq!(files_in(&s.join(folder)).get("docs/c.txt").map(|x| &x[..]), there);
+        }
     }
     // the newest version is damaged, those before it are not
     save(s.join("in/a.txt"), "one");
@@ -266,11 +297,7 @@ fn what_is_left_of_a_damaged_archive() {
         let (first, last) = (c.make(others, 300_000), c.make(others, 200_000));
         let data = [&first, &lost, &lost, &last];
         names.iter().zip(data).for_each(|(name, data)| save(s.join("in").join(name), data));
-        let why = if password.is_empty() {
-            "A checksum does not agree."
-        } else {
-            "is damaged in a place that this file needs."
-        };
+        let why = if password.is_empty() { "Checksum mismatch." } else { "needed to extract this file is damaged." };
         assert_eq!(run(&["a", "a.furl", "in", "-1"]).0, 0);
         let mut bad = load(s.join("a.furl"));
         // most of the archive is what cannot be packed, and that is in the middle
@@ -290,7 +317,7 @@ fn what_is_left_of_a_damaged_archive() {
         let lines: Vec<&str> = complaint.lines().collect();
         assert!(code == 1 && said.is_empty() && lines.len() == 3, "{code}: {said}{complaint}");
         assert!(lines[0].starts_with("damaged: in") && lines[0].contains(names[1]) && lines[1].contains(names[2]));
-        assert!(lines[2].contains("2 files are in order"), "{complaint}");
+        assert!(lines[2].contains("2 files are fine"), "{complaint}");
         std::fs::remove_dir_all(s.join("out")).unwrap();
         // somebody who does not know the password gets nothing, and no list
         if !password.is_empty() {
@@ -337,19 +364,16 @@ fn a_page_that_nobody_can_read() {
         ] {
             let (code, said, complaint) = run(args);
             assert_eq!(code, 1, "{what}, {args:?}: {said}");
-            assert!(
-                complaint.contains("The newest state of this archive cannot be read"),
-                "{what}, {args:?}: {complaint}"
-            );
-            assert_eq!(complaint.matches("The newest state").count(), 1, "{what}, {args:?}: {complaint}");
+            assert!(complaint.contains("Furl couldn't read the latest changes"), "{what}, {args:?}: {complaint}");
+            assert_eq!(complaint.matches("the latest changes").count(), 1, "{what}, {args:?}: {complaint}");
             assert!(!said.contains("in order"), "{what}, {args:?}: {said}");
         }
         let (code, said, _) = run(&["i", "v.furl"]);
-        assert!(code == 1 && said.contains("The newest state"), "{what}: {code}, {said}");
+        assert!(code == 1 && said.contains("the latest changes"), "{what}: {code}, {said}");
         // whoever takes something out of it makes another state as well
         save(s.join("d.furl"), &bytes);
         let (code, _, complaint) = run(&["d", "d.furl", "in/a.txt"]);
-        assert!(code == 1 && complaint.contains("The newest state in there could not be read"), "{what}: {complaint}");
+        assert!(code == 1 && complaint.contains("The new version replaces those changes"), "{what}: {complaint}");
         assert_eq!(load(s.join(&out).join("in/a.txt")), b"two and more", "{what}");
         assert_eq!(
             run(&["x", "v.furl", "-v", "2", "-o", "asked", "-y"]).0,
@@ -382,7 +406,7 @@ fn passwords() {
     let before = load(s.join("plain.furl"));
     for command in ["a", "s"] {
         let (code, out, complaint) = run(&[command, "plain.furl", "letter.txt", "-p", "secret"]);
-        assert!(code == 1 && out.is_empty() && complaint.contains("has no password"), "{command}: {out}{complaint}");
+        assert!(code == 1 && out.is_empty() && complaint.contains("isn't encrypted"), "{command}: {out}{complaint}");
         assert!(load(s.join("plain.furl")) == before, "{command}: it was changed");
         assert_eq!(run(&[command, "locked.furl", "letter.txt", "-p", "secret"]).0, 0, "{command}");
         assert_eq!(run(&["t", "locked.furl"]).0, 1, "{command}: anybody can open it");
@@ -405,6 +429,16 @@ fn passwords() {
     // whoever only opens one takes nothing for safe
     for password in ["", "superfluous"] {
         assert_eq!(run(&["t", "plain.furl", "-p", password]).0, 0, "{password:?}");
+    }
+    // files can have passwords of their own, and nothing is known to be wrong with them
+    if furl_tests::with_library() {
+        save(s.join("two.zip"), zip_with_two_passwords(&s));
+        for (password, other) in [("first", "b.txt"), ("second", "a.txt")] {
+            let (code, _, complaint) = run(&["t", "two.zip", "-p", password]);
+            assert!(code == 1 && !complaint.contains("archive is damaged"), "{password}: {complaint}");
+            let told = format!("not tested: {other}: {DAMAGED_OR_LOCKED}");
+            assert!(complaint.contains(&told) && complaint.contains("1 files are fine"), "{password}: {complaint}");
+        }
     }
 }
 
@@ -616,7 +650,7 @@ fn what_linux_makes_up() {
     for args in [&["a", "a.furl", "/proc/version", "in"][..], &["s", "s.furl", "/proc", "in"]] {
         save(s.join("in/a.txt"), "a");
         let (code, _, complaint) = run(args);
-        assert!(code == 1 && complaint.contains("The system makes this up"), "{args:?}: {code}, {complaint}");
+        assert!(code == 1 && complaint.contains("its size is unknown"), "{args:?}: {code}, {complaint}");
         assert_eq!(complaint.lines().count(), 1, "{complaint}");
         assert!(run(&["l", args[1]]).1.contains("1 files, "), "{args:?}");
     }
@@ -805,7 +839,7 @@ fn several_at_the_same_moment() {
             match done.status.code().unwrap() {
                 0 => _ = want.insert(i),
                 code => {
-                    let why = ["is open in another program", "in the meantime"];
+                    let why = ["is open in another program", "changed while Furl was working"];
                     assert!(code == 1 && why.iter().any(|x| complaint.contains(x)), "{code}: {complaint}");
                     refused += 1;
                 }
@@ -891,7 +925,7 @@ fn archives_that_unpack_themselves() {
     let about = run(&["i", "a.furl.exe"]).1;
     assert!(about.contains("Furl, self-extracting") && about.contains("Hello"), "{about}");
     let about = run(&["i", "b.furl.exe", "-p", "secret"]).1;
-    assert!(about.contains("in/one.txt when it has unpacked itself"), "{about}");
+    assert!(about.contains("in/one.txt after extraction"), "{about}");
     assert_eq!(run(&["t", "a.furl.exe"]).0, 0);
 
     // several things get a folder of their own, a single one brings its own along
@@ -959,6 +993,150 @@ fn archives_of_old_programs() {
     assert_eq!(furl(s.path(), &["t", "locked.zip", "-p", "Strasse"]).0, 1, "a wrong password");
 }
 
+/// All kinds that can be made are tested while they still have a name of their own that says nothing about them.
+#[test]
+fn new_archives_that_are_tested() {
+    let s = Scratch::new("cli-tested");
+    let run = |args: &[&str]| furl(s.path(), args);
+    let mut c = Content::new("cli-tested");
+    save(s.join("in/one.txt"), c.make(Kind::Text, 200_000));
+    save(s.join("in/deep/zwei Käfer 🐞.bin"), c.make(Kind::Random, 100_000));
+    save(s.join("more.txt"), "more");
+    let mut names = vec!["a.furl", "a.zip", "a.7z", "a.tar", "a.tar.gz", "a.tar.xz", "a.tar.bz2", "a.tar.zst"];
+    names.retain(|name| furl_tests::can_be_made(name));
+    if Path::new(env!("CARGO_BIN_EXE_furl")).with_file_name("Furl.sfx").exists() {
+        names.push("a.furl.exe");
+    }
+    for name in names {
+        for password in [None, Some("secret")] {
+            if password.is_some() && name.contains(".tar") {
+                continue;
+            }
+            let with = |args: &[&str]| run(&[args, &password.map_or(vec![], |p| vec!["-p", p])].concat());
+            let (code, out, complaint) = with(&["a", name, "in", "--test"]);
+            assert!(code == 0 && out.trim_end().ends_with(", tested"), "{name}: {code}, {out}{complaint}");
+            let (code, out, complaint) = with(&["a", name, "more.txt", "--test"]);
+            assert!(code == 0 && out.trim_end().ends_with(", tested"), "{name}: {code}, {out}{complaint}");
+            assert_eq!(with(&["t", name]).0, 0, "{name}");
+            let list = with(&["l", name]).1;
+            assert!(list.contains("more.txt") && list.contains("zwei Käfer"), "{name}: {list}");
+            std::fs::remove_file(s.join(name)).unwrap();
+        }
+    }
+    let (code, out, _) = run(&["s", "v.furl", "in", "--test"]);
+    assert!(code == 0 && out.trim_end().ends_with(" s, tested"), "{out}");
+    save(s.join("in/one.txt"), c.make(Kind::Text, 210_000));
+    let (code, out, _) = run(&["s", "v.furl", "in", "--test"]);
+    assert!(code == 0 && out.contains("version 2") && out.trim_end().ends_with(" s, tested"), "{out}");
+    assert_eq!(run(&["t", "v.furl"]).0, 0);
+}
+
+/// `--test` covers everything in a new version, also what an older one has stored. Or `--keep` would delete the last version that still works.
+#[test]
+fn a_damaged_version_is_never_the_last_one() {
+    let s = Scratch::new("cli-last-one");
+    let run = |args: &[&str]| furl(s.path(), args);
+    let mut c = Content::new("cli-last-one");
+    let (older, newer) = (c.make(Kind::Random, 50_000), c.make(Kind::Random, 60_000));
+    for (content, seconds) in [(&older, 1_100_000_000), (&newer, 1_200_000_000)] {
+        save(s.join("keep.bin"), content);
+        // a file that has just been written is read again in any case
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        std::fs::File::options().write(true).open(s.join("keep.bin")).unwrap().set_modified(long_ago).unwrap();
+        assert_eq!(run(&["s", "b.furl", "keep.bin"]).0, 0);
+    }
+    let mut all = load(s.join("b.furl"));
+    let at = all.windows(64).position(|x| *x == newer[30_000..30_064]).unwrap();
+    all[at] ^= 1;
+    save(s.join("b.furl"), &all);
+    let (code, out, complaint) = run(&["s", "b.furl", "keep.bin", "--test", "--keep", "1"]);
+    assert!(code == 1 && !out.contains("tested") && complaint.contains("damaged"), "{code}, {out}{complaint}");
+    assert_eq!(run(&["x", "b.furl", "-v", "1", "-o", "first"]).0, 0);
+    assert!(load(s.join("first/keep.bin")) == older);
+    // the file itself is fine, so it is stored once more
+    let (code, out, complaint) = run(&["s", "b.furl", "keep.bin", "--test", "--read-all", "--keep", "1"]);
+    assert!(code == 0 && out.contains("tested"), "{code}, {out}{complaint}");
+    assert_eq!(run(&["x", "b.furl", "-o", "latest"]).0, 0);
+    assert!(load(s.join("latest/keep.bin")) == newer);
+}
+
+/// A TAR archive begins with the name of its first file, and one with nothing in it is only known by its own name.
+#[test]
+fn tar_archives_that_look_like_something_else() {
+    let s = Scratch::new("cli-tar-looks");
+    let run = |args: &[&str]| furl(s.path(), args);
+    save(s.join("MZnotes.txt"), "one short line\n");
+    save(s.join("more.txt"), "more");
+    if furl_tests::can_be_made("a.tar.gz") {
+        assert_eq!(run(&["a", "a.tar.gz", "MZnotes.txt", "--test"]).0, 0);
+        assert_eq!(run(&["a", "a.tar.gz", "more.txt"]).0, 0);
+        assert_eq!(run(&["x", "a.tar.gz", "-o", "out"]).0, 0);
+        assert_eq!(files_in(&s.join("out")).into_keys().collect::<Vec<_>>(), ["MZnotes.txt", "more.txt"]);
+    }
+    for name in ["last.furl", "last.zip", "last.tar", "last.tar.gz"] {
+        if furl_tests::can_be_made(name) {
+            assert_eq!(run(&["a", name, "more.txt", "--test"]).0, 0, "{name}");
+            let (code, _, complaint) = run(&["d", name, "more.txt", "--test"]);
+            assert_eq!(code, 0, "{name}: {complaint}");
+        }
+    }
+}
+
+/// Files with the same contents stay when an archive is extracted over them. They get the time and the attributes of the archive, but nothing changes for other names of theirs.
+#[test]
+fn files_that_stay() {
+    let s = Scratch::new("cli-stay");
+    let run = |args: &[&str]| furl(s.path(), args);
+    save(s.join("in/a.txt"), "same");
+    assert_eq!(run(&["a", "a.furl", "in"]).0, 0);
+    let (first, other, linked) = (s.join("first/in/a.txt"), s.join("other.txt"), s.join("second/in/a.txt"));
+    save(&first, "same");
+    let lock = |on: bool| {
+        let mut rights = std::fs::metadata(&first).unwrap().permissions();
+        rights.set_readonly(on);
+        std::fs::set_permissions(&first, rights).unwrap();
+    };
+    lock(true);
+    assert_eq!(run(&["x", "a.furl", "-o", "first", "-y"]).0, 0);
+    let is_locked = std::fs::metadata(&first).unwrap().permissions().readonly();
+    if is_locked {
+        lock(false);
+    }
+    assert!(!is_locked, "the archive says that it can be written to");
+    save(&other, "same");
+    let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_211_111_111);
+    std::fs::File::options().write(true).open(&other).unwrap().set_modified(long_ago).unwrap();
+    std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    std::fs::hard_link(&other, &linked).unwrap();
+    assert_eq!(run(&["x", "a.furl", "-o", "second", "-y"]).0, 0);
+    assert_eq!(std::fs::metadata(&other).unwrap().modified().unwrap(), long_ago, "nobody has asked for this one");
+    assert_eq!((load(&other), load(&linked)), (b"same".to_vec(), b"same".to_vec()));
+}
+
+/// Each frame of an LZ4 file can have checksums or not, and some say nothing about the contents at all.
+#[test]
+fn checksums_of_lz4() {
+    let s = Scratch::new("cli-lz4-checksums");
+    let bytes = |hex: &str| -> Vec<u8> {
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+    };
+    let checked = bytes("04224d187440bd0600008068656c6c6f20ba53ad8f00000000ba53ad8f");
+    let plain = bytes("04224d1860408206000080706c616e657400000000");
+    let note = bytes("502a4d180100000061");
+    for (name, parts, is_checked) in [
+        ("checked", vec![&checked], true),
+        ("plain", vec![&plain], false),
+        ("both", vec![&checked, &plain], false),
+        ("other way", vec![&plain, &checked], false),
+        ("with a note", vec![&note, &checked], true),
+    ] {
+        let name = format!("{name}.txt.lz4");
+        save(s.join(&name), parts.into_iter().flatten().copied().collect::<Vec<u8>>());
+        let (code, out, complaint) = furl(s.path(), &["t", &name]);
+        assert_eq!((code, out.contains("no checksums")), (0, !is_checked), "{name}: {out}{complaint}");
+    }
+}
+
 /// Snapshots from the command line, from the first one to the last one that is left.
 #[test]
 fn snapshots() {
@@ -977,6 +1155,37 @@ fn snapshots() {
     assert!(code == 0 && list.lines().count() == 4 && list.contains("the beginning"), "{list}");
     let about = run(&["i", "diary.furl"]).1;
     assert!(about.contains("Versions   3, this is number 3") && about.contains("2 files"), "{about}");
+    let (code, changes, _) = run(&["v", "diary.furl", "2"]);
+    let lines: Vec<&str> = changes.lines().collect();
+    assert_eq!((code, lines[0], lines.len()), (0, "From version 1 to version 2: 1 changed, 1 gone", 3), "{changes}");
+    assert_eq!(
+        lines[1..],
+        ["Gone         3 bytes  in/deep/zwei Käfer 🐞.txt", "Changed     15 bytes  in/one.txt  (3 bytes before)"]
+    );
+    assert!(run(&["v", "diary.furl", "1", "3"]).1.starts_with("From version 1 to version 3: 1 new, 1 changed, 1 gone"));
+    assert!(run(&["v", "diary.furl", "3", "1"]).1.starts_with("From version 3 to version 1: 1 new, 1 changed, 1 gone"));
+    assert_eq!(run(&["v", "diary.furl", "3", "3"]).1.trim_end(), "From version 3 to version 3: nothing is different");
+    assert_eq!(run(&["v", "diary.furl", "3", "-q"]).1.lines().count(), 1);
+    // without its newest state it says so in any case
+    let mut torn = load(s.join("diary.furl"));
+    let page = |at: usize| u64::from_le_bytes(torn[at + 8..at + 16].try_into().unwrap());
+    let newest = if page(4096) > page(8192) { 4096 } else { 8192 };
+    torn[newest..newest + 4096].fill(0);
+    save(s.join("torn.furl"), &torn);
+    for args in [&["v", "torn.furl"][..], &["v", "torn.furl", "2"], &["v", "torn.furl", "1", "2", "-q"]] {
+        let (code, _, complaint) = run(args);
+        assert!(code == 1 && complaint.starts_with("furl: "), "{args:?}: {code}, {complaint}");
+    }
+    let wrong = |numbers: &[&str]| run(&[&["v", "diary.furl"], numbers].concat());
+    for (numbers, code, why) in [
+        (&["1"][..], 1, "version 1 is the first one"),
+        (&["9"], 1, "there is no version 9"),
+        (&["1", "x"], 2, "x isn't a version number"),
+        (&["1", "2", "3"], 2, "name one version or two"),
+    ] {
+        let (code_is, out, complaint) = wrong(numbers);
+        assert!(code_is == code && out.is_empty() && complaint.contains(why), "{numbers:?}: {complaint}");
+    }
 
     let names = |folder: &str| files_in(&s.join(folder)).into_keys().collect::<Vec<_>>();
     assert_eq!(run(&["x", "diary.furl", "-o", "latest"]).0, 0);
@@ -1142,7 +1351,7 @@ fn versions_and_links_to_nothing() {
     for (archive, left, want) in [("h.furl", 3, &all[..]), ("new.furl", 1, &all[..1])] {
         for _ in 0..2 {
             let (code, _, complaint) = run(&["s", archive, "in", "--keep", "1"]);
-            let told = complaint.matches("What this link leads to was not found.").count();
+            let told = complaint.matches("Couldn't find the file or folder this link points to.").count();
             assert_eq!((code, told), (1, 2), "{complaint}");
             assert_eq!(complaint.contains("all versions are kept"), archive == "h.furl", "{complaint}");
             let to = s.fresh();
@@ -1158,7 +1367,7 @@ fn versions_and_links_to_nothing() {
     std::fs::remove_dir(s.join("in/to a folder")).unwrap();
     assert!(link_to(s.path(), &s.join("in/to a folder")));
     let (code, _, complaint) = run(&["s", "h.furl", "in", "--keep", "1"]);
-    assert!(code == 1 && complaint.contains("leads back to a folder that it lies in"), "{complaint}");
+    assert!(code == 1 && complaint.contains("points back to a folder that contains it"), "{complaint}");
     let to = s.fresh();
     assert_eq!(run(&["x", "h.furl", "-o", to.to_str().unwrap()]).0, 0);
     assert_eq!((files_in(&to), versions("h.furl")), (furl_tests::files(all[..2].iter().copied()), 1));
@@ -1234,7 +1443,11 @@ fn links_that_lead_outside() {
             (code, said, complaint, s.join("a.furl").exists() && run(&["l", "a.furl"]).1.contains("letter"))
         };
         for (options, is_in, says) in [
-            (&[][..], true, "1 link leads out of what was named here (in\\letter). What is there was packed as well."),
+            (
+                &[][..],
+                true,
+                "1 link points outside the files you named (in\\letter). Furl included the files there too.",
+            ),
             (&["--links-outside", "follow"], true, ""),
             (&["--links-outside", "skip"], false, "left out: in\\letter: a link to "),
             (&["-q"], true, ""),
@@ -1245,7 +1458,7 @@ fn links_that_lead_outside() {
             assert_eq!(said.contains("link"), !says.is_empty(), "{command} {options:?}: {said}");
             assert!(said.contains(says), "{command} {options:?}: {said}");
         }
-        for (value, says) in [("ask", "only for a terminal"), ("no", "needs follow, skip or ask")] {
+        for (value, says) in [("ask", "needs a terminal"), ("no", "needs follow, skip or ask")] {
             let (code, _, complaint, _) = new(&["--links-outside", value]);
             assert!(code == 2 && complaint.contains(says) && !s.join("a.furl").exists(), "{complaint}");
         }
@@ -1253,7 +1466,7 @@ fn links_that_lead_outside() {
     // several
     assert!(link_to(&s.join("private"), &s.join("in/more")));
     let said = run(&["a", "b.furl", "in"]).1;
-    assert!(said.contains("2 links lead out of what was named here (such as in\\letter)."), "{said}");
+    assert!(said.contains("2 links point outside the files you named (such as in\\letter)."), "{said}");
     let said = run(&["a", "c.furl", "in", "--links-outside", "skip"]).1;
     assert_eq!(said.matches("left out: ").count(), 2, "{said}");
 }

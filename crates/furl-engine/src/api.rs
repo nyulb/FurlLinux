@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::archive::io::IN_USE;
+use crate::archive::same::Same;
 use crate::base::pool::{lock, wait};
 use crate::base::system::message_of;
 
@@ -79,18 +80,44 @@ impl Error {
     /// That a file is packed with a method that Furl does not know. `method`: its name, if there is one.
     pub(crate) fn unknown_method(method: Option<&str>, path: impl Into<PathBuf>) -> Self {
         let detail = match method {
-            Some(method) => format!("{PACKED_WITH} {method}, which Furl does not support."),
+            Some(method) => format!("{UNSUPPORTED}{method} compression."),
             None => UNKNOWN_METHOD.into(),
         };
         Self::new(Errc::Unsupported, detail, path)
     }
     /// Whether it is that. Then nothing is damaged, and nobody can say whether anything is in order.
     pub fn is_unknown_method(&self) -> bool {
-        self.code == Errc::Unsupported && (self.detail == UNKNOWN_METHOD || self.detail.starts_with(PACKED_WITH))
+        self.code == Errc::Unsupported && {
+            let is_named = self.detail.starts_with(UNSUPPORTED) && self.detail.ends_with(" compression.");
+            self.detail == UNKNOWN_METHOD || is_named
+        }
+    }
+    /// Whether a file was left out although nothing is known to be wrong with it: Furl doesn't know how it is packed, or it has a password of its own.
+    pub fn leaves_it_open(&self) -> bool {
+        self.is_unknown_method() || matches!(self.code, Errc::PasswordRequired | Errc::WrongPassword)
     }
 }
-const UNKNOWN_METHOD: &str = "This archive uses a method that Furl does not support.";
-const PACKED_WITH: &str = "This archive is packed with";
+/// How the errors begin that are Furl's own fault, or perhaps that of a disk that does not keep what is written. Tests look for these words, so nobody writes them anywhere else.
+pub const INTERNAL_ERROR: &str = "Internal Furl error";
+pub const PART_SKIPPED: &str = "Furl encountered an internal error and skipped part of this file.";
+pub const NOT_READ_BACK: &str = "Furl couldn't read back the data it wrote. The archive hasn't changed.";
+pub const NOT_VERIFIED: &str =
+    "Furl couldn't verify the new archive and discarded it. Try a different compression level.";
+/// For files that were there already when a damaged archive was extracted, if it can't tell which of its files are right.
+pub const OLDER_ONES_STAY: &str = "Furl didn't replace existing files, because recovered files may be damaged. To get them all, extract to an empty folder.";
+/// For a file with a password that is not right, in archives that cannot tell these two apart. Others have shown that the password is the right one for them.
+pub const DAMAGED_OR_LOCKED: &str = "This file is damaged, or it has a different password.";
+/// If nothing at all has come out of a damaged archive.
+pub const NOTHING_RECOVERED: &str = "Furl couldn't recover any of the files. Existing files weren't changed.";
+impl Error {
+    /// Whether it is one of these.
+    pub fn is_internal(&self) -> bool {
+        let text = self.to_string();
+        [INTERNAL_ERROR, PART_SKIPPED, NOT_READ_BACK, NOT_VERIFIED].iter().any(|words| text.contains(words))
+    }
+}
+const UNKNOWN_METHOD: &str = "Furl doesn't support this archive's compression method.";
+const UNSUPPORTED: &str = "Furl doesn't support ";
 impl std::error::Error for Error {}
 /// One readable sentence for a message box or the console.
 impl fmt::Display for Error {
@@ -110,15 +137,16 @@ impl fmt::Display for Error {
             }
             Errc::AlreadyExists => write!(f, "{name} already exists."),
             Errc::DiskFull => f.write_str("There is not enough space on the disk."),
-            Errc::NotAnArchive => write!(f, "{name} is not an archive that Furl can open."),
+            Errc::NotAnArchive => write!(f, "Furl can't open {name} as an archive."),
             Errc::UnsupportedVersion => write!(f, "{name} was made by a newer version of Furl."),
             Errc::Corrupt => write!(f, "{name} is damaged."),
             Errc::PasswordRequired => write!(f, "{name} is protected with a password."),
+            Errc::WrongPassword if !self.detail.is_empty() => f.write_str(&self.detail),
             Errc::WrongPassword => f.write_str("The password is not correct."),
             Errc::OutOfMemory => f.write_str("There is not enough memory."),
             Errc::InvalidArgument if self.detail.is_empty() => f.write_str("The request is not valid."),
             Errc::Unsupported if self.detail.is_empty() => {
-                write!(f, "{name} needs something that Furl does not support.")
+                write!(f, "{name} requires a feature Furl doesn't support.")
             }
             Errc::InvalidArgument | Errc::Unsupported => f.write_str(&self.detail),
             Errc::Io => {
@@ -300,21 +328,15 @@ const fn format(
 }
 /// What `create()` can make, Furl's own format first.
 pub static CREATABLE_FORMATS: [FormatInfo; 9] = [
-    format(Format::Furl, "Furl", ".furl", "Small and quick, hides names behind the password", [true; 3]),
-    format(
-        Format::SelfExtracting,
-        "Self-extracting",
-        SELF_EXTRACTING,
-        "Unpacks itself, for people without Furl",
-        [true; 3],
-    ),
-    format(Format::Zip, "ZIP", ".zip", "Opens everywhere without any program", [true, false, true]),
+    format(Format::Furl, "Furl", ".furl", "A password also protects file names", [true; 3]),
+    format(Format::SelfExtracting, "Self-extracting", SELF_EXTRACTING, "Runs on Windows without Furl", [true; 3]),
+    format(Format::Zip, "ZIP", ".zip", "Works with most operating systems", [true, false, true]),
     format(Format::SevenZip, "7z", ".7z", "For people who use 7-Zip", [true, true, false]),
-    format(Format::TarGz, "TAR.GZ", ".tar.gz", "Usual on Linux and macOS", [false; 3]),
+    format(Format::TarGz, "TAR.GZ", ".tar.gz", "Common on Linux and macOS", [false; 3]),
     format(Format::TarXz, "TAR.XZ", ".tar.xz", "For Linux, smaller but slower", [false; 3]),
     format(Format::TarZst, "TAR.ZST", ".tar.zst", "For Linux, small and quick", [false; 3]),
     format(Format::TarBz2, "TAR.BZ2", ".tar.bz2", "For older Linux systems", [false; 3]),
-    format(Format::Tar, "TAR", ".tar", "Only puts files together", [false; 3]),
+    format(Format::Tar, "TAR", ".tar", "Groups files without compression", [false; 3]),
 ];
 /// None for `Format::Other`.
 pub fn find_format(format: Format) -> Option<&'static FormatInfo> {
@@ -509,6 +531,8 @@ pub struct CreateOptions {
     pub only_new: bool,
     /// For archives that keep versions: reads all files, also those whose size and date are as before.
     pub read_all: bool,
+    /// Unpacks everything in the new archive before it takes its place, and compares the checksums. If anything is not as it should be, all stays as it was. Of another version: what it adds.
+    pub prove: bool,
     pub links_outside: LinksOutside,
 }
 impl Default for CreateOptions {
@@ -525,6 +549,7 @@ impl Default for CreateOptions {
             keep_existing: false,
             only_new: false,
             read_all: false,
+            prove: false,
             links_outside: LinksOutside::Follow,
         }
     }
@@ -573,6 +598,16 @@ pub struct Skipped {
     pub reason: Error,
 }
 
+/// What people have to know who read an archive from a disk that does not read all of it.
+pub const DISK_FAILS: &str = "The disk this archive is on is failing. Copy important files to another disk first.";
+
+/// What people have to know if a file came out wrong once, and right the second time.
+pub const MEMORY_FAILS: &str = if cfg!(windows) {
+    "A file only unpacked correctly on the second try. This PC's memory may be faulty. To test it, search for \"Windows Memory Diagnostic\" in the Start menu."
+} else {
+    "A file only unpacked correctly on the second try. This PC's memory may be faulty. You can test it with Memtest86+."
+};
+
 #[derive(Clone, Default, Debug)]
 pub struct Stats {
     /// Uncompressed bytes.
@@ -580,9 +615,15 @@ pub struct Stats {
     /// Archive size in bytes.
     pub bytes_packed: u64,
     pub files: u32,
+    /// Of these files those that were there already with the same contents, see `ExtractOptions::compare`.
+    pub unchanged: u32,
     pub folders: u32,
     pub seconds: f64,
     pub skipped: Vec<Skipped>,
+    /// The disk with the archive could not read all of it, and that is rarely the last place. Whoever shows this to people says `DISK_FAILS`.
+    pub disk_fails: bool,
+    /// Something went wrong although all that the disk has read was right, and did not when it was done once more. Whoever shows this to people says `MEMORY_FAILS`.
+    pub memory_fails: bool,
     /// Links that lead out of everything that was packed. What becomes of them is up to `CreateOptions::links_outside`, and with `Ask` to the answers: either what they lead to is in the archive, or they are not.
     pub links_outside: Vec<LinkOutside>,
     /// What was made or changed.
@@ -629,6 +670,8 @@ pub struct Entry {
     pub attributes: u32,
     /// 64-bit content hash; 0 in archives of other kinds.
     pub checksum: u64,
+    /// Where its contents begin among those of all files, in archives of Furl's own kind. What begins at the same place is the same, but not the other way round: see `Archive::same()`.
+    pub start: u64,
 }
 impl Entry {
     pub fn is_folder(&self) -> bool {
@@ -654,6 +697,24 @@ pub struct Version {
     pub added: u64,
     /// Files that could not be read then.
     pub left_out: u32,
+}
+
+/// What has become of a file from one version to another, see `differences()`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Change {
+    New,
+    /// It has other contents.
+    Changed,
+    /// The same contents are in another folder now, or have another name.
+    Moved,
+    Gone,
+}
+/// One of them, with its places in the two lists of entries. One that is new was nowhere before, and one that is gone is nowhere now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Difference {
+    pub change: Change,
+    pub before: Option<u32>,
+    pub after: Option<u32>,
 }
 
 /// What an image was made of, see `image()`.
@@ -772,8 +833,12 @@ pub struct ConflictInfo<'a> {
 #[derive(Clone)]
 pub struct ExtractOptions<'a> {
     pub threads: u32,
-    /// Asked once per existing file, never concurrently: before anything is written, and in the middle of the work about files that others have made meanwhile. None = replace.
+    /// Asked once per existing file, never concurrently: before anything is written, and in the middle of the work about files that others have made meanwhile, or that only looked like those in the archive. None = replace.
     pub on_conflict: Option<&'a (dyn Fn(&ConflictInfo<'_>) -> Conflict + Sync)>,
+    /// A file that is there already with the same contents stays, and nobody is asked about it. It only gets the time and the attributes. That is how somebody goes back to an earlier version of a
+    /// folder, and only what is different is written. Files of the same size are read for that, and if their checksum agrees as well, they are compared with what the archive has, byte by byte. Only for
+    /// Furl's own archives, as others do not say enough about the contents.
+    pub compare: bool,
     /// A folder that is cut off the paths, for example the one being browsed. What does not lie in it is left out.
     pub strip_prefix: String,
     pub restore_times: bool,
@@ -786,6 +851,7 @@ impl Default for ExtractOptions<'_> {
         Self {
             threads: 0,
             on_conflict: None,
+            compare: true,
             strip_prefix: String::new(),
             restore_times: true,
             restore_attributes: true,
@@ -813,6 +879,10 @@ pub trait Archive: Send + Sync {
     fn test_with_threads(&self, threads: u32, progress: Option<ProgressFn<'_>>, stop: &StopToken) -> Result<Stats>;
     /// Decodes one file into memory, stopping after `limit` bytes. For previews.
     fn read(&self, entry: u32, limit: u64) -> Result<Vec<u8>>;
+    /// Which of these files, all of some version of this archive, have the same contents. Their sizes and checksums alone do not say so.
+    fn same(&self, _files: &[&Entry], _stop: &StopToken) -> Result<Same> {
+        Ok(Same::default())
+    }
 }
 
 #[cfg(test)]

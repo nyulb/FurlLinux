@@ -132,7 +132,7 @@ def goal(results):
     for what, ours, theirs in (("larger than 7-Zip", furl["size"], seven["size"]), ("longer than zstd to pack", min(furl["pack"]), min(zstd["pack"])),
                                ("longer than zstd to unpack", min(furl["unpack"]), min(zstd["unpack"]))):
         if ours >= theirs:
-            missing.append(f"{100 * (ours / theirs - 1):.1f} % {what}")
+            missing.append(f"{100 * (ours / theirs - 1):.1f}% {what}")
     return missing
 
 
@@ -321,7 +321,7 @@ def main():
             lines += [f"### {title}", "", "| | size | of original | pack: best / middle | MB/s | unpack: best / middle | MB/s | memory pack / unpack |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
             for name, r in results.items():
                 p, u = min(r["pack"]), min(r["unpack"])
-                lines.append(f"| {name}{'' if r['runs'] else ' *'} | {r['size']:,} | {100 * r['size'] / raw:.2f} % | {p:.3f} / {statistics.median(r['pack']):.3f} s | {raw / p / 1e6:,.0f} | "
+                lines.append(f"| {name}{'' if r['runs'] else ' *'} | {r['size']:,} | {100 * r['size'] / raw:.2f}% | {p:.3f} / {statistics.median(r['pack']):.3f} s | {raw / p / 1e6:,.0f} | "
                              f"{u:.3f} / {statistics.median(r['unpack']):.3f} s | {raw / u / 1e6:,.0f} | {r['memory'] / 1e6:,.0f} / {r['memory_x'] / 1e6:,.0f} MB |")
             lines.append("")
             print("\n".join(lines[-len(results) - 5:]), flush=True)

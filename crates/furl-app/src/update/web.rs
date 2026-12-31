@@ -26,7 +26,7 @@ impl Answer {
         if !self.error.is_empty() {
             return Some(self.error.clone());
         }
-        (!self.good()).then(|| t!("GitHub does not answer (error {}).", self.status))
+        (!self.good()).then(|| t!("GitHub returned error {}.", self.status))
     }
 }
 
@@ -66,13 +66,13 @@ impl Drop for Handle {
 fn describe(e: &Error) -> String {
     // the lower half of what Windows makes of an error of its own
     match e.code().0 as u32 & 0xffff {
-        ERROR_WINHTTP_TIMEOUT => t!("The server did not answer in time.").into(),
+        ERROR_WINHTTP_TIMEOUT => t!("The request timed out.").into(),
         ERROR_WINHTTP_NAME_NOT_RESOLVED | ERROR_WINHTTP_CANNOT_CONNECT => {
-            t!("GitHub cannot be reached. Check the internet connection.").into()
+            t!("Couldn't reach GitHub. Check your internet connection.").into()
         }
         ERROR_WINHTTP_CONNECTION_ERROR => t!("The connection was interrupted.").into(),
-        ERROR_WINHTTP_SECURE_FAILURE => t!("There is no secure connection to the server.").into(),
-        code => t!("The network does not work (error {}).", code),
+        ERROR_WINHTTP_SECURE_FAILURE => t!("Furl couldn't connect to the server securely.").into(),
+        code => t!("Network error {}.", code),
     }
 }
 const STOPPED: &str = "The download was stopped.";

@@ -1,18 +1,21 @@
 //! Hostile archives of other kinds: ZIP, TAR, GZIP and 7z files put together from random parts. Their checksums are right,
 //! but sizes, offsets, names, kinds and flags often are not. The engine may refuse them. It must not crash or hang, list
 //! names that lead elsewhere or come twice, write outside the chosen folder, keep quiet about files that are missing, or
-//! change or lose anything in an update that only adds a file.
+//! change or lose anything in an update that only adds a file. All of that goes for a disk that does not read some places as well, and there
+//! nothing may come out that is wrong.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use furl_engine::archive::io::key_of;
+use furl_engine::archive::io::{BadDisk, key_of, pretend_bad, repair};
 use furl_engine::archive::other::crc32;
 use furl_engine::archive::other::pack::{Method, pack_part};
 use furl_engine::{Archive, CreateOptions, Level, StopToken, UpdateRequest};
-use furl_tests::{Quietly, Rng, change, input, open_with};
+use furl_tests::handmade::{self, Lz4, join};
+use furl_tests::{BAD_SECTOR, Files, Quietly, Rng, change, files_in, input, open_with};
 
 use crate::desk::files_below;
+use crate::leftovers::refused;
 use crate::watch::{
     allow_more_memory, begin_case, check, clear, count as tally, end_case, literal, note, options, print_tally,
     run_cases, save_file,
@@ -416,6 +419,46 @@ fn gzip(rng: &mut Rng) -> Bytes {
     all.0
 }
 
+/// Frames for LZ4. Where there are checksums they are right for what has been spoiled before, so that it gets as far as possible.
+fn lz4(rng: &mut Rng) -> Bytes {
+    let mut all = out();
+    for _ in 0..1 + rng.below(3) {
+        let data = if rng.one_in(3) { some_data(rng) } else { tar(rng) };
+        let mut b = match rng.below(8) {
+            0 => handmade::old_lz4(&data),
+            1 => join(&[
+                &(0x184d_2a50 + rng.below(16) as u32).to_le_bytes(),
+                &spoiled(9, 5, rng).to_le_bytes()[..4],
+                &noise(9, rng),
+            ]),
+            2 => {
+                // a block of anything
+                let (flags, block) =
+                    (0x40 | (rng.below(16) as u8) << 2 | u8::from(rng.one_in(20)), some_noise(400, rng));
+                let head = [flags, *rng.pick(&[0x40, 0x50, 0x60, 0x70, 0x70, 0xf0])];
+                let mut o = out();
+                o.n(handmade::LZ4.into(), 4).b(head).n(u64::from(handmade::xxh32(&head) >> 8), 1);
+                o.n(spoiled(block.len() as u64, 10, rng), 4).b(&block);
+                if flags & 16 != 0 {
+                    o.n(handmade::xxh32(&block).into(), 4);
+                }
+                o.n(0, 4);
+                o.0
+            }
+            _ => handmade::lz4(&data, Lz4 { flags: (rng.below(16) as u8) << 2, blocks: 4 + rng.below(4) as u8 }),
+        };
+        for _ in 0..if rng.one_in(2) { rng.below(4) } else { 0 } {
+            let at = rng.below(b.len());
+            b[at] ^= 1 << rng.below(8);
+        }
+        if rng.one_in(20) {
+            b.truncate(rng.below(b.len() + 1));
+        }
+        all.b(b);
+    }
+    all.0
+}
+
 /// The first byte tells with its upper bits how many more there are.
 fn count(v: u64, rng: &mut Rng) -> Bytes {
     let v = spoiled(v, 100, rng);
@@ -495,6 +538,40 @@ fn seven_zip(rng: &mut Rng) -> Bytes {
     file.0
 }
 
+/// Whether something in there is packed in less than nothing: the content is stored, and the header says that this takes fewer bytes than it has. The library of the system never comes back
+/// if it has to pass over a file in there, and nobody can end that. There is no such archive, unless somebody makes one up: a checksum looks after the header.
+fn is_endless(file: &[u8]) -> bool {
+    let number = |at: &mut usize| -> Option<u64> {
+        let (first, mut value) = (*file.get(*at)?, 0);
+        *at += 1;
+        for k in 0..8 {
+            let bit = 0x80 >> k;
+            if first & bit == 0 {
+                return Some(value | u64::from(first & (bit - 1)) << (8 * k));
+            }
+            value |= u64::from(*file.get(*at)?) << (8 * k);
+            *at += 1;
+        }
+        Some(value)
+    };
+    let look = || {
+        let place = u64::from_le_bytes(file.starts_with(b"7z\xbc\xaf").then_some(file.get(12..20)?)?.try_into().ok()?);
+        let header = usize::try_from(place).ok()?.checked_add(32)?;
+        let mut at = header + file.get(header..)?.starts_with(b"\x01\x04\x06").then_some(3)?;
+        number(&mut at)?;
+        number(&mut at)?;
+        at += file.get(at..)?.starts_with(b"\x09").then_some(1)?;
+        let packed = number(&mut at)?;
+        at += file.get(at..)?.starts_with(b"\0\x07\x0b").then_some(3)?;
+        number(&mut at)?;
+        at += 1;
+        number(&mut at)?;
+        at += file.get(at..)?.starts_with(b"\x01\0\x0c").then_some(3)?;
+        Some(packed < number(&mut at)?)
+    };
+    look() == Some(true)
+}
+
 // ---- what the engine makes of them
 
 /// Whether a path stays below the folder it is put into, and means nothing special to Windows.
@@ -515,7 +592,13 @@ fn contents_of(a: &dyn Archive) -> BTreeMap<String, Option<Bytes>> {
         })
         .collect()
 }
-fn examine(base: &Path, file: &Path, bytes: &[u8]) {
+/// Names and sizes, and the contents. None if it cannot be opened.
+type Known = Option<(Vec<(String, u64)>, BTreeMap<String, Option<Bytes>>)>;
+fn list_of(a: &dyn Archive) -> Vec<(String, u64)> {
+    a.entries().iter().map(|e| (e.path.clone(), e.size)).collect()
+}
+/// `right`: what is in there according to a disk that reads everything. `cut`: what comes out if the file ends where the disk refuses to go on, for what is packed as a whole.
+fn examine(base: &Path, file: &Path, bytes: &[u8], right: &Known, cut: &Option<Files>) {
     note("open");
     let a = match open_with(file, "") {
         Ok(a) => a,
@@ -533,6 +616,9 @@ fn examine(base: &Path, file: &Path, bytes: &[u8]) {
     if size > 200_000_000 {
         return; // only the time it takes would be of interest
     }
+    if is_endless(bytes) {
+        return tally("the system's library would never end");
+    }
     note("test");
     let sound = a.check().is_ok();
     let outer = base.join("outer");
@@ -545,11 +631,29 @@ fn examine(base: &Path, file: &Path, bytes: &[u8]) {
     let told = r.as_ref().is_ok_and(|r| there + r.skipped.len() >= files);
     check(told || r.is_err(), "files are missing, and nobody says so");
     check(!sound || r.is_ok(), "test() finds nothing, but extract() fails");
+    if let Some(cut) = cut {
+        // it comes to an end there: what is in front of the place is right, and nobody can say anything about the rest
+        let there = files_in(&to);
+        for (name, data) in &there {
+            check(cut.get(name) == Some(data), format!("{name:?} is not what comes out of a file that ends there"));
+        }
+        check(there.len() == cut.len(), format!("{} files instead of {}", there.len(), cut.len()));
+        tally("compared with one that is cut off");
+    }
     clear(&outer);
     _ = fs::remove_dir(&outer);
 
     note("read");
     let before = contents_of(&*a);
+    if let Some((list, right)) = right
+        && list_of(&*a) == *list
+    {
+        for (name, data) in before.iter().filter_map(|(name, data)| Some((name, data.as_ref()?))) {
+            let is_right = right.get(name).is_none_or(|x| x.as_ref().is_none_or(|x| x == data));
+            check(is_right, format!("{name:?} is wrong, because the disk has not read all of it, and nobody says so"));
+        }
+        tally("compared with a good disk");
+    }
     let can_change = a.info().can_change;
     drop(a);
     if !can_change {
@@ -557,7 +661,10 @@ fn examine(base: &Path, file: &Path, bytes: &[u8]) {
     }
     note("update");
     let u = UpdateRequest { add: vec![input(base.join("more.txt"), "zz more.txt")], ..Default::default() };
-    if change(file, &u, &CreateOptions::default()).is_err() {
+    let done = change(file, &u, &CreateOptions::default());
+    // a new file lies somewhere else on the disk
+    repair(file);
+    if done.is_err() {
         check(fs::read(file).unwrap() == bytes, "was changed although the update failed");
         return;
     }
@@ -585,7 +692,8 @@ fn examine(base: &Path, file: &Path, bytes: &[u8]) {
 
 pub fn run(seconds: f64) {
     type Make = fn(&mut Rng) -> Bytes;
-    const KINDS: [(&str, Make); 4] = [("a.zip", zip), ("a.tar", tar), ("a.tar.gz", gzip), ("a.7z", seven_zip)];
+    const KINDS: [(&str, Make); 5] =
+        [("a.zip", zip), ("a.tar", tar), ("a.tar.gz", gzip), ("a.tar.lz4", lz4), ("a.7z", seven_zip)];
     let base = literal(&options().folder).join("formats");
     fs::create_dir_all(&base).unwrap();
     save_file(&base.join("more.txt"), b"xxxxx");
@@ -601,9 +709,37 @@ pub fn run(seconds: f64) {
         if options().keep {
             save_file(&base.join("as it was"), &bytes);
         }
+        let by_disk = rng.one_in(3) && !bytes.is_empty();
+        let (mut right, mut cut) = (None, None);
+        if by_disk {
+            tally("on a bad disk");
+            let size = |a: &dyn Archive| a.entries().iter().fold(0u64, |n, e| n.saturating_add(e.size));
+            let known = |bytes: &[u8]| {
+                save_file(&file, bytes);
+                let a = open_with(&file, "").ok().filter(|a| size(&**a) < 50_000_000 && !is_endless(bytes));
+                a.map(|a| (list_of(&*a), contents_of(&*a)))
+            };
+            let places = refused(bytes.len(), 512, rng);
+            right = known(&bytes);
+            // what is packed as a whole comes to an end there; the engine asks for 4 KB at a time
+            if name.starts_with("a.tar.") && right.is_some() {
+                let end = places.iter().map(|x| x.start as usize / 4096 * 4096).min().unwrap();
+                save_file(&file, &bytes[..end]);
+                let to = base.join("cut");
+                cut = open_with(&file, "").ok().map(|a| {
+                    _ = a.extract_all(&to);
+                    files_in(&to)
+                });
+                clear(&to);
+                _ = fs::remove_dir(&to);
+                save_file(&file, &bytes);
+            }
+            pretend_bad(BadDisk { file: file.clone(), places, code: BAD_SECTOR, ..Default::default() });
+        }
         begin_case();
-        examine(&base, &file, &bytes);
+        examine(&base, &file, &bytes, &right, &cut);
         end_case();
+        repair(&file);
     });
     allow_more_memory(0);
     print_tally();

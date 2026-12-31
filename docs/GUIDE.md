@@ -1,124 +1,174 @@
 # Using Furl
 
-- [The app](#the-app) · [Right-click menu](#right-click-menu) · [Levels](#levels) · [Versions of a folder](#versions-of-a-folder) · [Archives that unpack themselves](#archives-that-unpack-themselves)
-- [Command line](#command-line) · [Other kinds of archives](#other-kinds-of-archives) · [Links](#links) · [Installing and updates](#installing-and-updates) · [Linux](#linux) · [Limits](#limits)
+[Windows app](#windows-app) · [File Explorer](#file-explorer) · [Compression levels](#compression-levels) · [Version history](#version-history) · [Self-extracting archives](#self-extracting-archives) · [Command line](#command-line) · [Supported formats](#supported-formats) · [Links](#links) · [Installation and updates](#installation-and-updates) · [Linux](#linux) · [Limits](#limits)
 
-## The app
+## Windows app
 
-Drop files on it to pack them ("furl"), or an archive to unpack it ("unfurl"). An archive opens like a folder: look around, search, open a file with a double click, drag files out or in, delete them. The roll on top shows in stripes what is inside.
+**Furl files into an archive.** Drag files or folders onto the home screen. Give the archive a name. Choose a format and where to save it, then click **Furl**. You can also start with **Furl files** and use **Add files** or **Add folder**.
 
-| | |
+**Open an archive.** Drag one archive onto the home screen or click **Open archive**. Browse the folders, search by name or double-click a file to open it. The colored bar at the top shows the mix of file types.
+
+**Unfurl files to a folder.** Select the files you want to extract, click **Unfurl** and choose a destination folder. To extract the entire archive, leave the selection empty. You can also drag files out of the archive.
+
+**Edit an archive.** Drag files into the open archive to add them. To remove an item from the archive, select it and click **Delete**. The original files on your computer stay where they are. Some formats are [read-only](#supported-formats).
+
+| Home screen | New archive |
 |---|---|
-| ![Home](images/home.png) | ![A new archive](images/create.png) |
+| ![Home screen with recent archives](images/home.png) | ![Choosing an archive format](images/create.png) |
 
-While it works, two meters show how much of the processor and of the memory it takes. **Pause** leaves the PC to you until you go on. **Background** goes on working, but everything else on the PC comes first. In the end you see what came of it.
+While Furl works, the progress window shows CPU and memory usage. Click **Pause** to stop temporarily and **Resume** to continue. Choose **Background** to keep Furl running at a lower priority so other apps have first access to the CPU and disk.
 
-In the settings: light, dark or like Windows, English or Chinese, a compact look, the usual level, where new archives go, how many threads it may use.
+In **Settings**, choose a light or dark theme or follow the Windows theme. You can also switch between English and Simplified Chinese, turn on **Compact UI**, set the default compression level and destination folder, and limit how many CPU threads Furl uses. **Test new archives** checks every new archive by extracting it once, before it replaces an old one.
 
-## Right-click menu
+## File Explorer
 
-"Furl" has everything in one entry. **Furl here** packs at once, **Furl into an archive...** asks for name and kind first. For archives there are **Unfurl here** and **Unfurl to...** A small window shows how far it is, and closes by itself when all went well.
+Right-click files or folders in File Explorer and open the **Furl** submenu.
 
-![The small window](images/small-window.png)
-
-On Windows 11 it is in the menu that opens first. The newest updates put all apps under "App extensions" there: "Customize menu", the last line, brings Furl up. A copy that you have not installed is under "Show more options".
-
-## Levels
-
-| | |
+| Command | What it does |
 |---|---|
-| **Fast** `-1` | for large amounts of data, when time matters most |
-| **Balanced** `-2` | the usual one |
-| **Maximum** `-3` | for what you keep or send: smaller, still quick to unpack |
-| **Ultra** `-4` | as small as it gets. Much slower, and whoever unpacks it has to do the same work again: that takes up to eight times as long as with Maximum. Off until you switch it on in the settings. It is new, so test an archive that matters once you have made it (`furl t`, or "Test archive") |
+| **Furl here** | Creates an archive next to the selected files using your saved settings. |
+| **Furl into an archive...** | Lets you choose a name, format and destination before creating the archive. |
+| **Unfurl here** | Extracts files into the same folder as the archive. |
+| **Unfurl to...** | Lets you choose where to extract the files. |
+| **Test archive** | Checks a `.furl` archive for errors without saving extracted files. |
 
-## Versions of a folder
+Furl shows progress in a small window. In **Settings**, choose how long the window stays open after a successful task.
 
-One archive can keep every state of a folder, like a backup. Only what has changed is read and stored: another version of 4,500 files takes less than a second. Any version can be looked at, extracted and forgotten again. If the PC goes off in the middle, all earlier versions are still there.
+![A small window showing extraction progress](images/small-window.png)
 
-<img alt="The versions that an archive keeps, with what each of them has added" src="images/versions.png" width="640">
+On Windows 11, look under **App extensions** if Furl isn't in the main menu. If you see **Customize menu**, you can use it to move Furl up. For the portable version, check **Show more options**.
 
-```
-furl s work.furl D:\Work              keep another version
-furl s work.furl D:\Work --keep 5     and only the latest five
-furl v work.furl                      list them
-furl x work.furl -v 3 -o D:\Old       unpack number 3
-furl f work.furl 1-9                  forget some
-```
+## Compression levels
 
-If a file cannot be read, or a whole drive is away, the new version has it as it was the last time, and Furl says so. `--keep` then deletes nothing until all is there again.
+| Level | When to use it |
+|---|---|
+| **Fast** `-1` | You need to compress a large folder quickly. |
+| **Balanced** `-2` | Start here for everyday use. This is the default. |
+| **Maximum** `-3` | You want a smaller archive that still extracts quickly. |
+| **Ultra** `-4` | You want the smallest archive and can wait longer to create and extract it. Extraction can take up to eight times as long as with Maximum. |
 
-## Archives that unpack themselves
+**Ultra is experimental.** To try it, turn on **Ultra level (experimental)** in **Settings**, then select **Ultra** when creating a `.furl` archive. Test important archives: turn on **Test new archives** in **Settings**, or add `--test` on the command line.
 
-Choose `.furl.exe` for a new archive. It unpacks itself on any PC with Windows 10 or 11, asks where to, and can open a file afterwards, such as a `setup.exe`. Windows warns about such programs from the internet, as nobody has signed them.
+## Version history
 
-<img alt="A self-extracting archive asks where its files go" src="images/self-extracting.png" width="460">
+A `.furl` archive can store multiple versions of a folder. Each time you save a version, Furl checks file sizes and modification dates and stores only the changes. If a save is interrupted, you can still open earlier versions.
 
-`photos.furl.exe -s -o D:\Restored` works without a window, `-?` lists what else it can do.
+Turn on **Keep versions** when creating the archive. To save another version, open the archive and choose **Versions** → **New version...**. Check the source files and folders before you save.
+
+To restore an earlier version, select it under **Versions** and click **Unfurl to...**. Choose a new folder if you want to compare the restored files with your current copies. If you unfurl over your current files, Furl only writes the ones that are different. Deleting a version permanently removes any files stored only in that version.
+
+To see what changed, select a version and click **Changes**. Furl compares it with the version before. Select two versions to compare them with each other.
+
+<img alt="Version history showing the date and amount of data added by each backup" src="images/versions.png" width="640">
+
+| Task | Command |
+|---|---|
+| Save a version of a folder | `furl s work.furl D:\Work` |
+| Save a version and keep the five most recent versions | `furl s work.furl D:\Work --keep 5` |
+| List saved versions | `furl v work.furl` |
+| Show what changed in version 3 | `furl v work.furl 3` |
+| Show what changed between versions 1 and 3 | `furl v work.furl 1 3` |
+| Extract version 3 | `furl x work.furl -v 3 -o D:\Old` |
+| Delete versions 1 through 9 | `furl f work.furl 1-9` |
+
+**If a drive is disconnected or a file can't be read**, Furl reports the problem and reuses the previous copy when available. It skips automatic deletion for that backup, even if you specified `--keep`. If you're backing up multiple folders with the same name, some files may be available only in [earlier versions](ROADMAP.md#known-limitations).
+
+To save time, Furl only reads files that are new or may have changed. In [rare cases](ROADMAP.md#known-limitations), it can miss a change if the size and modification date stayed the same, for example on a network drive. Use `--read-all` to have Furl reread every file.
+
+## Self-extracting archives
+
+To share files with someone who uses Windows 10 or 11 and doesn't have Furl, choose **Self-extracting** (`.furl.exe`) as the archive format. The recipient runs the file, chooses a destination and clicks **Unfurl**.
+
+You can suggest a file to open after extraction, such as `setup.exe`. To extract the files without opening the suggested file, clear **Open … afterwards** before clicking **Unfurl**.
+
+A self-extracting archive is a Windows program. Windows may warn about the unsigned executable. To inspect the contents without running it, open Furl first and use **Open archive**.
+
+<img alt="Self-extracting archive with a destination folder and an option to open harbour.exe" src="images/self-extracting.png" width="460">
+
+Run `photos.furl.exe -?` for help.
+
+**Silent extraction overwrites existing files without asking.** Choose an empty destination folder before running `photos.furl.exe -s -o D:\Restored`. With `furl x`, the `-s` flag has a different meaning. It skips existing files.
+
+With `-s`, a self-extracting archive returns `0` for success, `1` for an error, `2` for invalid arguments and `3` if the password is missing or wrong.
 
 ## Command line
 
-```
-furl a photos.furl D:\Photos          pack, or add to an archive
-furl a photos.furl.exe D:\Photos      make an archive that unpacks itself
-furl x photos.furl -o D:\Restored     unpack
-furl l photos.furl                    list
-furl t photos.furl                    test
-furl d photos.furl "old/*"            delete from it
-furl i photos.furl                    what kind of archive it is
-furl m backup.furl D:                 experimental: an image of a whole drive, as administrator; it comes out as a virtual disk (.vhdx)
-furl m system.furl C: --disk          the same with all of the disk that the drive lies on
-```
+Run `furl` without arguments for the full command list. The examples use Windows paths.
 
-| | |
+| Task | Command |
 |---|---|
-| `-1` to `-4` | the level |
-| `-p PASSWORD` | lock it, or open a locked one |
-| `-x PATTERN` | leave something out |
-| `-t N` | use only so many threads |
-| `--background` | let everything else on the PC go first |
-| `--links-outside skip` | leave out links that lead to something outside of the folder |
+| Create an archive or add files to it | `furl a photos.furl D:\Photos` |
+| Create a self-extracting archive on Windows | `furl a photos.furl.exe D:\Photos` |
+| Extract an archive | `furl x photos.furl -o D:\Restored` |
+| List files | `furl l photos.furl` |
+| Test an archive | `furl t photos.furl` |
+| Delete entries matching a pattern | `furl d photos.furl "old/*"` |
+| Show archive details | `furl i photos.furl` |
 
-It ends with 0 if all went well, 1 if something failed or was left out, 2 if the command makes no sense, 130 after Ctrl+C. `furl` alone lists everything.
+### Common options
 
-## Other kinds of archives
+| Option | Effect |
+|---|---|
+| `-1` through `-4` | Choose a [compression level](#compression-levels). `-0` stores files without compressing them. |
+| `-p PASSWORD` | Encrypt a new archive or supply the password for an existing one. |
+| `-x PATTERN` | Exclude matching paths. |
+| `-t N` | Limit Furl to N threads. |
+| `--background` | Let other apps use the CPU and disk first. |
+| `--test` | Test a new archive before it replaces the old one. If anything is wrong, nothing changes. |
+| `--links-outside skip` | Skip links that point outside the selected files and folders. |
+| `-s` with `furl x` | Skip existing files. |
+| `-y` with `furl x` | Overwrite existing files without asking. |
 
-The name of a new archive decides what it becomes.
+**Exit codes** are `0` for success, `1` for an error or skipped files, `2` for invalid arguments and `130` for cancellation with Ctrl+C.
 
-| | open and test | make and change | passwords |
+### Disk images on Windows
+
+Disk imaging is experimental and requires administrator privileges for physical drives. Furl extracts the image as a virtual disk (`.vhdx`).
+
+- `furl m backup.furl D:` saves an image of drive D.
+- `furl m system.furl C: --disk` saves the entire physical disk that contains drive C.
+
+## Supported formats
+
+Furl chooses the archive format from the file extension. For example, `photos.zip` creates a ZIP archive.
+
+| Format | Open and test | Create and edit | Password support |
 |---|---|---|---|
-| Furl (`.furl`, `.furl.exe`) | yes | yes | yes, names included |
-| ZIP | yes | yes | yes |
-| 7z | yes | yes | yes, names included |
-| TAR, TAR.GZ, TAR.BZ2, TAR.XZ | yes | yes | |
-| TAR.ZST | yes | on Windows 11 and Linux | |
-| RAR, ISO, CAB, LZH, WIM, DEB, RPM, MSI, DMG, VHD and others | yes | | open |
-| single files with gzip, bzip2, xz, zstd | yes | | |
+| Furl (`.furl`, `.furl.exe`) | Yes | Yes | Yes, including file names |
+| ZIP | Yes | Yes | Yes, file names remain visible |
+| 7z | Yes | Yes | Yes, including file names |
+| TAR, TAR.GZ, TAR.BZ2, TAR.XZ | Yes | Yes | No |
+| TAR.ZST | Yes | Windows 11 and Linux | No |
+| RAR, ISO, CAB, LZH, WIM, DEB, RPM, MSI, DMG, VHD and others | Yes | No | Open encrypted archives where supported |
+| Individual gzip, bzip2, xz, zstd and lz4 files | Yes | No | No |
 
-They are packed with all cores as well. RAR archives can only be made by WinRAR, as its licence says. TAR and ISO files have no checksums for their contents, so nobody can tell whether those are damaged; Furl says so when it tests them.
+For formats such as TAR and ISO that lack checksums for file contents, **Test** can tell you whether Furl could read the files. It can't verify that every file is intact.
 
-ZIP is read by Furl itself. For the others it takes the library of Windows and `7z.dll` of [7-Zip](https://www.7-zip.org), which has to lie beside the program. 7z archives from a 7-Zip with additional codecs open if they are packed with Zstandard.
+Furl reads ordinary ZIP files directly. On Windows, it uses system libraries and the bundled [7-Zip](https://www.7-zip.org) library for other formats. Keep `7z.dll` in the same folder as Furl. Furl can also open 7z archives compressed with Zstandard.
 
 ## Links
 
-A link in a folder can lead to something that you do not want to pass on. Before anything from outside of the folder gets into an archive, the app shows you these links and asks. On the command line Furl follows them and says so; `--links-outside skip` leaves them out.
+On Windows, a link inside a folder can point to files outside it. The app shows those paths and asks whether to include the linked files. Choose **Leave out** to exclude them.
 
-![Furl asks whether to include what links lead to](images/links.png)
+![Furl asks whether to include files outside the selected folder](images/links.png)
 
-Links in archives of other kinds are not unpacked, and Furl names them.
+The command-line tool follows these links by default and reports them. Use `--links-outside skip` to exclude them or `--links-outside ask` for a prompt in an interactive terminal.
 
-## Installing and updates
+On Windows, Furl never creates links when it extracts an archive. If an archive in another format contains links, Furl skips them and lists them. On Linux, Furl stores links as links and creates them again when you extract the archive, also from other formats.
 
-Furl goes into Program Files. The installer asks about the right-click menu, opening `.furl` files, "Open with" for other archives, and the `furl` command; most of that can be changed in the settings later.
+## Installation and updates
 
-At most once a day Furl asks GitHub for the newest version, and sends nothing but its own number. Nothing is downloaded before you press the button, and nothing is installed whose signature is not right. A switch in the settings turns that off.
+The Windows installer puts Furl in Program Files. You can add Furl to the right-click menu, associate `.furl` files with Furl, include other formats in **Open with**, and add the `furl` command to PATH. You can change Explorer integration later in **Settings**.
 
-To go back to an older version, uninstall the newer one first. Archives made with 1.6 or later need 1.6.
+By default, Furl checks GitHub for updates at startup, at most once a day. You can turn off automatic checks in **Settings**. Furl downloads the installer when you choose **Update now** and verifies the update before installing it. If you use the portable version, download the new release manually.
+
+To install an older version, uninstall the current one first. Check [archive compatibility](#limits) before downgrading.
 
 ## Linux
 
-The command line tool runs on every distribution with glibc 2.17 or newer (nearly all since 2014, but not Alpine). `.furl` needs nothing else. Other kinds of archives take `libarchive.so.13` and `7z.so`, if the system has them. Rights of files and symbolic links are kept, owners and access lists are not.
-There is a package for ARM64 as well, for servers and small computers with such a processor.
+The command-line tool requires glibc 2.17 or later. Choose the x86-64 build for processors with AVX2 and BMI2 or the ARM64 build for processors with CRC32 instructions. It doesn't need additional archive libraries for `.furl` files. Support for other formats depends on `libarchive.so.13` and `7z.so`.
+
+On Linux, `.furl` archives preserve file permissions and symbolic links. They don't preserve file ownership or access control lists.
 
 **The app** comes from the sources: `./install-linux.sh` builds and installs it for the user, with `--menus` also in the right-click menu of KDE's file manager. It needs a desktop with Wayland, and shows its texts in Noto Sans, Chinese ones in Noto Sans CJK.
 It is at home in KDE Plasma: file dialogs, colours, the progress on the taskbar, the menu of Dolphin and dragging files out into any folder are those of the desktop; others have most of that. While a job runs the PC does not go to sleep by itself, and if it is
@@ -126,8 +176,10 @@ switched off, the job clears up first. `Background` takes systemd to leave the p
 
 ## Limits
 
-- Archives made by Furl 1.6 or a later version need Furl 1.6 at least. It opens all that older versions have made.
-- Furl opens archives in several parts, but does not make them.
-- A damaged place in an archive costs all files that need it. All others come out, and Furl names those that are lost.
-- **Memory:** a folder of 5.9 GB took, with 24 threads, 1.1 GB to pack at `-1`, 1.5 GB at `-2`, 2.0 GB at `-3` and 2.4 GB at `-4`, and up to 2.3 GB to unpack. Fewer threads take less: with four (`-t 4`) it was 1.3 GB at `-2`.
-- Owners, access lists and other names of the same file (hard links) are not kept as such.
+- **Compatibility.** Opening a `.furl` archive created by Furl 1.6 requires Furl 1.6 or later. Furl 1.6 can open earlier archives. Adding a version to an older archive upgrades its format. You'll need Furl 1.6 or later to open it afterward.
+- **Split archives.** Furl can open multipart archives but can't create them.
+- **Damage.** If part of an archive is damaged, or the disk can't read it, Furl may lose the files stored there. It extracts everything else it can and lists the files it couldn't recover. TAR archives such as `.tar.gz` have no checksum for each file, so Furl can only tell you that the archive is damaged. Check the files that come out of it.
+<!-- evidence: memory-used -->
+- **Memory.** In a test with a 5.9 GB folder and 24 threads, Furl used 1.4 GB at Fast, 1.6 GB at Balanced, 2.2 GB at Maximum and 2.7 GB at Ultra. Extraction used up to 2.2 GB. Fewer threads need less memory: compressing 189 MB of programs at Balanced took 490 MB with four threads (`-t 4`) instead of 727 MB.
+<!-- end -->
+- **File metadata.** Furl keeps the date of the last change and basic attributes. It doesn't preserve creation dates, file ownership, access control lists, alternate data streams, extended attributes or hard link relationships.

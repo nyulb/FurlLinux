@@ -1,6 +1,6 @@
 # Contributing to Furl
 
-For people and for AI agents. Both are welcome; Furl itself is developed with the help of one. Everybody keeps to the [code of conduct](CODE_OF_CONDUCT.md). What counts is the same for all: **one problem at a time, shown to be real, and a change that fits the project.**
+We welcome contributions from people and from AI agents; Furl itself is developed with the help of one. **Focus on one reproducible problem per pull request, and explain how you tested the fix.** Everyone follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## What helps most
 
@@ -61,7 +61,7 @@ Not checked  what you do not know
 Every claim is checked, also for whether it fits the project. That can take some days. Code from outside is read, not run, before it is accepted. What is right may be merged as it is, or written anew so that it fits the rest; then the pull request
 is closed and the commit names whoever found the problem. If only a part is right, that part is taken.
 
-## What looks like a mistake here and is none
+## Intentional behavior and compatibility constraints
 
 These have all been reported before:
 
@@ -71,7 +71,7 @@ These have all been reported before:
 - **No check in an innermost loop.** The numbers have been checked where they were read. An additional one needs a case, and a measurement.
 - **A reparse point is not always a link.** On a volume with deduplication nearly every file has one, and so have files in cloud folders. Whoever leaves them all out loses files.
 - **On Windows, files go through links that are already in the folder somebody extracts to.** That folder belongs to whoever chose it. What an archive brings along never leads out of it.
-- **Equal names in an archive.** Furl 1.1 could write such ones, and they have to open.
+- **Duplicate file names in an archive.** Furl 1.1 could write them, so they have to open.
 - **`7z.dll` beside the program comes before that of an installed 7-Zip.** It is the one that Furl was tested with.
 - **Archives with copies that overlap a little are opened** (`cut_overlaps`). Furl 1.5.0 has made some. It never makes new ones.
 - **Up to Furl 1.5, the header is not covered by the password.** Whoever changes it without the password can keep the archive from opening, or at most lead to an earlier index that is still in the file, see [issue 9](https://github.com/rockenrooster/Furl/issues/9). Since 1.6 Furl notices.

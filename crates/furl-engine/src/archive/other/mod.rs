@@ -7,6 +7,7 @@
 mod borrowed;
 mod catalog;
 mod library;
+mod lz4;
 mod open;
 pub mod pack;
 #[allow(clippy::unnecessary_cast, clippy::useless_conversion)] // numbers of C have other sizes elsewhere
@@ -22,8 +23,8 @@ mod zip;
 mod zip_archive;
 mod zip_writer;
 
-pub use library::pretend_old;
-pub use open::{Other, open};
+pub use library::{library_version, pretend_old};
+pub use open::{Other, open, open_to_change};
 pub use pack::can_make;
 pub use seven_zip::SevenZip;
 pub use volumes::other_parts;

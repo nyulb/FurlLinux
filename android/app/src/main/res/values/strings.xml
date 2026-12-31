@@ -84,6 +84,10 @@
     <string name="theme_dark">Dark</string>
     <string name="default_level">Level of new archives</string>
     <string name="offer_ultra">Ultra level (experimental)</string>
+    <string name="prove">Test new archives</string>
+    <string name="prove_note">Unpacks everything once more. If anything is wrong, the old archive stays. Takes a little longer.</string>
+    <string name="disk_fails">The storage this archive is on is failing. Copy important files somewhere else first.</string>
+    <string name="memory_fails">A file only unpacked correctly on the second try. The memory of this phone may be faulty.</string>
     <string name="processor_use">Processor use</string>
     <string name="all_cores">all %s cores</string>
     <string name="some_cores">%1$s of %2$s cores</string>

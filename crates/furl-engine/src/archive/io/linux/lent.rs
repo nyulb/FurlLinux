@@ -33,6 +33,9 @@ impl Lending {
         let facts = |x: Lent| Facts {
             size: if x.folder { 0 } else { x.size },
             modified: x.modified,
+            // the app is not told
+            since: 0,
+            which: 0,
             attributes: from_mode(if x.folder { 0o40755 } else { 0o100644 }).unwrap_or_default(),
             folder: x.folder,
             go_inside: false,
