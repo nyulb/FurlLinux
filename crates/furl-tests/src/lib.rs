@@ -4,6 +4,7 @@
 //! `FURL_WITHOUT_7ZIP=1` there is no 7z.dll, so that the library of Windows has to do everything. With `FURL_OLD_LIBRARY=1` that one can do no more
 //! than the one of Windows 10, as always in the tests of `windows10.rs`.
 pub mod content;
+pub mod fingerprints;
 pub mod folders;
 pub mod gifs;
 pub mod guarded;
@@ -19,6 +20,7 @@ pub mod terminal;
 pub mod typists;
 
 pub use content::*;
+pub use fingerprints::fingerprints;
 pub use folders::*;
 pub use gifs::{GifPacker, any_dots, any_gif};
 pub use guarded::Guarded;
