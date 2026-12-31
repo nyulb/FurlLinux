@@ -1623,8 +1623,12 @@ fn contents_that_come_back() {
     desk.write(&folder.join("once more.txt"), [&goes[0][..], b"!"].concat());
     let v = next(&mut desk, &o, "the same once more");
     assert!(v.added < 5000, "{} bytes for what is there", v.added);
-    let read = v.read - goes[0].len() as u64 - 1;
-    assert!(read == 0 || VERSION_NUMBER < 0x1_07_02, "{read} bytes are read again and again");
+    // Two of them have the same name, size and date in an older version, but other contents. So they are read each time (`Twins`), until the last version with the damaged contents goes. The third one doesn't come out of that version at all, so it is only read once, like all others.
+    let size_of = |names: &[&str]| names.iter().map(|x| load(folder.join(x)).len() as u64).sum::<u64>();
+    assert_eq!(v.read, size_of(&["part.txt", "part.z", "once more.txt"]));
+    good(drop_versions(&archive, &[3, 4], &o), "those with damaged files go");
+    next(&mut desk, &o, "one that is only right");
+    assert_eq!(next(&mut desk, &o, "nothing is damaged any more").read, 0);
 }
 
 /// Pages on which one number is as large as it can be, or nearly. What is added is there afterwards, or nothing has changed: no version may be made that nobody can read.
