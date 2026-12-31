@@ -5,7 +5,7 @@
 - **Linux:** the whole app, native on Wayland. It looks and works like the one for Windows, down to the carpet that rolls up while it packs. No Wine needed.
 - **Android:** an app made for phones and tablets, with the same engine. It lives in the branch [`android`](https://github.com/nyulb/FurlLinux/tree/android).
 
-Both are based on **Furl 1.7.1**, and archives made on one system open on all the others. The engine, the format and nearly all of the documentation are the work of the original project. The ports are unofficial: please don't report their problems there.
+Both are based on **Furl 1.7.2**, and archives made on one system open on all the others. The engine, the format and nearly all of the documentation are the work of the original project. The ports are unofficial: please don't report their problems there.
 
 ![A .furl archive open in Furl on Linux](docs/images/linux/archive.png)
 
@@ -21,11 +21,11 @@ Both are based on **Furl 1.7.1**, and archives made on one system open on all th
 
 **[Download Furl for Linux](https://github.com/nyulb/FurlLinux/releases/latest)**, in one of two forms:
 
-**As an AppImage**, one file that needs no installing. Put `Furl-1.7.1-x86_64.AppImage` where it can stay, make it executable and start it:
+**As an AppImage**, one file that needs no installing. Put `Furl-1.7.2-x86_64.AppImage` where it can stay, make it executable and start it:
 
 ```bash
-chmod +x Furl-1.7.1-x86_64.AppImage
-./Furl-1.7.1-x86_64.AppImage
+chmod +x Furl-1.7.2-x86_64.AppImage
+./Furl-1.7.2-x86_64.AppImage
 ```
 
 In its settings you can let it open `.furl` files and add it to the right-click menu. `--install` adds it to your programs, and `--uninstall` takes all of that back; do that before you move or delete the file. A link to it with the name `furl` is the command-line tool.
@@ -33,8 +33,8 @@ In its settings you can let it open `.furl` files and add it to the right-click 
 **As a package** with a script that installs Furl for your user only, without administrator rights:
 
 ```bash
-tar xzf furl-app-1.7.1-linux-x64.tar.gz
-cd furl-app-1.7.1-linux-x64
+tar xzf furl-app-1.7.2-linux-x64.tar.gz
+cd furl-app-1.7.2-linux-x64
 ./install-linux.sh
 ```
 
@@ -69,7 +69,7 @@ Furl for Linux was developed and tested on KDE Plasma; other desktops with Wayla
 - Works on in the background with a notification, takes files from **Share**, and shows pictures without unpacking them.
 - For Android 9 or later, in English and Hungarian.
 
-**[Download the APK](https://github.com/nyulb/FurlLinux/releases/tag/v1.7.1-android-1)** and open it on the phone; Android asks whether you want to allow installing from there. It is for phones and tablets with a 64-bit ARM processor, that is nearly all.
+**[Download the APK](https://github.com/nyulb/FurlLinux/releases/tag/v1.7.2-android-1)** and open it on the phone; Android asks whether you want to allow installing from there. It is for phones and tablets with a 64-bit ARM processor, that is nearly all.
 
 **To build it yourself** you need the Android SDK and NDK, Gradle and Rust with the target `aarch64-linux-android`:
 
