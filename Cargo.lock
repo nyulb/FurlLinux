@@ -560,14 +560,14 @@ dependencies = [
 
 [[package]]
 name = "furl-android"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "furl-engine",
 ]
 
 [[package]]
 name = "furl-app"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "cosmic-text",
  "embed-resource",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "furl-cli"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "embed-resource",
  "furl-engine",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "furl-engine"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "aes-gcm",
  "ash",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "furl-menu"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "embed-resource",
  "windows",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "furl-tests"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "furl-engine",
  "libc",
