@@ -1,0 +1,7 @@
+#!/bin/sh
+# Starts the app. Under the name furl, for instance by a link to the AppImage, it is the command line tool instead.
+here=$(dirname "$(readlink -f "$0")")
+name=${ARGV0##*/}
+unset ARGV0 # zsh would take it for its own name, in all that Furl starts
+[ "$name" != furl ] || exec "$here/usr/bin/furl" "$@"
+exec "$here/usr/bin/FurlApp" "$@"
