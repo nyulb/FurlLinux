@@ -10,6 +10,7 @@ It takes [Rust](https://rustup.rs) (rustup takes the version from `rust-toolchai
 .\build.ps1 -ProgramsOnly        target\release\FurlApp.exe, furl.exe, Furl.sfx and FurlMenu.dll; takes minutes, because all code is optimised as one
 .\build.ps1                      what people get, in dist\: folder, ZIP file, installer (Inno Setup 6), and the package for Linux
 ./build-linux.sh [--arm64]       the tool for Linux alone, in dist\: furl-<version>-linux-x64.tar.gz or -arm64; in Git Bash or on any Linux, with nothing but Rust
+./build-linux.sh --app           the app for Linux with the tool and install-linux.sh, in dist: furl-app-<version>-linux-x64.tar.gz; on Linux, with Python and pkg-config as well
 cargo sizes -p furl-cli          target\sizes\furl.exe, 8 seconds after a change: for everything but timing. Tests and fuzzer are built like that, too
 cargo build --profile quick -p furl-cli       target\quick\furl.exe, for timing: nearly what people get, in a minute instead of six
 ```

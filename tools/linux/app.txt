@@ -1,0 +1,9 @@
+# What FurlApp needs on top of glibc-2.17.txt, for build-linux.sh --app. Desktops with Wayland that are older than glibc 2.30 (2019) hardly exist.
+
+[libc.so.6]
+GLIBC_2.30: gettid
+
+[libxkbcommon.so.0]
+V_0.5.0: xkb_compose_state_feed xkb_compose_state_get_status xkb_compose_state_get_utf8 xkb_compose_state_new xkb_compose_state_unref
+    xkb_compose_table_new_from_locale xkb_compose_table_unref xkb_context_new xkb_context_unref xkb_keymap_new_from_buffer xkb_keymap_unref
+    xkb_state_key_get_one_sym xkb_state_key_get_utf8 xkb_state_mod_name_is_active xkb_state_new xkb_state_unref xkb_state_update_mask
