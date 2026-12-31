@@ -5,6 +5,7 @@
 #   ./build-linux.sh                  the package for x86-64
 #   ./build-linux.sh --arm64          that for ARM64, furl-<version>-linux-arm64.tar.gz
 #   ./build-linux.sh --app            furl-app-<version>-linux-x64.tar.gz: the app, the command line tool and what installs both. Needs glibc 2.30
+#                                     And Furl-<version>-x86_64.AppImage, if target/appimage has what makes it; see the end of this file
 #   ... --program-only                only the program, target/x86_64-unknown-linux-gnu/release/furl or target/aarch64-unknown-linux-gnu/release/furl
 #
 # In the end the program packs and unpacks itself, on Windows with WSL if that is installed: LINUX=name says which of the systems there does it, or none.
@@ -149,3 +150,37 @@ gzip -9n "dist/$name.tar"
 (cd dist && sha256sum "$name.tar.gz" | sed 's/\*/ /' > "$name.tar.gz.sha256")
 ls -l "dist/$name.tar.gz" "dist/$name/furl"
 cat "dist/$name.tar.gz.sha256"
+
+# ---- the same as an AppImage: one file that needs no installing
+# The tools of the AppImage project are not downloaded here. From https://github.com/AppImage, into target/appimage:
+#   appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+#   type2-runtime/releases/download/20251108/runtime-x86_64
+[ -n "$app" ] || exit 0
+tools=target/appimage
+if [ ! -e "$tools/appimagetool-x86_64.AppImage" ] || [ ! -e "$tools/runtime-x86_64" ]; then
+    echo "build-linux.sh: no AppImage, because $tools lacks the tools; the end of this script names them" >&2
+    exit 0
+fi
+sha256sum --check --quiet - <<EOF || fail "these are not the tools for AppImages that this script knows"
+ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $tools/appimagetool-x86_64.AppImage
+2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $tools/runtime-x86_64
+EOF
+chmod 755 "$tools/appimagetool-x86_64.AppImage"
+inside=$tools/Furl.AppDir
+rm -rf "$inside" "$tools/share" && mkdir -p "$inside/usr/bin" "$inside/usr/share/doc/furl"
+cp "dist/$name/"{FurlApp,furl} "$inside/usr/bin/"
+cp "dist/$name/"{LICENSE,THIRD-PARTY-NOTICES.md,LICENSES-APP.txt} tools/linux/APPIMAGE-RUNTIME.txt "$inside/usr/share/doc/furl/"
+install -m 755 tools/linux/AppRun "$inside/AppRun"
+# The app writes its own entry for the menu and draws its own icons.
+XDG_DATA_HOME=$PWD/$tools/share "$inside/usr/bin/FurlApp" --install >/dev/null
+cp -r "$tools/share/icons" "$inside/usr/share/"
+cp "$tools/share/icons/hicolor/256x256/apps/furl.png" "$inside/furl.png"
+sed 's|^Exec=.*|Exec=FurlApp %f|; s|^MimeType=.*|MimeType=application/x-furl;|; /^X-Furl-/d' "$tools/share/applications/furl.desktop" > "$inside/furl.desktop"
+image=dist/Furl-$version-x86_64.AppImage
+SOURCE_DATE_EPOCH=$when ARCH=x86_64 VERSION=$version APPIMAGE_EXTRACT_AND_RUN=1 "$tools/appimagetool-x86_64.AppImage" --no-appstream \
+    --runtime-file "$tools/runtime-x86_64" "$inside" "$image"
+chmod 755 "$image"
+(cd dist && sha256sum "${image#dist/}" > "${image#dist/}.sha256")
+[ "$(APPIMAGE_EXTRACT_AND_RUN=1 "$image" --version)" = "Furl $version" ] || fail "the AppImage does not work"
+ls -l "$image"
+cat "$image.sha256"

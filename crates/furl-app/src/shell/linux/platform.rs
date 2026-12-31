@@ -482,8 +482,31 @@ pub fn progress(state: TaskbarState, value: f64) {
     _ = sender.lock().unwrap_or_else(|e| e.into_inner()).send((state, value));
 }
 
+/// What starts this program again. In an AppImage that is the AppImage: the program itself lies in a folder that is gone when it ends.
 pub fn own_path() -> PathBuf {
-    std::env::current_exe().unwrap_or_default()
+    let exe = std::env::current_exe().unwrap_or_default();
+    let variable = |name| std::env::var_os(name).map(PathBuf::from);
+    outside(exe, variable("APPDIR"), variable("APPIMAGE"))
+}
+/// Programs that an AppImage starts have its variables too, so they say nothing about a program that lies elsewhere.
+fn outside(exe: PathBuf, folder: Option<PathBuf>, image: Option<PathBuf>) -> PathBuf {
+    match (folder, image) {
+        (Some(folder), Some(image)) if folder.is_absolute() && image.is_absolute() && exe.starts_with(&folder) => image,
+        _ => exe,
+    }
+}
+#[cfg(test)]
+#[test]
+fn an_appimage_is_what_starts_again() {
+    let of = |exe: &str, folder: Option<&str>, image: Option<&str>| {
+        outside(exe.into(), folder.map(PathBuf::from), image.map(PathBuf::from))
+    };
+    let (inside, image) = ("/tmp/.mount_Furl/usr/bin/FurlApp", Some("/home/me/Furl.AppImage"));
+    assert_eq!(of(inside, Some("/tmp/.mount_Furl"), image), PathBuf::from("/home/me/Furl.AppImage"));
+    assert_eq!(of(inside, Some("/tmp/.mount_Furl"), None), PathBuf::from(inside));
+    for folder in [Some("/tmp/.mount_Furl"), Some(""), None] {
+        assert_eq!(of("/usr/bin/FurlApp", folder, image), PathBuf::from("/usr/bin/FurlApp"));
+    }
 }
 
 // ---- files for others

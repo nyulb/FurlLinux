@@ -19,7 +19,18 @@ Both are based on **Furl 1.7.1**, and archives made on one system open on all th
 - Opens `.furl` files and adds **Furl** to the right-click menu of KDE's file manager, if you want that. Both can be switched on and off in the settings.
 - Opens ZIP, 7z, RAR, TAR and others with `libarchive.so.13`, which most systems have.
 
-**[Download Furl for Linux](https://github.com/nyulb/FurlLinux/releases/latest)**, unpack it and run the script inside. It installs Furl for your user only, without administrator rights:
+**[Download Furl for Linux](https://github.com/nyulb/FurlLinux/releases/latest)**, in one of two forms:
+
+**As an AppImage**, one file that needs no installing. Put `Furl-1.7.1-x86_64.AppImage` where it can stay, make it executable and start it:
+
+```bash
+chmod +x Furl-1.7.1-x86_64.AppImage
+./Furl-1.7.1-x86_64.AppImage
+```
+
+In its settings you can let it open `.furl` files and add it to the right-click menu. `--install` adds it to your programs, and `--uninstall` takes all of that back; do that before you move or delete the file. A link to it with the name `furl` is the command-line tool.
+
+**As a package** with a script that installs Furl for your user only, without administrator rights:
 
 ```bash
 tar xzf furl-app-1.7.1-linux-x64.tar.gz
@@ -27,14 +38,16 @@ cd furl-app-1.7.1-linux-x64
 ./install-linux.sh
 ```
 
-Then Furl is among your programs, `furl-app` starts it from a terminal, and `furl` is the command-line tool. It needs a processor with AVX2 (Intel since 2013, AMD since 2015), a desktop with Wayland, glibc 2.30 or newer and `libxkbcommon`, which nearly every desktop has. It looks best with the font Noto Sans.
+Then Furl is among your programs, `furl-app` starts it from a terminal, and `furl` is the command-line tool.
+
+Both need a processor with AVX2 (Intel since 2013, AMD since 2015), a desktop with Wayland, glibc 2.30 or newer and `libxkbcommon`, which nearly every desktop has. It looks best with the font Noto Sans.
 
 | Command | What it does |
 |---|---|
 | `./install-linux.sh --menus` | also opens `.furl` files with Furl and adds it to the right-click menu |
 | `./install-linux.sh --uninstall` | removes everything but your settings |
 
-To update, do the same with the new package.
+To update, do the same with the new package or AppImage.
 
 **Or build it yourself.** You need [Rust](https://rustup.rs), `gcc`, `pkg-config` and the development files of `libxkbcommon`. The same script then builds Furl, which takes a few minutes, and installs it:
 
