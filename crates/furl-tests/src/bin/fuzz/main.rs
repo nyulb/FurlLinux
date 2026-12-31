@@ -17,7 +17,7 @@
 //! folders   nothing is spoiled: folders with the same files in several places have to come out of the archive as they were
 //! versions  the same for archives that keep versions, and the power fails while one is added or taken out
 //! images    disks and volumes with nonsense in their tables, of which somebody wants to have an image
-//! formats   ZIP, TAR, GZIP and 7z files put together from random parts; FURL_WITHOUT_7ZIP=1 and FURL_OLD_LIBRARY=1 as for the tests
+//! formats   ZIP, TAR, GZIP, LZ4 and 7z files put together from random parts; FURL_WITHOUT_7ZIP=1 and FURL_OLD_LIBRARY=1 as for the tests
 //! ```
 //!
 //! A failure prints the command that repeats it. When the process dies, "now.txt" in its folder says what it was doing.
@@ -50,7 +50,7 @@ use furl_engine::archive::read::KEEP_AT_MOST;
 use furl_engine::base::{Buffer, SLACK, guard, memory};
 use furl_engine::card::Program;
 use furl_tests::handmade::program;
-use furl_tests::{Content, Kind, Mistake, Packer, Pretended, Rng, SmallGroups, Wrap};
+use furl_tests::{Content, Kind, Mistake, Packer, Pretended, Rng, SmallGroups, Wrap, pretended};
 
 use desk::{Desk, Expected};
 use model::{Base, NewFile, honestly, make_base, unlikely, write};
@@ -217,6 +217,8 @@ fn archives(seconds: f64) {
             desk.try_everything(&write(&mut m, &mut honestly), &m.password, &mut rng, all);
         }
     }
+    // still longer than the processors take for a block
+    pretended::PAUSE.store(50, Relaxed);
     run_cases("archives", seconds, |rng| {
         // what later groups need is kept, or restored again
         KEEP_AT_MOST.store(if rng.one_in(2) { 0 } else { u64::MAX }, Relaxed);
@@ -231,8 +233,13 @@ fn archives(seconds: f64) {
             note("an unlikely archive");
             memory::trim();
             content.rng = Rng::from(rng.number());
-            let file = behind_a_program(write(&mut unlikely::make(&mut content, rng), &mut honestly), rng);
-            let expected = Expected { all_steps: rng.one_in(2), ..all };
+            let mut model = unlikely::make(&mut content, rng);
+            let is_too_much = unlikely::needs_too_many_lines(&model);
+            if is_too_much {
+                note("its pictures need more lines than the format allows");
+            }
+            let file = behind_a_program(write(&mut model, &mut honestly), rng);
+            let expected = Expected { good: !is_too_much, refused: is_too_much, all_steps: rng.one_in(2) };
             return desk.try_everything(&file, "", rng, expected);
         }
         let most = if rng.one_in(25) { bases.len() } else { small };

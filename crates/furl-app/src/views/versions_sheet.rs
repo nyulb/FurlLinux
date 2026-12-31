@@ -25,8 +25,8 @@ use crate::ui::widget::*;
 const ROW: f32 = 46.0;
 /// More than these scroll.
 const MOST_ROWS: usize = 8;
-const ON_SCREEN: &str = "On screen";
-pub const ONE_STAYS: &str = "One version has to stay";
+const ON_SCREEN: &str = "Viewing";
+pub const ONE_STAYS: &str = "Keep at least one version";
 
 /// "4,498 files, 101 MB", and what there is to say besides.
 fn contents(v: &Version) -> String {
@@ -40,12 +40,13 @@ fn contents(v: &Version) -> String {
     text
 }
 
-/// What there was to read for it.
+/// What there was to read for it. That says nothing about files that are gone, or empty, or that were only read to be sure.
 fn news(v: &Version) -> String {
     match v.read {
-        0 => t!("nothing changed").into(),
-        all if all == v.bytes => t!("everything new").into(),
-        some => t!("{} changed", format::size(some)),
+        0 => t!("no new data").into(),
+        all if all == v.bytes && v.number == 1 => t!("everything new").into(),
+        all if all == v.bytes => t!("all files read").into(), // to be sure, so they need not have changed
+        some => t!("{} of changes", format::size(some)),
     }
 }
 
@@ -63,6 +64,7 @@ pub struct VersionList {
     /// It has a place, so that rows can be brought into view.
     placed: Cell<bool>,
     open: Handler,
+    compare: Handler,
     extract: Handler,
     delete: Handler,
 }
@@ -78,6 +80,7 @@ impl VersionList {
             shown,
             placed: Cell::default(),
             open: Handler::default(),
+            compare: Handler::default(),
             extract: Handler::default(),
             delete: Handler::default(),
         });
@@ -92,6 +95,17 @@ impl VersionList {
     }
     fn can_delete(&self) -> bool {
         (1..self.rows.len()).contains(&self.chosen().len())
+    }
+    /// Two versions to compare: those that are selected, or the one that is and what was there before it.
+    fn to_compare(&self) -> Option<(u32, u32)> {
+        match self.chosen()[..] {
+            [later, earlier] => Some((earlier, later)),
+            [one] => {
+                let at = self.rows.iter().position(|v| v.number == one)?;
+                Some((self.rows.get(at + 1)?.number, one))
+            }
+            _ => None,
+        }
     }
     /// The way to open the one that is selected. None stands for the latest.
     fn wanted(&self) -> Option<Option<u32>> {
@@ -146,7 +160,7 @@ impl List for VersionList {
     }
     fn row_label(&self, row: usize) -> String {
         let v = &self.rows[row];
-        let shown = if v.number == self.shown { t!(", on screen") } else { "" };
+        let shown = if v.number == self.shown { t!(", currently open") } else { "" };
         let added = format::size(v.added);
         let when = format::date(v.created);
         t!("Version {}{}, {}, {}, {}, {} added", v.number, shown, when, contents(v), news(v), added)
@@ -162,6 +176,8 @@ impl List for VersionList {
         let run = |what: fn(&Self) -> &Handler| when(&self.me, move |list: &Self| what(list).call());
         let entries = vec![
             MenuItem::new(t!("Open"), Icon::OpenFile, run(|list| &list.open)).shortcut("Enter").enabled(one),
+            MenuItem::new(t!("What has changed"), Icon::Edit, run(|list| &list.compare))
+                .enabled(self.to_compare().is_some()),
             MenuItem::new(t!("Unfurl to..."), Icon::Extract, run(|list| &list.extract))
                 .help(t!("Extract to a folder"))
                 .enabled(one),
@@ -258,9 +274,10 @@ pub fn versions_sheet(app: &Rc<App>, session: &Session, model: &ArchiveModel) ->
     let (info, name, app) = (model.info(), name_of(&session.path), &Rc::downgrade(app));
     let next = when(app, |app: &App| app.new_version());
     if info.versions.is_empty() {
-        let note =
-            t!("This archive keeps no versions so far. If you add one, what is in it now stays as the first version. \
-                    Each new one only takes what has changed, and you can look into all of them and extract them.");
+        let note = t!(
+            "Add a version to save the current contents as version 1. Each new version stores only the changes. You \
+                can open or extract any version."
+        );
         let dialog = Dialog::new(t!("Versions of {}", name), note, Dialog::WIDTH);
         dialog.set_tag("versions-sheet");
         dialog.add_button(t!("New version..."), Look::Accent, next).set_tag("new-version");
@@ -269,13 +286,13 @@ pub fn versions_sheet(app: &Rc<App>, session: &Session, model: &ArchiveModel) ->
     }
     let bytes = format::size(info.bytes_packed);
     let mut note = match info.versions.len() as u64 {
-        1 => t!("1 version takes {} together.", bytes),
-        n => t!("{} versions take {} together.", format::count(n), bytes),
+        1 => t!("1 version, {}.", bytes),
+        n => t!("{} versions, {} total.", format::count(n), bytes),
     };
     if !info.flaw.is_empty() {
         note += &format!(" {}", words::of_any(&info.flaw));
     }
-    let dialog = Dialog::new(t!("Versions of {}", name), note, 620.0);
+    let dialog = Dialog::new(t!("Versions of {}", name), note, 680.0);
     dialog.set_tag("versions-sheet");
     let list = dialog.set_body(VersionList::new(&info.versions, info.version));
     dialog.set_first_focus(&*list);
@@ -298,6 +315,13 @@ pub fn versions_sheet(app: &Rc<App>, session: &Session, model: &ArchiveModel) ->
             }
         }),
     );
+    let (us, sheet) = (app.clone(), Rc::downgrade(&dialog));
+    let rows = me.clone();
+    let compare = dialog.add_staying_button(t!("Changes"), Look::Plain, move || {
+        if let (Some(app), Some((first, second))) = (us.upgrade(), rows.upgrade().and_then(|list| list.to_compare())) {
+            app.show_changes(first, second, sheet.clone());
+        }
+    });
     let extract = dialog.add_button(
         t!("Unfurl to..."),
         Look::Plain,
@@ -318,15 +342,18 @@ pub fn versions_sheet(app: &Rc<App>, session: &Session, model: &ArchiveModel) ->
         next();
     });
     for (button, tag, tip) in [
-        (&open, "open-version", t!("Look into it")),
-        (&extract, "extract-version", t!("Extract what it has to a folder")),
+        (&open, "open-version", t!("Browse this version")),
+        (&compare, "compare-versions", t!("Which files are different from the version before, or between two of them")),
+        (&extract, "extract-version", t!("Extract this version to a folder")),
         (&delete, "delete-versions", ""),
-        (&new, "new-version", t!("Add what has changed since the last one")),
+        (&new, "new-version", t!("Save changes as a new version")),
     ] {
         button.set_tag(tag);
         button.set_tooltip(tip);
     }
-    for (handler, button) in [(&list.open, &open), (&list.extract, &extract), (&list.delete, &delete)] {
+    for (handler, button) in
+        [(&list.open, &open), (&list.compare, &compare), (&list.extract, &extract), (&list.delete, &delete)]
+    {
         let button = Rc::downgrade(button);
         handler.set(move || {
             if let Some(button) = button.upgrade() {
@@ -334,17 +361,21 @@ pub fn versions_sheet(app: &Rc<App>, session: &Session, model: &ArchiveModel) ->
             }
         });
     }
-    let buttons = [&open, &extract, &delete].map(Rc::downgrade);
+    let buttons = [&open, &compare, &extract, &delete].map(Rc::downgrade);
     let changed = when(&me, move |list: &VersionList| {
-        let [Some(open), Some(extract), Some(delete)] = [0, 1, 2].map(|i| buttons[i].upgrade()) else { return };
+        let [Some(open), Some(compare), Some(extract), Some(delete)] = [0, 1, 2, 3].map(|i| buttons[i].upgrade())
+        else {
+            return;
+        };
         open.enable(list.wanted().is_some());
+        compare.enable(list.to_compare().is_some());
         extract.enable(list.wanted().is_some());
         delete.enable(list.can_delete());
         let all = list.chosen().len() == list.count();
         delete.set_tooltip(&if all {
             words::of(ONE_STAYS).to_string()
         } else {
-            words::with_keys("Take them out of the archive", "Del")
+            words::with_keys("Delete selected versions", "Del")
         });
     });
     list.list.on_selection.set(changed);
@@ -361,9 +392,7 @@ fn ask_to_delete(app: &App, numbers: Vec<u32>) {
         [one] => t!("Delete version {}?", one),
         _ => t!("Delete {} versions?", format::count(numbers.len() as u64)),
     };
-    let note = t!(
-        "Files that no other version has are gone then. The other versions stay as they are. This cannot be undone."
-    );
+    let note = t!("Files unique to the selected versions will be permanently deleted. Other versions won't change.");
     let me = app.weak();
     let delete = when(&me, move |app: &App| app.forget_versions(numbers.clone()));
     confirm(&app.ui, &title, note, (t!("Delete"), Look::Danger), t!("Cancel"), delete);

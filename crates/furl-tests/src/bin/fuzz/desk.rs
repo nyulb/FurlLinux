@@ -278,7 +278,9 @@ impl Desk {
             return;
         }
         note("test after update");
-        check(again.unwrap().check().is_ok(), "a good archive is damaged after an update");
+        if let Err(e) = again.unwrap().check() {
+            fail(format!("a good archive is damaged after an update: {}", full(&e)));
+        }
     }
 }
 

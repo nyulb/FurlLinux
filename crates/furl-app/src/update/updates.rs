@@ -94,10 +94,10 @@ impl Shared {
         }
     }
     fn load(&self, wanted: &Release) -> Result<(), String> {
-        const DISK: &str = "The download could not be written to the disk.";
-        const WRONG: &str = "The download is not what it should be.";
-        const CUT: &str = "The download broke off before all of it was there. Try again.";
-        const IN_USE: &str = "Another window of Furl is updating already.";
+        const DISK: &str = "Couldn't save the download to disk.";
+        const WRONG: &str = "Furl couldn't verify the downloaded update.";
+        const CUT: &str = "The download was interrupted. Try again.";
+        const IN_USE: &str = "An update is already in progress in another Furl window.";
         // of Windows: access denied, in use by somebody else
         let why = |e: std::io::Error| if matches!(e.raw_os_error(), Some(5 | 32)) { IN_USE } else { DISK };
         // nobody may take it away, least of all another window that clears up when it opens

@@ -127,6 +127,9 @@ mod tests {
     #[ignore = "needs a window of Explorer"]
     fn explorer_answers() {
         use std::time::Instant;
+
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+        use windows::core::w;
         let open = |after| unsafe { FindWindowExW(None, after, w!("CabinetWClass"), None) }.ok();
         let mut answers = 0;
         for window in std::iter::successors(open(None), |&w| open(Some(w))) {

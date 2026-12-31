@@ -188,7 +188,7 @@ impl Widget for InputList {
 const LEVELS: [(&str, &str); 4] = [
     ("Fast", "Quickest"),
     ("Balanced", "Best for almost everything"),
-    ("Maximum", "Small, and quick to unpack"),
+    ("Maximum", "Small and quick to unpack"),
     ("Ultra", "Smallest, but slow to unpack"),
 ];
 
@@ -253,7 +253,7 @@ impl LevelCards {
     /// Name and note. Without Ultra the third one is the smallest there is.
     fn words(&self, i: usize) -> (&'static str, &'static str) {
         let (name, note) = LEVELS[i];
-        (words::of(name), if i == 2 && self.count() == 3 { t!("Smallest file") } else { words::of(note) })
+        (words::of(name), if i == 2 && self.count() == 3 { t!("Smaller archives") } else { words::of(note) })
     }
     /// The one that is chosen. Formats without Ultra do the same as at Maximum, and the choice comes back with the format.
     fn chosen(&self) -> Option<usize> {
@@ -434,7 +434,7 @@ impl Widget for StrengthBar {
     }
     fn label(&self) -> String {
         if self.mismatch.get() {
-            return t!("The two passwords are not the same.").into();
+            return t!("Passwords don't match.").into();
         }
         let names =
             if self.hides_names.get() { t!("File names are encrypted too.") } else { t!("File names stay readable.") };
@@ -442,7 +442,7 @@ impl Widget for StrengthBar {
             0 => names.into(),
             n => format!(
                 "{}. {names}",
-                [t!("Easy to guess"), t!("Could be longer"), t!("Strong"), t!("Very strong")][n - 1]
+                [t!("Easy to guess"), t!("Try a longer password"), t!("Strong"), t!("Very strong")][n - 1]
             ),
         }
     }
@@ -484,7 +484,7 @@ fn what_is_missing(format: Format) -> Option<&'static str> {
     Some(match format {
         _ if cfg!(target_os = "linux") => t!("Needs a libarchive.so.13 that knows it"),
         Format::TarZst => t!("Only on Windows 11"),
-        _ => t!("Only with 7z.dll, which is missing"),
+        _ => t!("Missing 7z.dll"),
     })
 }
 /// "Furl, ZIP and 7z"
@@ -497,8 +497,8 @@ fn formats_with_passwords() -> String {
     let (last, first) = names.split_last().unwrap();
     t!("{} and {}", first.join(", "), last)
 }
-const KEEP_VERSIONS: &str = "Later ones only take what has changed";
-const NOT_INSIDE: &str = "Only a file that goes into the archive can be opened afterwards.";
+const KEEP_VERSIONS: &str = "Each new version stores only the changes";
+const NOT_INSIDE: &str = "Choose a file you've added to the archive.";
 impl CreateForm {
     fn new(app: &Weak<App>, draft: &SharedDraft) -> Rc<Self> {
         let form = Rc::new_cyclic(|me: &Weak<Self>| Self {
@@ -511,7 +511,7 @@ impl CreateForm {
             folder: TextField::new(t!("Save in"), t!("Next to the files")),
             browse: Button::plain(t!("Browse")),
             levels: LevelCards::new(app),
-            open: TextField::new(t!("Open afterwards"), t!("Nothing")),
+            open: TextField::new(t!("Open after extraction"), t!("Nothing")),
             find: Button::plain(t!("Browse")),
             versions: Switch::new(t!("Keep versions"), ""),
             protect: Switch::new(t!("Protect with a password"), ""),
@@ -537,7 +537,7 @@ impl CreateForm {
         }));
         self.add(self.format.clone()).set_tag("format");
         self.format.set_drop_down(true);
-        self.format.set_tooltip(t!("Choose another kind of archive"));
+        self.format.set_tooltip(t!("Choose an archive format"));
         self.format.on_click(when(me, Self::open_formats));
         self.add(self.folder.clone()).set_tag("folder");
         self.folder.on_change.set_with(when_told(me, |form: &Self, text: &str| {
@@ -564,13 +564,13 @@ impl CreateForm {
             form.draft.borrow_mut().level = level;
         }));
         self.add(self.open.clone()).set_tag("open-after");
-        self.open.set_tooltip(t!("Opened when somebody has unpacked it, a setup.exe for example"));
+        self.open.set_tooltip(t!("Suggest a file to open after extraction, such as setup.exe"));
         self.open.on_change.set_with(when_told(me, |form: &Self, text: &str| {
             form.draft.borrow_mut().open_after = text.into();
             form.open.set_error(false);
         }));
         self.add(self.find.clone()).set_tag("find");
-        self.find.set_label(t!("Browse for the file to open afterwards"));
+        self.find.set_label(t!("Choose a file to open after extraction"));
         self.find.on_click(when(me, Self::find_opened));
         self.add(self.versions.clone()).set_tag("keep-versions");
         self.versions.on_change.set_with(when_told(me, |form: &Self, &on: &bool| {
@@ -604,7 +604,7 @@ impl CreateForm {
         let first = self.draft.borrow().items.first().map(|item| (item.path.clone(), item.folder));
         let Some((path, folder)) = first else { return self.ui().toast(t!("Add the files first."), Icon::Warning) };
         let start = if folder { &path } else { path.parent().unwrap_or(&path) };
-        let Some(picked) = app.host().pick_file(t!("Open afterwards"), start) else { return };
+        let Some(picked) = app.host().pick_file(t!("Open after extraction"), start) else { return };
         let inside = self.draft.borrow().path_inside(&picked);
         match inside {
             Some(inside) => {
@@ -675,10 +675,10 @@ impl CreateForm {
         let packs = kind.format != Format::Tar;
         self.levels.set_format(kind.format);
         self.levels.enable(packs);
-        self.levels.set_tooltip(if packs { "" } else { t!("TAR does not compress") });
+        self.levels.set_tooltip(if packs { "" } else { t!("TAR stores files without compression") });
         let own = kind.format == Format::Furl;
         self.versions.enable(own);
-        let why = || t!("Not with {}, only with Furl", kind.name);
+        let why = || t!("{} doesn't support versions. Use .furl instead.", kind.name);
         self.versions.set_note(if own { words::of(KEEP_VERSIONS).into() } else { why() });
         if !animate {
             self.versions.set_on(d.keeps_versions());
@@ -686,7 +686,8 @@ impl CreateForm {
             self.versions.slide_to(d.keeps_versions());
         }
         self.protect.enable(kind.passwords);
-        let note = t!("Not with {}, only with {}", kind.name, formats_with_passwords());
+        let note =
+            t!("{} doesn't support passwords. Supported formats include {}.", kind.name, formats_with_passwords());
         self.protect.set_note(if kind.passwords { String::new() } else { note });
         if !animate {
             self.protect.set_on(d.encrypted());
@@ -731,10 +732,10 @@ impl CreateForm {
         }
         if d.name.contains(NOT_IN_NAMES) {
             let all: String = NOT_IN_NAMES.iter().map(|c| format!(" {c}")).collect();
-            return point_at(&self.name, &t!("A name cannot contain{}", all));
+            return point_at(&self.name, &t!("File names can't contain{}", all));
         }
         if !d.folder.as_os_str().is_empty() && !d.folder.is_absolute() {
-            return point_at(&self.folder, t!("That is not a folder on this PC."));
+            return point_at(&self.folder, &t!("Enter a full folder path, such as {}.", EXAMPLE_FOLDER));
         }
         if d.unpacks_itself() && !d.open_after.trim().is_empty() && d.file_of(&d.open_after).is_none() {
             return point_at(&self.open, words::of(NOT_INSIDE));
@@ -747,7 +748,7 @@ impl CreateForm {
             return point_at(&self.name, &words::of_error(&why));
         }
         if d.encrypted() && d.password.is_empty() {
-            return point_at(&self.password, t!("Type a password, or turn protection off."));
+            return point_at(&self.password, t!("Type a password or turn off password protection."));
         }
         if d.encrypted() && d.password != d.repeated {
             self.strength.set(&d.password, true, d.kind().hides_names);
@@ -823,10 +824,10 @@ impl Widget for CreateForm {
         c.text_top(labels.folder, t!("Save in"), Type::Row, c[Tok::Text2]);
         c.text_top(labels.level, t!("Level"), Type::Row, c[Tok::Text2]);
         if labels.open.h > 0.0 {
-            c.text_top(labels.open, t!("Open afterwards"), Type::Row, c[Tok::Text2]);
+            c.text_top(labels.open, t!("Open after extraction"), Type::Row, c[Tok::Text2]);
         }
         if !self.levels.enabled() {
-            c.text_top(labels.level, t!("TAR does not compress"), Type::Caption.end(), c[Tok::Text2]);
+            c.text_top(labels.level, t!("TAR stores files without compression"), Type::Caption.end(), c[Tok::Text2]);
         }
         self.paint_children(c);
     }
@@ -834,6 +835,8 @@ impl Widget for CreateForm {
 
 // ---- the page
 
+/// What a full path looks like.
+const EXAMPLE_FOLDER: &str = if cfg!(windows) { "D:\\Backups" } else { "/mnt/backups" };
 /// In the name of an archive.
 const NOT_IN_NAMES: &[char] = if cfg!(windows) { &['\\', '/', ':', '*', '?', '"', '<', '>', '|'] } else { &['/'] };
 
@@ -999,12 +1002,13 @@ impl CreateView {
 
     fn begin(&self, archive: &std::path::Path) {
         let app = self.app();
+        let options = app.options();
         let mut plan = {
             let (d, mut s) = (self.draft.borrow(), app.settings.borrow_mut());
             if d.next_of.is_none() {
                 s.remember_format(d.kind().format);
             }
-            d.plan(archive, s.threads)
+            d.plan(archive, options)
         };
         app.save_settings();
         // it may be the one that is open
@@ -1030,7 +1034,7 @@ impl CreateView {
                 Err(e) => {
                     let os_code = e.raw_os_error().unwrap_or(0) as u32;
                     let e = Error { os_code, ..Error::new(Errc::Io, "", &folder) };
-                    view.app().show_error(&e, t!("The folder could not be made"));
+                    view.app().show_error(&e, t!("Couldn't create the folder"));
                 }
             });
             confirm(&ui, t!("Make a new folder?"), &note, (t!("Make folder"), Look::Accent), t!("Cancel"), make);
@@ -1043,15 +1047,17 @@ impl CreateView {
         let can_add = engine::keeps_versions(&target).is_some_and(|keeps| keeps || wants_versions);
         let title = t!("{} already exists", name_of(&target));
         let note = match (can_add, wants_versions) {
-            (true, true) => t!("Add this to it as its next version, or give the new archive another name?"),
+            (true, true) => t!("Add a version to this archive? “Keep both” saves a separate archive under a new name."),
             (true, false) => {
-                t!("It keeps versions. Add this as the next one, give the new archive another name, or replace \
-                              the old one with all its versions?")
+                t!("Replacing this archive deletes all its versions. Add a version to keep the history, or keep both \
+                    archives.")
             }
             (false, true) => {
-                t!("It is no Furl archive, so this cannot become a version of it. Give the new one another name?")
+                t!("This file can't store versions. Choose “Keep both” to save the new archive under a different name.")
             }
-            (false, false) => t!("Replace it, or give the new archive another name?"),
+            (false, false) => {
+                t!("Replace the existing archive? “Keep both” saves the new archive under a different name.")
+            }
         };
         let dialog = Dialog::new(title, note, if can_add && !wants_versions { 500.0 } else { Dialog::WIDTH });
         dialog.set_icon(Icon::Warning, Tok::Warn);

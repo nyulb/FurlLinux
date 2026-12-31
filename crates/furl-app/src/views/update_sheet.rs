@@ -83,7 +83,7 @@ impl Widget for Notes {
         Role::List
     }
     fn label(&self) -> String {
-        t!("What is new").into()
+        t!("What's new").into()
     }
     fn items(&self) -> Range<usize> {
         0..self.lines.len()
@@ -309,7 +309,7 @@ impl Widget for UpdateSheet {
         let loading = now == Show::Loading;
         // What keeps us from starting. A download that was cancelled may need a moment to notice.
         let wait = match now {
-            Show::Offer | Show::Failed if app.working() => t!("Wait until Furl has finished what it is doing."),
+            Show::Offer | Show::Failed if app.working() => t!("Wait for Furl to finish the current task."),
             Show::Offer | Show::Failed if s.stage == Stage::Downloading => t!("Stopping the download..."),
             _ => "",
         };
@@ -330,10 +330,13 @@ impl Widget for UpdateSheet {
             _ if !wait.is_empty() => line.say(wait, Tok::Text2),
             Show::Failed => line.say(&app.update_failure(), Tok::Bad),
             Show::Page => {
-                line.say(t!("This copy was not put here by the installer, so it cannot replace itself."), Tok::Text2);
+                line.say(
+                    t!("This copy of Furl can't update automatically. Download the latest version manually."),
+                    Tok::Text2,
+                );
             }
             Show::Offer => {
-                line.say(t!("Windows asks for permission. Then Furl closes for a moment and opens again."), Tok::Text2);
+                line.say(t!("Windows will ask for permission. Furl will restart after the update."), Tok::Text2);
             }
             Show::Installing => line.say(t!("Installing..."), Tok::Text2),
         }

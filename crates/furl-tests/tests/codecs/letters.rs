@@ -1,4 +1,5 @@
 //! Bytes that a file has as letters: base64 and hexadecimal numbers.
+use furl_engine::base::system::thread_time;
 use furl_engine::codec::replay::letters::{LEAST, Run, note, read, take_out};
 use furl_engine::codec::replay::play;
 use furl_tests::{Content, Kind, Rng, Typist, any_mail, bytes_with_streams, opened_in, or_long, runs_of_letters};
@@ -99,16 +100,17 @@ fn many_numbers_in_one_line() {
         line.extend((0..digits).map(|_| *c.rng.pick(Typist::SMALL.as_bytes())));
         line.push(*c.rng.pick(b"ghijk"));
     }
+    // of this thread alone, or it would depend on what else the PC has to do
     let time = |size: usize| {
         let one = |_| {
-            let start = std::time::Instant::now();
+            let start = thread_time();
             std::hint::black_box(runs_of_letters(&line[..size]));
-            start.elapsed()
+            thread_time() - start
         };
         (0..5).map(one).min().unwrap()
     };
     let (little, much) = (time(line.len() / 8), time(line.len()));
-    assert!(much < little * 24, "{much:?} for eight times of what takes {little:?}");
+    assert!(much < little * 24, "{much} for eight times of what takes {little}");
 }
 /// Whatever stands around them and however they are cut off, nothing may get lost, and nearly all of them have to be found.
 #[test]
@@ -248,4 +250,15 @@ fn any_mail_comes_back() {
             check(&mail, &r, &format!("mail {i}"));
         }
     }
+}
+
+/// The end of a line as programs write it within a string, but between the lines that follow there is only its last letter. In front of the first one there is no other line then.
+#[test]
+fn half_an_end_of_a_line() {
+    let bytes = Content::new("half an end").make(Kind::Random, 2000);
+    let typist = Typist { letters: Typist::SMALL, fills: false, width: 64, first: 64, between: b"n".to_vec() };
+    let file = [&b"\\n"[..], &typist.set(&bytes)].concat();
+    let runs = runs_of_letters(&file);
+    assert_eq!(runs.iter().map(|r| (r.at, r.bytes)).collect::<Vec<_>>(), [(2, bytes.len())]);
+    assert!(check(&file, &runs[0], "half an end") == bytes);
 }

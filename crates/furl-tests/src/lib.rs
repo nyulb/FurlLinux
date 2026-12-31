@@ -43,6 +43,10 @@ pub fn quick() -> bool {
 pub fn or_long<T>(quick: T, long: T) -> T {
     if self::quick() { quick } else { long }
 }
+/// What a disk says if it cannot read a place, and if it is not there any more, as the system counts that.
+pub const BAD_SECTOR: u32 = if cfg!(windows) { 23 } else { 5 };
+pub const GONE: u32 = if cfg!(windows) { 1167 } else { 19 };
+
 pub fn with_7zip() -> bool {
     start(); // or it would still be there although somebody has said that it is not to be
     furl_engine::archive::other::SevenZip::get().is_some()

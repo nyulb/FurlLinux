@@ -12,8 +12,13 @@
 //! locked.*      needs the password "furl"
 //! broken.*      fails with Errc::Corrupt
 //! *torn*        opens, but the end is missing: extracting or testing everything says so in the end
+//! *kept*        what the end of a torn one leaves in doubt does not replace files that are there
+//! *hopeless*    nothing comes out of a torn one
 //! *damaged*     one of its files is damaged
-//! *foreign*     nobody here knows how its files are packed, but for the empty ones
+//! *mixed*       one of its files has another password
+//! *foreign*     nobody here knows how its files are packed, but for the empty ones, and for the first one if it is *mixed* as well
+//! *failing*     the disk that it lies on does not read all of it
+//! *forgetful*   the memory of the PC is faulty
 //! strange.*     fails with Errc::Unsupported
 //! any.furl.exe  an archive that unpacks itself; "opens" in its name: and wants to have a program opened afterwards
 //! any.exe       the same, but for
@@ -23,6 +28,8 @@
 //! *lost*        with versions: there was a newer state, but nobody can read it
 //! *quick*       jobs take 0.3 s instead of 4 s
 //! *clean*       jobs without conflicts and skipped files
+//! *again*       all of its files but one are there already, with the same contents
+//! *unsound*     a new one that is tested before it counts is not what it should be
 //! *outside*     links in what goes into it lead elsewhere
 //! *twice*       and so do others in what these lead to
 //! *mistake*     jobs come upon a mistake in Furl itself, and mistaken.* cannot even be opened for that
@@ -170,6 +177,7 @@ impl Tree {
             modified,
             attributes: 0x20,
             checksum: self.random.next(),
+            ..Default::default()
         });
     }
     /// "quay_loader"
@@ -431,7 +439,7 @@ fn huge() -> Vec<Entry> {
         let size = typical / 2 + random.next() % typical;
         let modified = LATEST - random.next() % (DAY * 600);
         let (kind, attributes, checksum) = (EntryKind::File, 0x20, random.next());
-        Entry { path, kind, size, packed: size * percent / 100, modified, attributes, checksum }
+        Entry { path, kind, size, packed: size * percent / 100, modified, attributes, checksum, start: 0 }
     };
     out.push(folder("frames"));
     for i in 0..500_000 {
@@ -680,6 +688,7 @@ fn apply_edits(path: &Path, entries: &mut Vec<Entry>) {
             modified: LATEST + 5 * DAY,
             attributes: 0x20,
             checksum: 1,
+            ..Default::default()
         });
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -688,7 +697,8 @@ fn apply_edits(path: &Path, entries: &mut Vec<Entry>) {
 // ---- the archive
 
 const DAMAGED_FILE: &str = "assets/audio/music/04 Fog signal.flac";
-const FOREIGN: &str = "This archive is packed with Brotli, which Furl does not support.";
+const FOREIGN: &str = "Furl doesn't support Brotli compression.";
+const LOCKED_FILE: &str = "assets/audio/music/07 Lanterns.flac";
 struct MockArchive {
     path: PathBuf,
     info: ArchiveInfo,
@@ -814,6 +824,7 @@ impl Archive for MockArchive {
             stats.bytes_in += of(i).size;
             stats.bytes_packed += of(i).packed;
         }
+        stats.unchanged = if says(&self.path, "again") { total - 1 } else { 0 };
         let clean = says(&self.path, "clean") || total == 1;
         let work = Work {
             phase: Phase::Extracting,
@@ -833,7 +844,10 @@ impl Archive for MockArchive {
                 let mut skip =
                     |code, why| skipped.push(Skipped { path: target.clone(), reason: error(code, why, &target, 0) });
                 if says(&self.path, "damaged") && e.path == DAMAGED_FILE {
-                    skip(Errc::Corrupt, "A checksum does not agree.");
+                    skip(Errc::Corrupt, "Checksum mismatch.");
+                }
+                if says(&self.path, "mixed") && e.path == LOCKED_FILE {
+                    skip(Errc::WrongPassword, DAMAGED_OR_LOCKED);
                 }
                 if says(&self.path, "foreign") && e.size != 0 {
                     skip(Errc::Unsupported, FOREIGN);
@@ -873,7 +887,12 @@ impl Archive for MockArchive {
             return failed(Errc::DiskFull, "", destination, 112);
         }
         if says(&self.path, "torn") && total >= self.info.files {
-            return failed(Errc::Corrupt, "", &self.path, 0);
+            let what = match () {
+                () if says(&self.path, "kept") => OLDER_ONES_STAY,
+                () if says(&self.path, "hopeless") => NOTHING_RECOVERED,
+                () => "",
+            };
+            return failed(Errc::Corrupt, what, &self.path, 0);
         }
         if !clean && total > 100 {
             let target = destination.join("bin").join("harbour.exe");
@@ -887,6 +906,8 @@ impl Archive for MockArchive {
             skipped.push(Skipped { path: self.path.clone(), reason });
         }
         stats.skipped = skipped;
+        stats.disk_fails = says(&self.path, "failing");
+        stats.memory_fails = says(&self.path, "forgetful");
         stats.seconds = start.elapsed().as_secs_f64();
         Ok(stats)
     }
@@ -911,12 +932,19 @@ impl Archive for MockArchive {
         }
         let mut skipped = Vec::new();
         if says(&self.path, "damaged") {
-            let reason = error(Errc::Corrupt, "The archive is damaged in a place that this file needs.", &self.path, 0);
+            let reason =
+                error(Errc::Corrupt, "Part of the archive needed to extract this file is damaged.", &self.path, 0);
             skipped.push(Skipped { path: DAMAGED_FILE.into(), reason });
         }
-        if says(&self.path, "foreign") {
+        let (is_mixed, is_foreign) = (says(&self.path, "mixed"), says(&self.path, "foreign"));
+        if is_mixed && !is_foreign {
+            let reason = error(Errc::WrongPassword, DAMAGED_OR_LOCKED, &self.path, 0);
+            skipped.push(Skipped { path: LOCKED_FILE.into(), reason });
+        }
+        if is_foreign {
             let reason = error(Errc::Unsupported, FOREIGN, &self.path, 0);
-            let all = self.entries.iter().filter(|e| !e.is_folder() && e.size != 0);
+            let all = self.entries.iter().filter(|e| !e.is_folder() && (e.size != 0 || is_mixed));
+            let all = all.skip(usize::from(is_mixed));
             skipped.extend(all.map(|e| Skipped { path: e.path.clone().into(), reason: reason.clone() }));
         }
         Ok(Stats {
@@ -924,6 +952,8 @@ impl Archive for MockArchive {
             bytes_packed: info.bytes_packed,
             files: info.files - skipped.len() as u32,
             skipped,
+            disk_fails: says(&self.path, "failing"),
+            memory_fails: says(&self.path, "forgetful"),
             folders: info.folders,
             seconds: start.elapsed().as_secs_f64(),
             ..Default::default()
@@ -954,7 +984,7 @@ pub fn open(path: &Path, password: &str, version: Option<u32>, _: &StopToken) ->
             return failed(Errc::Corrupt, why, path, 0);
         }
         "strange" => {
-            return failed(Errc::Unsupported, "This archive uses a method that Furl does not support.", path, 0);
+            return failed(Errc::Unsupported, "Furl doesn't support this archive's compression method.", path, 0);
         }
         _ => {}
     }
@@ -984,6 +1014,16 @@ pub fn open(path: &Path, password: &str, version: Option<u32>, _: &StopToken) ->
         apply_edits(path, &mut entries);
     } else {
         entries.retain(|e| at_that_time(v.created)(&e));
+        // what is newer than that version was not always new: some files had other contents then, some lay elsewhere, and some are gone since
+        let later = last.number - shown;
+        for (i, e) in entries.iter_mut().enumerate().filter(|(_, e)| !e.is_folder()) {
+            match i % 97 {
+                x if x < later as usize => (e.size, e.checksum) = (e.size * 9 / 10, e.checksum ^ 1),
+                x if x > 97 - later as usize / 3 => e.path = format!("{} (draft)", e.path),
+                _ => {}
+            }
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
     }
     Ok(Box::new(MockArchive::new(path, entries, nature.format, encrypted).with_versions(versions, shown)))
 }
@@ -1065,8 +1105,25 @@ pub fn create(
         progress,
         stop,
     };
-    if !work.run(|i| names[i as usize * 3 % names.len()].path.clone(), |_| true) {
+    let name = |i: u32| names[i as usize * 3 % names.len()].path.clone();
+    if !work.run(name, |_| true) {
         return cancelled();
+    }
+    if options.prove {
+        let so_far = start.elapsed().as_secs_f64();
+        let on = |p: &Progress| progress.iter().for_each(|f| f(&Progress { seconds: so_far + p.seconds, ..p.clone() }));
+        let again = Work { phase: Phase::Testing, seconds: work.seconds / 3.0, progress: Some(&on), ..work };
+        if !again.run(name, |_| true) {
+            return cancelled();
+        }
+        if says(archive, "unsound") {
+            return failed(
+                Errc::Io,
+                "The test has shown that not everything would come out again as it was packed, so this was not kept. The memory or a disk of this PC may be faulty.",
+                archive,
+                0,
+            );
+        }
     }
     if !says(archive, "clean") {
         for (path, code, os_code) in [

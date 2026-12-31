@@ -4,7 +4,7 @@
 //! gathered in years that would be far too many, so it only keeps fingerprints of larger pieces, and only of files that have such. They
 //! find what is unchanged in large files, and what has moved. What has changed in between, and all small files, are compared with their
 //! older selves: these are read from the archive and cut into small pieces, and then everything goes on as if they had just gone by.
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -375,7 +375,7 @@ impl<'a> Older<'a> {
         }
         let mut kept: Vec<Option<Kept>> = heap::list(wanted.len());
         for (g, which) in &wanted {
-            let not_counted = Default::default();
+            let not_counted = AtomicU64::new(0);
             let job = Job { pool: hands.pool, stop: hands.stop, bytes_done: &not_counted };
             kept.push(match restore(self.c.unwrap(), &groups[*g], which, job, false) {
                 Ok(x) => Some(x),
@@ -579,11 +579,7 @@ struct Restored<'a> {
 impl Restored<'_> {
     fn bytes(&self, s: &Segment) -> Option<&[u8]> {
         let i = self.wanted.binary_search_by_key(&s.group, |x| x.0).ok()?;
-        let place = self.groups[s.group].held + s.from;
-        let kept = self.kept[i].as_ref()?;
-        let k = kept.places.partition_point(|x| x.0 <= place).checked_sub(1)?;
-        let begin = kept.places[k].1 + (place - kept.places[k].0) as usize;
-        kept.data.get(begin..begin + s.size as usize)
+        self.kept[i].as_ref()?.bytes(self.groups[s.group].held + s.from, s.size as usize)
     }
     /// Cuts segments into small pieces.
     fn cut(&self, all: &[Segment], knife: &Knife, hands: Hands) -> Res<Vec<Known>> {

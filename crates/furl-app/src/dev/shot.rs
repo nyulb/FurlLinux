@@ -354,9 +354,9 @@ impl ControlsView {
             s.set_on(true);
             s
         });
-        row!(Checkbox::new("Do the same"));
+        row!(Checkbox::new("Do this for"));
         row!({
-            let c = Checkbox::new("Do the same");
+            let c = Checkbox::new("Do this for");
             c.set_on(true);
             c
         });
@@ -694,6 +694,13 @@ const SCENES: &[(&str, Scene)] = &[
     ("archive-rar-empty", |s| open(s, native!("D:\\Backups\\empty.rar"))),
     ("versions-archive", |s| open(s, VERSIONS)),
     ("versions", versions),
+    ("changes", |s| {
+        versions(s);
+        (0..6).for_each(|_| _ = s.key(key::DOWN));
+        s.click("compare-versions");
+        s.wait_for(|| s.app.ui.find("changes-sheet").is_some());
+        s.advance(0.6);
+    }),
     ("versions-lost", |s| {
         open(s, native!("D:\\Backups\\Harbour lost versions.furl"));
         s.click("versions");
@@ -789,6 +796,10 @@ const SCENES: &[(&str, Scene)] = &[
     ("job-extract-80", |s| _ = play(s, JobKind::Extract, 0.80)),
     ("job-extract-done", |s| {
         finish(s, JobKind::Extract, stats(1.27, false));
+        s.advance(1.2);
+    }),
+    ("job-extract-again", |s| {
+        finish(s, JobKind::Extract, stats(1.27, false).map(|s| Stats { unchanged: 1280, ..s }));
         s.advance(1.2);
     }),
     ("job-extract-short", |s| {

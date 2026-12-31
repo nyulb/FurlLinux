@@ -5,7 +5,7 @@ use core::ops::Range;
 use crate::base::bytes::ByteReader;
 use crate::base::heap::Roomy;
 
-const BLOCK: usize = 512;
+pub const BLOCK: usize = 512;
 /// Whoever has more members than this is not asked: that would take longer than anything else does.
 const MOST: usize = 20_000;
 

@@ -73,25 +73,25 @@ pub fn notes_between(changelog: &str, current: Version, newest: Version) -> Vec<
 fn flaw_of(manifest: &Value, tag: &str, version: Version, installer: &Value) -> Option<&'static str> {
     let text = |key: &str| manifest[key].as_str().unwrap_or("");
     if manifest["schemaVersion"].as_u64() != Some(1) {
-        return Some("it has an unknown form");
+        return Some("the update information has an unknown format");
     }
     if text("tag") != tag || Version::parse(text("version")) != Some(version) {
-        return Some("it belongs to another version");
+        return Some("the update information is for a different version");
     }
     if text("assetName") != INSTALLER {
-        return Some("it belongs to another file");
+        return Some("the update information is for a different file");
     }
     let url = format!("{PROJECT}/releases/download/{tag}/{INSTALLER}");
     if text("downloadUrl") != url || installer["browser_download_url"].as_str() != Some(&url) {
-        return Some("the address is not the one of this project");
+        return Some("the download address doesn't belong to this project");
     }
     let size = manifest["sizeBytes"].as_u64().filter(|size| (1..=LARGEST).contains(size));
     if size.is_none() || size != installer["size"].as_u64() {
-        return Some("the size is another one");
+        return Some("the size of the installer doesn't match");
     }
     let sha = text("sha256");
     let digits = sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    if sha.len() != 64 || !digits { Some("it has no checksum") } else { None }
+    if sha.len() != 64 || !digits { Some("the checksum is missing") } else { None }
 }
 
 pub fn newest_release(web: &dyn Web, current: Version, public_key: &str) -> Verdict {
@@ -100,7 +100,7 @@ pub fn newest_release(web: &dyn Web, current: Version, public_key: &str) -> Verd
     match latest.status {
         404 => return Verdict::NothingNewer, // no release so far
         403 | 429 => {
-            let text = t!("GitHub does not answer that many questions. Try again in an hour.");
+            let text = t!("GitHub declined the update check. Try again in an hour.");
             return Verdict::Unknown(text.into());
         }
         _ => {}
@@ -111,13 +111,13 @@ pub fn newest_release(web: &dyn Web, current: Version, public_key: &str) -> Verd
     let json: Value = serde_json::from_slice(&latest.body).unwrap_or_default();
     let tag = json["tag_name"].as_str().unwrap_or("");
     let Some(version) = Version::parse(tag) else {
-        return Verdict::Unknown(t!("GitHub's answer makes no sense.").into());
+        return Verdict::Unknown(t!("Furl couldn't read the latest version number from GitHub.").into());
     };
     if version <= current {
         return Verdict::NothingNewer;
     }
 
-    let doubtful = |why: String| Verdict::Doubtful(version, format!("Furl {version} is there, but {why}"));
+    let doubtful = |why: String| Verdict::Doubtful(version, why);
     let asset = |ending: &str| {
         let name = format!("{INSTALLER}{ending}");
         json["assets"].as_array()?.iter().find(|a| a["name"].as_str() == Some(&name))
@@ -125,7 +125,8 @@ pub fn newest_release(web: &dyn Web, current: Version, public_key: &str) -> Verd
     let (Some(installer), Some(manifest), Some(signature)) =
         (asset(""), asset(".manifest.json"), asset(".manifest.sig"))
     else {
-        return doubtful("it cannot be checked. Look at the download page.".into());
+        let why = "Some update files are missing, so Furl can't verify it. Check the download page.";
+        return doubtful(format!("Furl {version} is available. {why}"));
     };
     let load = |asset: &Value| get(web, asset["browser_download_url"].as_str().unwrap_or(""), SMALL);
     let (body, sign) = (load(manifest), load(signature));
@@ -134,13 +135,16 @@ pub fn newest_release(web: &dyn Web, current: Version, public_key: &str) -> Verd
     }
     // not a single value counts before this
     if !is_signed(&body.body, &sign.body, public_key) {
-        return doubtful("its signature is not right. Do not install it.".into());
+        let why = format!("Furl couldn't verify the signature for version {version}. Do not install this update.");
+        return doubtful(why);
     }
     let facts = serde_json::from_slice::<Value>(&body.body);
-    let flaw = facts.as_ref().map_or(Some("it cannot be read"), |facts| flaw_of(facts, tag, version, installer));
+    let flaw = facts
+        .as_ref()
+        .map_or(Some("the update information can't be read"), |facts| flaw_of(facts, tag, version, installer));
     let facts = facts.unwrap_or_default();
     if let Some(flaw) = flaw {
-        return doubtful(format!("something about it is not right: {flaw}."));
+        return doubtful(format!("Furl couldn't verify update {version}: {flaw}."));
     }
     let text = |key: &str| facts[key].as_str().unwrap_or("").to_string();
     let mut release = Release {

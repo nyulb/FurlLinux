@@ -7,7 +7,9 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
-use furl_engine::{Errc, Phase, Progress, Result, Skipped, Stats};
+use furl_engine::{
+    DISK_FAILS, Errc, MEMORY_FAILS, NOTHING_RECOVERED, OLDER_ONES_STAY, Phase, Progress, Result, Skipped, Stats,
+};
 
 use super::View;
 use super::dialogs::{Details, error_details};
@@ -42,9 +44,11 @@ const TUG: f64 = 0.9;
 /// How long an unfurled ribbon swings, in seconds.
 const SWING: f64 = 1.3;
 const GRAPH_SECONDS: f64 = 30.0;
-const PAUSE: &str = "Leaves the disk and the processor to others until you resume";
-const BACKGROUND: &str = "Goes on, but lets everything else on this PC go first";
-const FULL_SPEED: &str = "Takes all that it can get again";
+/// So much of a job is packing if the archive is tested afterwards.
+const PACKED: f64 = 0.75;
+const PAUSE: &str = "Pause until you're ready to resume";
+const BACKGROUND: &str = "Let other apps use the CPU and disk first";
+const FULL_SPEED: &str = "Run at full speed again";
 
 // ---- files, and something about each of them
 
@@ -181,6 +185,8 @@ pub struct JobView {
     app: Weak<App>,
     small: bool,
     kind: JobKind,
+    /// What has been packed is tested before it counts.
+    proves: bool,
     /// Of the archive that is tested.
     checksums: bool,
     /// Why its newest state cannot be read, if that is so.
@@ -196,10 +202,14 @@ pub struct JobView {
     /// What has been extracted is not the newest state of the archive.
     warns: Cell<bool>,
     lacks: Cell<bool>,
+    /// Of an archive that is damaged: how many files are not, as far as anybody knows.
+    not_tested: Cell<u64>,
     texts: RefCell<Texts>,
 
     /// How long it has been going on.
     seconds: Cell<f64>,
+    /// How far it has come, from 0 to 1.
+    share: Cell<f64>,
     speed: Cell<f64>,
     last_seconds: Cell<f64>,
     last_bytes: Cell<u64>,
@@ -232,12 +242,22 @@ pub struct JobView {
     details: RefCell<Option<Rc<Details>>>,
     places: Cell<Places>,
 }
-/// `lacks`: Furl does not know how they are packed, which is no damage.
+/// `lacks`: Furl does not know how they are packed, or they have a password of their own, which is no damage.
 fn skipped_text(kind: JobKind, n: u64, lacks: bool) -> String {
     match kind {
         JobKind::Test if lacks => format::plural(n, "file could not be tested", "files could not be tested"),
         JobKind::Test => format::plural(n, "file is damaged", "files are damaged"),
         _ => format::plural(n, "file was skipped", "files were skipped"),
+    }
+}
+/// How many of the files have not been written, as they were there already with the same contents.
+fn there_already(s: &Stats) -> String {
+    match s.unchanged {
+        0 => String::new(),
+        _ if s.files == 1 => t!("It was there already").into(),
+        n if n == s.files => t!("All of them were there already").into(),
+        1 => t!("1 of them was there already").into(),
+        n => t!("{} of them were there already", format::count(n.into())),
     }
 }
 impl JobView {
@@ -260,6 +280,7 @@ impl JobView {
             app: app.clone(),
             small,
             kind: w.kind,
+            proves: w.options.prove && !matches!(w.kind, JobKind::Extract | JobKind::Test | JobKind::Forget),
             checksums: w.source.as_ref().is_none_or(|s| s.info().has_checksums),
             flaw: w.source.as_ref().map_or(String::new(), |s| s.info().flaw.clone()),
             subject: plan.subject.clone(),
@@ -271,6 +292,7 @@ impl JobView {
             state: Cell::new(State::Running),
             warns: Cell::default(),
             lacks: Cell::default(),
+            not_tested: Cell::default(),
             texts: RefCell::new(Texts {
                 headline: "0%".into(),
                 spoken: spoken.into(),
@@ -278,6 +300,7 @@ impl JobView {
                 ..Default::default()
             }),
             seconds: Cell::default(),
+            share: Cell::default(),
             speed: Cell::default(),
             last_seconds: Cell::default(),
             last_bytes: Cell::default(),
@@ -318,9 +341,9 @@ impl JobView {
         if let Some([processors, memory]) = view.meters() {
             let load = view.app().host().load();
             view.add(processors.clone()).set_tag("cpu");
-            processors.set_tooltip(t!("What Furl uses of all {} processor threads", load.processors));
+            processors.set_tooltip(t!("Furl's CPU usage across {} threads", load.processors));
             view.add(memory.clone()).set_tag("ram");
-            memory.set_tooltip(t!("What Furl uses of the {} in this PC", format::size_round(load.memory_total)));
+            memory.set_tooltip(t!("Furl's memory usage ({} total RAM)", format::size_round(load.memory_total)));
             view.look_at_usage();
         }
         view
@@ -351,6 +374,11 @@ impl JobView {
     }
     pub fn finished(&self) -> bool {
         !self.running()
+    }
+    /// For tests: whether what has been packed is being tested.
+    #[cfg(feature = "dev")]
+    pub fn tests_it(&self) -> bool {
+        self.proves && self.texts.borrow().phase == Phase::Testing
     }
     pub fn headline(&self) -> String {
         self.texts.borrow().headline.clone()
@@ -437,6 +465,18 @@ impl JobView {
         self.look_at_usage();
         // files can grow while they are read
         let share = if p.bytes_total != 0 { (p.bytes_done as f64 / p.bytes_total as f64).min(1.0) } else { 0.0 };
+        // Everything comes by twice then. To unpack it is mostly quicker, and there is no way back between the two.
+        let share = match p.phase {
+            _ if !self.proves => share,
+            Phase::Testing => PACKED + (1.0 - PACKED) * share,
+            _ => PACKED * share,
+        };
+        let share = if self.proves { share.max(self.share.get()) } else { share };
+        self.share.set(share);
+        if p.bytes_done < self.last_bytes.get() {
+            self.last_seconds.set(p.seconds);
+            self.last_bytes.set(p.bytes_done);
+        }
         self.wind(|roll| roll.to(share));
         self.seconds.set(p.seconds);
         let headline = format!("{}%", (share * 100.0) as u32);
@@ -473,16 +513,17 @@ impl JobView {
             });
         }
         // The rest at the average speed so far, which wanders less than the current one.
-        let average = if p.seconds > 0.4 { p.bytes_done as f64 / p.seconds } else { 0.0 };
-        let left = p.bytes_total.saturating_sub(p.bytes_done) as f64 / average;
+        let left = if p.seconds > 0.4 && share > 0.0 { Some(p.seconds * (1.0 / share - 1.0)) } else { None };
         let (done, total, packed) =
             (format::size_round(p.bytes_done), format::size_round(p.bytes_total), format::size_round(p.bytes_packed));
         let mut t = self.texts.borrow_mut();
         t.facts = [
             if self.speed.get() > 0.0 && !self.paused.get() { format::speed(self.speed.get()) } else { "-".into() },
             format::clock(p.seconds),
-            if average > 0.0 && p.bytes_total != 0 { format::clock(left.ceil()) } else { "-".into() },
+            left.map_or("-".into(), |left| format::clock(left.ceil())),
             match self.kind {
+                // it stays what it was when all had been packed
+                _ if self.proves && p.phase == Phase::Testing => core::mem::take(&mut t.facts[3]),
                 _ if self.small => t!("{} of {}", done, total),
                 JobKind::Test => t!("{} of {}", done, total),
                 JobKind::Extract => t!("{} to {}", packed, done),
@@ -566,7 +607,7 @@ impl JobView {
             JobKind::Create => t!("The archive was not created"),
             JobKind::Snapshot if !self.archive.borrow().exists() => t!("The archive was not created"),
             JobKind::Extract => t!("Not everything was extracted"),
-            JobKind::Test if is_flaw => t!("The newest state cannot be read"),
+            JobKind::Test if is_flaw => t!("Couldn't read the latest changes"),
             JobKind::Test if e.code == Errc::Corrupt => t!("This archive is damaged"),
             JobKind::Test => t!("This archive could not be tested"),
             _ => t!("The archive was not changed"),
@@ -574,17 +615,25 @@ impl JobView {
         let mut summary = if is_flaw { words::of_any(&self.flaw) } else { words::of_error(e) };
         let back = match self.kind {
             _ if self.small => t!("Close"),
-            JobKind::Create | JobKind::Snapshot => t!("Change and try again"),
+            JobKind::Create | JobKind::Snapshot => t!("Edit and try again"),
             _ => t!("Back"),
         };
         if self.kind == JobKind::Extract && matches!(e.code, Errc::Corrupt | Errc::DiskFull) {
             // The engine has written all that it could read, or that there was room for, before it gave up on the rest.
+            let has_none = e.code == Errc::Corrupt && e.detail == NOTHING_RECOVERED;
             summary += "\n";
             summary += &match e.code {
-                Errc::Corrupt => t!("What could be read is in {}, but something may be missing.", self.folder()),
-                _ => t!("What there was room for is in {}, but the rest is missing.", self.folder()),
+                Errc::Corrupt if has_none || e.detail == OLDER_ONES_STAY => words::of_any(&e.detail),
+                // some kinds have no checksums for single files, so nobody can say which of them are right
+                Errc::Corrupt => {
+                    let folder = self.folder();
+                    t!("Furl saved the files it could recover in {}. Some files may be missing or damaged.", folder)
+                }
+                _ => t!("Files already extracted are in {}. Free up space and try again.", self.folder()),
             };
-            self.add_result_button(t!("Show in folder"), "show", Self::reveal);
+            if !has_none {
+                self.add_result_button(t!("Show in folder"), "show", Self::reveal);
+            }
         }
         if self.app().unpacks_itself() {
             // another folder may do
@@ -611,26 +660,34 @@ impl JobView {
         let older = s.skipped.iter().any(|x| is_flaw(&x));
         // a list of these says which files they are
         let damaged = s.skipped.iter().any(|x| !is_flaw(&x) && x.reason.code == Errc::Corrupt);
-        let lacks = !damaged && s.skipped.iter().any(|x| x.reason.is_unknown_method());
+        let open = s.skipped.iter().filter(|x| x.reason.leaves_it_open()).count() as u64;
+        let lacks = !damaged && open != 0;
         self.lacks.set(lacks);
-        self.warns.set(older || damaged || lacks);
+        // only the others are damaged, and the list says why for each of them
+        self.not_tested.set(if damaged && self.kind == JobKind::Test { open } else { 0 });
+        let of_this_pc = s.disk_fails || s.memory_fails;
+        self.warns.set(older || damaged || lacks || of_this_pc);
         match self.kind {
             JobKind::Test if damaged || lacks => {
-                headline = if damaged { t!("This archive is damaged") } else { t!("This archive could not be tested") }
-                    .to_string();
+                headline = match () {
+                    () if damaged => t!("This archive is damaged"),
+                    () if s.files != 0 => t!("Some files could not be tested"),
+                    () => t!("This archive could not be tested"),
+                }
+                .to_string();
                 spoken = headline.clone();
-                summary = t!("{} in order", files);
+                summary = t!("Successfully checked: {}", files);
                 self.add_result_button(t!("Back"), "done", Self::leave);
             }
             JobKind::Test => {
                 // Without checksums a file with wrong bytes in it reads as well as any other. Do not promise more.
-                headline =
-                    if self.checksums { t!("No problems found") } else { t!("Everything could be read") }.to_string();
+                headline = if self.checksums { t!("No problems found") } else { t!("Furl could read all the files") }
+                    .to_string();
                 spoken = headline.clone();
                 summary = if self.checksums {
                     t!("{} checked in {}", files, time)
                 } else {
-                    let note = t!("This archive has no checksums, so damage inside a file would not show.");
+                    let note = t!("This archive has no checksums. Furl can't verify file contents.");
                     t!("{} read in {}", files, time) + ".\n" + note
                 };
                 self.add_result_button(t!("Done"), "done", Self::leave);
@@ -638,14 +695,15 @@ impl JobView {
             JobKind::Extract => {
                 // not everything that somebody may have expected, and that is said first
                 headline = match () {
-                    () if older => t!("An older state was unfurled").into(),
+                    () if older => t!("Unfurled an earlier version").into(),
                     () if damaged || lacks => t!("Not everything was extracted").into(),
                     () => t!("Unfurled in {}", time),
                 };
                 spoken = if older || damaged || lacks { headline.clone() } else { t!("Done in {}", time) };
                 let bytes = format::size_round(s.bytes_in);
+                let more = if older { words::of_any(&self.flaw) } else { there_already(s) };
                 summary = t!("{}, {}, extracted to {}", files, bytes, self.folder())
-                    + &if older { format!(".\n{}", words::of_any(&self.flaw)) } else { String::new() };
+                    + &if more.is_empty() { more } else { format!(".\n{more}") };
                 self.add_result_button(t!("Show in folder"), "show", Self::reveal);
                 self.add_result_button(t!("Done"), "done", Self::leave);
             }
@@ -660,17 +718,23 @@ impl JobView {
                 let saved = format::saved_text(s.bytes_in, s.bytes_packed);
                 let saved = if saved.is_empty() { saved } else { format!(", {saved}") };
                 let mut text = match next {
-                    Some(v) if v.read == 0 => t!("Version {}. Nothing in the files has changed", v.number),
+                    Some(v) if v.read == 0 => t!("Version {}. No new file data", v.number),
                     Some(v) => {
                         let (new, added) = (format::size_round(v.read), format::size_round(v.added));
-                        t!("Version {}. {} were new or had changed and take up {}", v.number, new, added)
+                        t!("Version {}. New or changed files total {}. The archive grew by {}", v.number, new, added)
                     }
-                    None => t!("{} became {}", before, after) + &saved,
+                    None => t!("{} before compression, {} in the archive", before, after) + &saved,
                 };
                 let name = name_of(&s.archive);
                 if !name.is_empty() && name != name_of(&self.archive.replace(s.archive.clone())) {
                     text += ".\n";
-                    text += &t!("Something with that name came first, so it is called {}", name);
+                    text += &t!("That name was taken, so Furl saved the archive as {}", name);
+                }
+                // a list of what was skipped comes first, and a TAR archive has no checksums
+                if self.proves && s.skipped.is_empty() {
+                    let checked = furl_engine::format_of(&s.archive) != Some(furl_engine::Format::Tar);
+                    text += ".\n";
+                    text += if checked { t!("Tested, no problems found") } else { t!("Furl could read all the files") };
                 }
                 summary = text;
                 if !self.small {
@@ -688,6 +752,9 @@ impl JobView {
                 self.add_result_button(t!("Done"), "done", Self::leave);
             }
         }
+        let advice = [(s.disk_fails, DISK_FAILS), (s.memory_fails, MEMORY_FAILS)];
+        let advice = advice.iter().filter(|x| x.0).map(|x| words::of_any(x.1));
+        let summary = advice.fold(summary, |all, more| format!("{}.\n{more}", all.trim_end_matches('.')));
         let mut t = self.texts.borrow_mut();
         (t.headline, t.spoken, t.summary) = (headline, spoken, summary);
         if self.meters().is_some() {
@@ -701,7 +768,7 @@ impl JobView {
         if !left.is_empty() {
             self.skipped.set(left);
             self.skipped.show(true);
-        } else if !older {
+        } else if !older && !of_this_pc {
             self.close_soon();
         }
     }
@@ -728,12 +795,12 @@ impl JobView {
         let usage = self.usage.get();
         if let Some((average, most)) = usage.in_all(s.seconds) {
             let [average, most] = [average, most].map(|share| format!("{:.0}%", share * 100.0));
-            told += &t!("CPU {}, at most {}. ", average, most);
-            all.extend([(average, t!("CPU on average")), (most, t!("CPU at most"))]);
+            told += &t!("Average CPU usage {}, peak {}. ", average, most);
+            all.extend([(average, t!("Average CPU")), (most, t!("Peak CPU"))]);
         }
         let memory = format::size_round(usage.most_memory);
-        told += &t!("RAM at most {}", memory);
-        all.push((memory, t!("RAM at most")));
+        told += &t!("Peak RAM: {}", memory);
+        all.push((memory, t!("Peak RAM")));
         (all, told)
     }
 
@@ -1010,6 +1077,7 @@ impl JobView {
             _ if self.paused.get() => t!("Paused").into(),
             Phase::Scanning => t!("Looking at the files...").into(),
             Phase::Finishing => t!("Finishing...").into(),
+            Phase::Testing if self.proves => t!("Testing the archive...").into(),
             _ => c.text_engine.fit_middle(&t.file, Type::Caption, width),
         }
     }
@@ -1066,13 +1134,14 @@ impl JobView {
         format!("{}. {}", self.texts.borrow().spoken, self.whole_summary())
     }
     fn whole_summary(&self) -> String {
-        match self.skipped.count() as u64 {
+        match self.skipped.count() {
             0 => self.summary(),
-            n => {
-                let summary = self.summary();
-                format!("{}. {}.", summary.trim_end_matches('.'), skipped_text(self.kind, n, self.lacks.get()))
-            }
+            _ => format!("{}. {}.", self.summary().trim_end_matches('.'), self.about_skipped()),
         }
+    }
+    /// How many files the list has, and what that means.
+    fn about_skipped(&self) -> String {
+        skipped_text(self.kind, self.skipped.count() as u64 - self.not_tested.get(), self.lacks.get())
     }
     fn paint_large(&self, c: &Canvas) {
         let progress = self.progress(c);
@@ -1104,7 +1173,7 @@ impl JobView {
             c.stroke(card, c[Tok::Line], 10.0);
             let mut line = p.skipped_title;
             c.icon(line.cut_left(16.0, 10.0), Icon::Warning, c[Tok::Warn]);
-            c.text(line, &skipped_text(self.kind, skipped, self.lacks.get()), Type::RowStrong, c[Tok::Text1]);
+            c.text(line, &self.about_skipped(), Type::RowStrong, c[Tok::Text1]);
             c.hline(card.x + 1.0, card.right() - 1.0, card.y + 39.0, c[Tok::Line]);
         }
         let closing = c.follow(&self.closing);
@@ -1217,6 +1286,24 @@ impl Widget for JobView {
             () if self.paused.get() => t!("{}, paused", self.headline()),
             () if self.in_background.get() => t!("{}, in the background", self.headline()),
             () => self.headline(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_that_were_there_already() {
+        for (files, unchanged, said) in [
+            (5, 0, ""),
+            (1, 1, "It was there already"),
+            (5, 5, "All of them were there already"),
+            (5, 1, "1 of them was there already"),
+            (1284, 1280, &format!("{} of them were there already", format::count(1280))),
+        ] {
+            assert_eq!(there_already(&Stats { files, unchanged, ..Default::default() }), said);
         }
     }
 }

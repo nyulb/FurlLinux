@@ -1,8 +1,9 @@
 # Third-party notices
 
-Furl itself is released under the MIT License (`LICENSE`; beside the programs it is called `License.txt`). This lists what others have
-contributed to `FurlApp.exe`, `furl.exe`, `Furl.sfx`, `FurlMenu.dll` and `furl` for Linux, and to what comes with them. `Furl.sfx` is a part of every self-extracting archive that Furl
-makes; it is built from the same parts as `FurlApp.exe`. So is `FurlMenu.dll`, but for ash and serde_json with its parts.
+Furl is distributed under the MIT License (`LICENSE`, called `License.txt` next to the programs). This file lists the third-party components in the Windows and Linux releases: `FurlApp.exe`, `furl.exe`, `Furl.sfx`,
+`FurlMenu.dll` and `furl` for Linux. Every self-extracting archive that Furl creates includes `Furl.sfx`.
+
+`Furl.sfx` contains the same components as `FurlApp.exe`. `FurlMenu.dll` contains them too, except for ash, serde_json and the components of serde_json.
 
 ## 7-Zip
 

@@ -11,11 +11,10 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, ExitProcess, GetActiveProcessorCount, GetCurrentProcess, GetCurrentProcessorNumberEx,
-    GetCurrentThread, GetProcessAffinityMask, GetProcessGroupAffinity, IsProcessorFeaturePresent,
-    PF_AVX2_INSTRUCTIONS_AVAILABLE, SetThreadGroupAffinity,
+    GetCurrentThread, GetProcessAffinityMask, GetProcessGroupAffinity, SetThreadGroupAffinity,
 };
 
-use crate::base::processor::{FACTS_1, FACTS_7, FACTS_8, TOO_OLD};
+use crate::base::processor::{FACTS_1, FACTS_7, FACTS_8, SAVED, TOO_OLD};
 use crate::base::topology::CacheGroup;
 
 /// Some logical processors, all of them in the same group of Windows.
@@ -168,10 +167,11 @@ pub unsafe extern "system" fn look_at_processor() -> i32 {
         "test ecx, {facts_8}",
         "jnz 2f",
         // and Windows saves the wide registers, too
-        "mov ecx, {avx2}",
-        "call {is_present}",
-        "test eax, eax",
-        "jz 2f",
+        "xor ecx, ecx",
+        "xgetbv",
+        "not eax",
+        "test eax, {saved}",
+        "jnz 2f",
         "xor eax, eax",
         "add rsp, 48",
         "pop rbx",
@@ -205,10 +205,9 @@ pub unsafe extern "system" fn look_at_processor() -> i32 {
         facts_1 = const FACTS_1,
         facts_7 = const FACTS_7,
         facts_8 = const FACTS_8,
-        avx2 = const PF_AVX2_INSTRUCTIONS_AVAILABLE,
+        saved = const SAVED,
         errors = const STD_ERROR_HANDLE,
         console_size = const TOO_OLD.len(),
-        is_present = sym IsProcessorFeaturePresent,
         std_handle = sym GetStdHandle,
         console = sym GetConsoleWindow,
         file_type = sym GetFileType,
@@ -228,4 +227,58 @@ macro_rules! before_everything {
         #[unsafe(link_section = ".CRT$XIC")]
         static $name: unsafe extern "system" fn() -> i32 = $f;
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ffi::CStr;
+
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::{IsProcessorFeaturePresent, PF_XMMI64_INSTRUCTIONS_AVAILABLE};
+
+    use super::*;
+
+    /// Where this program has the address of a function of Windows, once for every part of it that asks for one.
+    fn places_of(function: &CStr) -> Vec<*mut usize> {
+        let base = unsafe { GetModuleHandleW(core::ptr::null()) }.cast::<u8>();
+        let number = |at: usize| unsafe { base.add(at).cast::<u32>().read_unaligned() } as usize;
+        let mut found = Vec::new();
+        // the second table behind the header has the libraries, 20 bytes each: the names of their functions, and where the addresses are
+        let mut library = number(number(60) + 144);
+        while number(library + 16) != 0 {
+            let (names, addresses) = (number(library), number(library + 16));
+            let name = |i: usize| unsafe { base.add(names + 8 * i).cast::<u64>().read() } as usize;
+            for i in (0..).take_while(|&i| name(i) != 0) {
+                // with the first bit it has a number and no name
+                if name(i) >> 63 == 0 && unsafe { CStr::from_ptr(base.add(name(i) + 2).cast()) } == function {
+                    found.push(unsafe { base.add(addresses + 8 * i) }.cast());
+                }
+            }
+            library += 20;
+        }
+        found
+    }
+
+    /// Before version 2004 Windows 10 says of every processor that it has no AVX2 (`IsProcessorFeaturePresent`), and Furl did not start there. The Windows here says no to everything, and that must not
+    /// matter: only what the processor says, and what the system saves of it.
+    #[test]
+    fn a_windows_that_does_not_know_avx2() {
+        extern "system" fn no(_: u32) -> i32 {
+            0
+        }
+        let put = |place: *mut usize, function: usize| unsafe {
+            let mut rights = 0;
+            assert!(VirtualProtect(place.cast(), 8, PAGE_READWRITE, &mut rights) != 0);
+            let before = place.replace(function);
+            VirtualProtect(place.cast(), 8, rights, &mut rights);
+            before
+        };
+        let places = places_of(c"IsProcessorFeaturePresent");
+        let before: Vec<usize> = places.iter().map(|&p| put(p, no as *const () as usize)).collect();
+        let knows_sse2 = unsafe { IsProcessorFeaturePresent(PF_XMMI64_INSTRUCTIONS_AVAILABLE) };
+        let good = unsafe { look_at_processor() }; // which ends the program if it is not
+        places.iter().zip(before).for_each(|(&p, function)| _ = put(p, function));
+        assert_eq!((knows_sse2, good), (0, 0));
+    }
 }

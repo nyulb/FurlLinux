@@ -14,7 +14,7 @@ use crate::base::format;
 use crate::base::geom::*;
 use crate::base::words;
 use crate::core::app::{App, Session};
-use crate::core::archive_model::{ArchiveModel, Column, NodeId, ROOT, Sort};
+use crate::core::archive_model::{ArchiveModel, Column, NodeId, ROOT, SYNC_LIMIT, Sort};
 use crate::core::names::{Query, folder_name};
 use crate::core::scan::name_of;
 use crate::core::worker::LatestWorker;
@@ -30,8 +30,6 @@ use crate::ui::menu::{MenuItem, open_menu, open_menu_under};
 use crate::ui::text_field::TextField;
 use crate::ui::widget::*;
 
-/// Listings up to this size are sorted between two frames; anything bigger goes to another thread.
-const SYNC_LIMIT: usize = 30_000;
 /// Seconds before anything says "please wait".
 const PATIENCE: f64 = 0.15;
 
@@ -88,7 +86,7 @@ impl Breadcrumb {
         // The archive itself is an icon: its name is already in large letters right above.
         let top = Button::new("", Icon::Archive, Look::Ghost);
         top.set_label(archive);
-        top.set_tooltip(t!("Top of {}", archive));
+        top.set_tooltip(t!("Root of {}", archive));
         parts.push(Part { name: archive.into(), path: String::new(), button: top });
         let mut end = 0;
         for name in folder.split('/').filter(|name| !name.is_empty()) {
@@ -249,11 +247,11 @@ impl ArchiveView {
             ),
             (&self.add, "add", String::new(), Self::open_add_menu),
             (&self.delete, "delete", words::with_keys("Delete from the archive", "Del"), Self::delete_selection),
-            (&self.test, "test", words::with_keys("Read everything and check it", "F5"), |view: &Self| {
+            (&self.test, "test", words::with_keys("Check the archive for errors", "F5"), |view: &Self| {
                 view.app().test_archive()
             }),
             (&self.info, "info", String::new(), Self::show_info),
-            (&self.versions, "versions", t!("What was in it before, and what comes next").into(), Self::show_versions),
+            (&self.versions, "versions", t!("View and manage saved versions").into(), Self::show_versions),
         ] {
             WidgetExt::add(self, button.clone()).set_tag(tag);
             button.set_tooltip(&tip);
@@ -292,8 +290,7 @@ impl ArchiveView {
             let app = self.app();
             let s = app.settings.borrow();
             self.list.set_widths(&s.columns);
-            let column = Column::ALL[s.sort_column.min(Column::ALL.len() - 1)];
-            self.list.set_sort(Sort { column, descending: s.sort_descending });
+            self.list.set_sort(s.sort());
         }
         self.list.on_sort.set_with(when_told(me, |view: &Self, sort: &Sort| view.set_sort(*sort)));
         self.list.on_widths.set(when(me, |view: &Self| {
@@ -381,9 +378,9 @@ impl ArchiveView {
             facts += t!(", protected");
         }
         if !info.flaw.is_empty() {
-            facts += t!(". Its newest state cannot be read"); // why stands with the versions, and in the results
+            facts += t!(". Furl couldn't read the latest changes"); // why stands with the versions, and in the results
         } else if info.damaged {
-            facts += t!(". Damaged, something may be missing");
+            facts += t!(". This archive is damaged. Some files may be missing");
         }
         self.texts.borrow_mut().facts = facts;
         // The roll settles by a few degrees, once.
@@ -473,6 +470,10 @@ impl ArchiveView {
         let rows = move |model: &ArchiveModel, stop: &StopToken| {
             if searching { model.search(&wanted, sort, stop) } else { model.list(folder, sort, stop) }
         };
+        if !searching && let Some(rows) = model.ready(folder, sort) {
+            self.worker.cancel();
+            return self.rows_ready(rows, query, scroll);
+        }
         let many = if searching { model.len() } else { model.children(folder).len() };
         if many <= SYNC_LIMIT {
             self.worker.cancel();
@@ -637,7 +638,7 @@ impl ArchiveView {
         vec![
             MenuItem::new(to, Icon::Extract, ask).help(t!("Extract to a folder")).shortcut("Ctrl+E"),
             MenuItem::new(here, Icon::FolderOpen, into(beside.clone()))
-                .help(t!("Extract to the folder of the archive")),
+                .help(t!("Extract to the same folder as the archive")),
             MenuItem::new(into_new, Icon::FolderAdd, into(beside.join(&name)))
                 .help(t!("Extract to a new folder beside the archive")),
         ]
@@ -698,7 +699,7 @@ impl ArchiveView {
                     *view.session.focus_name.borrow_mut() = name.clone();
                     view.browse(&folder, true);
                 });
-                entries.push(MenuItem::new(t!("Show in its folder"), Icon::Folder, show));
+                entries.push(MenuItem::new(t!("Open containing folder"), Icon::Folder, show));
             }
             entries.push(MenuItem::line());
             entries.extend(self.extract_entries());
@@ -735,13 +736,13 @@ impl ArchiveView {
             format::plural(picked.len() as u64, "item", "items")
         };
         let note = if one && !model.node(picked[0]).folder {
-            t!("It takes up {} unpacked.", bytes)
+            t!("Uncompressed size: {}.", bytes)
         } else {
-            t!("That is {}, {} unpacked.", format::plural(totals.files, "file", "files"), bytes)
+            t!("{} ({} uncompressed).", format::plural(totals.files, "file", "files"), bytes)
         };
         let earlier = match model.info().versions.is_empty() {
             true => t!("This cannot be undone."),
-            false => t!("Earlier versions keep what they have."),
+            false => t!("Earlier versions won't change."),
         };
         let note = format!("{note} {} {earlier}", t!("Files outside the archive are not touched."));
         let delete = when(&self.app, move |app: &App| app.delete_from_archive(paths.clone()));
@@ -753,7 +754,7 @@ impl ArchiveView {
             self.ui().open(info_dialog(&model, &self.session.path));
         }
     }
-    fn show_versions(&self) {
+    pub fn show_versions(&self) {
         if let Some(model) = self.model().filter(|_| self.ready()) {
             self.ui().open(versions_sheet(&self.app(), &self.session, &model));
         }
@@ -774,10 +775,10 @@ impl ArchiveView {
             return t!("Only the latest version can be changed").into();
         }
         if info.format == Format::Other {
-            return t!("{} archives can only be read", info.format_name);
+            return t!("{} archives are read-only", info.format_name);
         }
         // Others of its kind can be changed. This one has something in it that would get lost.
-        t!("This {} archive can only be read", info.format_name)
+        t!("This {} archive is read-only", info.format_name)
     }
     fn say_only_read(&self) {
         self.ui().toast(self.only_read(), Icon::Info);
@@ -984,7 +985,7 @@ impl Widget for ArchiveView {
         // An empty table explains itself.
         if let Some(model) = model.filter(|_| self.list.count() == 0 && !self.worker.busy()) {
             let (title, note) = match (searching, model.len() <= 1) {
-                (true, _) => (t!("Nothing found"), t!("Try fewer letters, or a pattern like *.png")),
+                (true, _) => (t!("Nothing found"), t!("Try a shorter search or a pattern like *.png")),
                 (false, true) => (t!("This archive is empty"), ""),
                 (false, false) => (t!("This folder is empty"), ""),
             };

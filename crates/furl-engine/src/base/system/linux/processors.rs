@@ -121,15 +121,12 @@ pub unsafe extern "C" fn look_at_processor() -> i32 {
 
 #[cfg(target_arch = "x86_64")]
 static TEXT: [u8; TOO_OLD.len()] = *TOO_OLD.as_bytes().first_chunk().unwrap();
-/// Leaf 1, ecx: the system saves more than the first registers, and tells what.
-#[cfg(target_arch = "x86_64")]
-const TELLS: u32 = 1 << 27;
 
 /// For `checks_processor!`. Does not come back if the processor is too old.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 pub unsafe extern "C" fn look_at_processor() -> i32 {
-    use crate::base::processor::{FACTS_1, FACTS_7, FACTS_8};
+    use crate::base::processor::{FACTS_1, FACTS_7, FACTS_8, SAVED};
     core::arch::naked_asm!(
         "push rbx",
         "xor eax, eax",
@@ -159,7 +156,7 @@ pub unsafe extern "C" fn look_at_processor() -> i32 {
         "xor ecx, ecx",
         "xgetbv",
         "not eax",
-        "test eax, 6",
+        "test eax, {saved}",
         "jnz 2f",
         "xor eax, eax",
         "pop rbx",
@@ -174,9 +171,10 @@ pub unsafe extern "C" fn look_at_processor() -> i32 {
         "mov eax, {exit}",
         "syscall",
         "ud2",
-        facts_1 = const FACTS_1 | TELLS,
+        facts_1 = const FACTS_1,
         facts_7 = const FACTS_7,
         facts_8 = const FACTS_8,
+        saved = const SAVED,
         size = const TOO_OLD.len(),
         write = const libc::SYS_write,
         exit = const libc::SYS_exit_group,

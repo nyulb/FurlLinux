@@ -373,7 +373,7 @@ impl ArchiveList {
         c.text(text, &words, Type::Row, c[Tok::Text1]);
         if searching && cell.w > 40.0 {
             let folder = &model.path(id)[..(n.name_at as usize).saturating_sub(1)];
-            let folder = if n.name_at == 0 { t!("top folder") } else { folder };
+            let folder = if n.name_at == 0 { t!("root folder") } else { folder };
             c.text(cell, &c.text_engine.fit_middle(folder, Type::Caption, cell.w), Type::Caption, c[Tok::Text2]);
         }
     }

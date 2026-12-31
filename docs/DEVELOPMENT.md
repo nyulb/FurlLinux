@@ -37,6 +37,8 @@ cargo fuzz [--quick] [--seconds N] [--seed N] [--only attacks|codecs|archives|le
 .\tools\boot-test.ps1            the same for a whole disk with a small Windows on it (EFI and BIOS): virtual PCs start from every version that comes out; administrator rights, Hyper-V
 .\installer\test.ps1 [-Only NAME]     installs, updates and removes "Furl Test", with a part of the registry and a package of its own, also over a copy of 1.1.1 (old.iss);
                                  administrator rights and what build.ps1 has made. Only needed if the installer, the updater or the entries in Explorer have changed
+.\tools\windows-test.ps1 -Iso FILE [-Before FILE]     Furl on another Windows: installs it in a virtual PC over an earlier version, works with it, updates it while it is open and removes it, ten minutes in
+                                 which nobody has to do anything. Before every release with the oldest Windows that Furl is for, see "Releases"; administrator rights, Hyper-V, what build.ps1 has made
 python tools/sanitize.py         codecs, archives and damaged files under AddressSanitizer, four minutes; after changes to code that is `unsafe`, and before a release
 cargo test -p furl-app -- --ignored --nocapture online       the updater asks the real GitHub instead of a pretended one
 ```
@@ -49,9 +51,9 @@ as witnesses), `codecs` (each by itself), `formats` (archives of other kinds: ma
 other contents, `FURL_WITHOUT_7ZIP=1` leaves everything to the library of Windows, and with `FURL_OLD_LIBRARY=1` that one can do no more than the one of Windows 10. `windows10` runs all of `formats` like that, every time. The test in `crates/furl-cli/tests/cli.rs` that starts a self-extracting archive needs `Furl.sfx` beside `target\sizes\furl.exe` and says so when it is
 not there.
 
-### What a test has to show
+### Test requirements
 
-**What has been packed is unpacked, to files as well, and compared byte by byte.** Neither "it was packed" nor the size of an archive says that anybody can open it. Furl 1.5.0 went out with a mistake that made archives nobody
+**Round-trip tests must extract files to disk and compare them byte for byte with the originals.** Neither "it was packed" nor the size of an archive proves that anyone can open it. Furl 1.5.0 shipped with a bug that made archives nobody
 could open, although hundreds of tests packed and unpacked: none of them had the same pictures in several places. So:
 
 - **New kinds of data also lie in several places, with other neighbours each time.** `a_folder()` and `with_relatives()` (`crates/furl-tests/src/relatives.rs`) make such folders: copies of which some files are gone, another head, no
@@ -69,7 +71,7 @@ could open, although hundreds of tests packed and unpacked: none of them had the
 - **What works by itself has to work together.** A declined link, a drive that is away and `--keep` were each tested, and together they lost the last copy of a file. Whatever has to do with which files get into an archive
   that keeps versions belongs into `links_and_all_else_together` in `tests/versions.rs`: it makes folders, links, hard links, copies, drives that come and go (also between the listing and the reading), two inputs of one name, ordinary archives that begin to keep versions, names that are left out, open files, listings that break off and cancelled jobs at random, and compares every version with
   what a simple walk through the folders finds. After changes there: `python tools/suite.py --only together --seeds 2-60`.
-  It cancels jobs after a time, so the same number can go another way when the PC is busy: what "went well alone" is repeated with many copies at once, and what has failed stands in the story that the test tells.
+  It cancels jobs after a time, so the same number can go another way when the PC is busy: what "went well alone" is repeated with many copies at once, and the test log lists the operations that led to the failure.
 - **Many contents, not only the usual ones.** Contents are made up by chance, but always the same by default, so tests that pass every day say nothing about a folder in thirty. Furl 1.5.0 to 1.5.2 could not take some versions
   out of an archive: 7 of 200 contents showed it, and nobody had tried them. Before a release, and after changes to versions, copies or what is packed in files: `python tools/suite.py --only versions --seeds 2-41` (six minutes), and the other
   groups with a few numbers. What fails says with which one, and `FURL_SEED=number` shows it again. That takes the same test program: machine code in the contents comes from the program itself, so another build has other contents. A test
@@ -93,7 +95,7 @@ cargo check -p furl-engine -p furl-cli -p furl-tests --features furl-tests/fuzz 
 tells within seconds whether it still compiles. The kernels are written in the instructions of x86-64. On ARM64 the same names stand for code of our own (`base/simd`), and the feature `portable` takes that on x86-64, too:
 `python tools/suite.py --features furl-engine/portable` runs all tests with it, which takes a quarter of an hour. Whoever changes `base/simd` does that. WSL shares the processors with Windows, so `tools/benchlock.py` is for `wsl.exe` as well.
 
-### Looking for a crash
+### Crash investigation
 
 What crashes only under `cdb` is no mistake of Furl: it mixes up AVX registers of new threads (docs/RESEARCH.md, "Looking for mistakes"). Look for it without a debugger, with `--guard`.
 
@@ -121,7 +123,7 @@ It also undoes the lowest disk and memory priority that programs started from a 
 The profile `sizes` checks every number for overflow and is not optimised across crates: never time with it.
 
 **Judging.** Changes are judged by every set, not by the sum. `bench/sets.json` lists the test data: `tune` for choosing, `check` only for confirming what was chosen. Whoever looks at the latter while choosing spoils them, and some of them have been (`go.tar` and `photos2` decided
-about limits). So there are three more, which `tools/wide.py` has made of files of 600 installed programs and development kits, and of 66 small public files for what no program brings along (`bench/downloads.json` has
+about limits). So there are three more, which `tools/wide.py` has made of files of 600 installed programs and development kits, and of small public files for what no program brings along (`bench/downloads.json` has
 their addresses, licences and checksums, `python tools/wide.py fetch` gets them):
 
 | | |
@@ -129,9 +131,10 @@ their addresses, licences and checksums, `python tools/wide.py fetch` gets them)
 | `wide` | 173 kinds of data, 279 MB, from CSV and SQL over fonts, textures, neural networks and programs for eight processors to camera RAW, maps, genomes and disk images. Until 28 December 2026 there were 162: results from before that are about these. Every kind is a set of its own (`wide/csv`) and counts the same. `tools/sizes.py NEW OLD --sets wide` takes ten seconds for a level |
 | `micro` | the same with a single file of each, 12 MB: two seconds, for trying things out |
 | `blind` | the same kinds, 246 MB, but other files, from other programs or other public sources. Only for changes that are finished: one has to name it, whoever does is written down in `blind.txt` beside the data, and the tools only tell what comes out of all of them together |
+| `wide2`, `blind2` | 56 more kinds, 85 and 60 MB, collected on 29 December 2026 from public test files with free licences: 3D models, scientific formats, databases, event logs, old Office files, whole Linux programs with symbols and more. They are separate, so that older numbers for `wide` and `blind` stay comparable, and follow the same rules |
 
 `tables` is what `bench/tables.py` makes. The data lies in the
-folder `FURL_DATA`, with master copies in `corpora\`; `python tools/corpora.py check` tells whether it is what it was, `restore` brings it back. It is not public, because other people have rights in some of it. What
+folder that `git config furl.data FOLDER` names once for all worktrees, or `FURL_DATA`, with master copies in `corpora\`; `python tools/corpora.py check` tells whether it is what it was, `restore` brings it back. It is not public, because other people have rights in some of it. What
 [docs/BENCHMARKS.md](BENCHMARKS.md) says about the sets is enough to make similar ones.
 
 ## Benchmarks
@@ -148,6 +151,8 @@ Only the owner of the project makes them, because only they have the key.
 The version stands in `Cargo.toml` alone; what is new in it stands in `CHANGELOG.md`, which the app shows, written as [CLAUDE.md](../CLAUDE.md#rules-for-every-change) says. `release.ps1` builds the commit that is checked out in a folder of its own on the system drive, tests it, and signs a manifest of the installer
 (version, size, SHA-256) with `keys/update-signing-private.pem`. With `-Publish` it pushes and makes the release on GitHub, with `-Quick` it only runs the tests of the app, for a small fix there that touches nothing else.
 
+- **Before a release Furl has to run on the oldest Windows that it is for,** Windows 10 1809, which is LTSC 2019: `tools/windows-test.ps1` tries that with a trial version of Microsoft. Whatever Furl asks Windows for, an old one may not know it, and its answer looks like any other. From 1.2.0 to 1.6.1 no
+  Furl started there, whatever processor the PC had, and nobody had noticed.
 - Programs for others come from `build.ps1`. It builds `-p furl-app -p furl-cli` and nothing else: cargo joins the features of all it builds at a time, and the engine's `testing`, with which memory can be refused, is for the fuzzer alone. It also takes
   the paths of this PC, with the name of its user, out of them.
 - The installer works for everybody who uses the PC. All it wants to have done in Explorer or to an old copy it leaves to the app, see `docs/DESIGN.md`.

@@ -322,7 +322,7 @@ fn filtered(add: Option<Support>, options: &str, data: &[u8], stop: &StopToken) 
     Ok(all)
 }
 fn surprised() -> Fault {
-    let detail = "The library of this system does not do what was expected.";
+    let detail = "The system library returned an unexpected result.";
     Error::new(Errc::Unsupported, detail, "").into()
 }
 

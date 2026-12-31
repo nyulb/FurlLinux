@@ -311,7 +311,7 @@ impl Runner {
             }
             if start.elapsed() > Duration::from_secs(10) {
                 const SHARING_VIOLATION: u32 = 32;
-                let detail = t!("The archive is still being read.");
+                let detail = t!("Furl is still reading the archive.");
                 let e = Error::new(Errc::AccessDenied, detail, &w.archive);
                 return Err(Error { os_code: SHARING_VIOLATION, ..e });
             }

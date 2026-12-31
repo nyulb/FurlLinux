@@ -1,16 +1,19 @@
 //! Photographs in the files of a group: JPEG pictures, whether they are files of their own or lie in others. They are left out of everything
 //! that other data goes through, and coded by models that know what they are made of (`codec/jpeg`).
 use crate::base::simd::*;
+use core::ops::Range;
 use std::sync::Arc;
 
 use super::group::{FilePart, Job, RawBytes, Repeats};
 use super::index::Repeat;
 use super::repeats::keep_in_step;
 use crate::base::heap::{self, Roomy};
+use crate::base::memory::Stock;
 use crate::base::pool::Priority;
-use crate::base::{Res, load, trace};
+use crate::base::{Buffer, Res, load, trace};
 use crate::codec::jpeg::scans::Scans;
 use crate::codec::jpeg::{self, Part, head::Head};
+use crate::codec::{lz, quick};
 
 /// Some rows of a picture that can be coded by themselves.
 #[derive(Clone)]
@@ -31,6 +34,12 @@ impl Photo {
 
 /// Less than this is not worth the trouble.
 const LEAST: usize = 1024;
+/// What the quick codec leaves of a photo at least, in percent.
+const AT_LEAST: usize = 93;
+/// If it leaves more than this of a picture, models are ahead: so it was with all of 261.
+const OPEN: usize = 75;
+/// Smaller ones stay photos whatever they are full of: a few bytes less are not worth it that all around them is judged by something else.
+const LEAST_FOR_SEARCH: usize = 8 << 10;
 const LEAST_COPY: u64 = 64;
 /// Parts and blocks have about so many bytes: less if there is little to do, so that many threads can take part. Each begins with models
 /// that know nothing: with 256 KB instead of all of a picture they get 1.3 % larger, with 600 KB 0.5 %.
@@ -103,8 +112,8 @@ pub fn find(raw: RawBytes, files: &[FilePart], job: &Job) -> Res<Vec<Photo>> {
         }
         Ok(())
     })?;
-    let mut places: Vec<(usize, usize, Option<jpeg::Photo>)> =
-        heap::gather(places.into_iter().flatten().map(|(i, at)| (i, at, None)));
+    let mut places: Vec<Place> =
+        heap::gather(places.into_iter().flatten().map(|(file, at)| Place { file, at, photo: None, repeats: None }));
     if places.is_empty() {
         return Ok(Vec::new());
     }
@@ -112,20 +121,25 @@ pub fn find(raw: RawBytes, files: &[FilePart], job: &Job) -> Res<Vec<Photo>> {
     let mut most = 0;
     let mut last = usize::MAX;
     for x in &places {
-        if x.0 != last {
-            most += files[x.0].size - x.1 as u64;
-            last = x.0;
+        if x.file != last {
+            most += files[x.file].size - x.at as u64;
+            last = x.file;
         }
     }
     let size = size_of_parts(most) as usize;
-    job.pool.each_of(&mut places, Priority::Urgent, |_, (i, at, photo)| {
+    let judges: Stock<Judge> = Stock::new();
+    judges.expect(places.len());
+    job.pool.each_of(&mut places, Priority::Urgent, |_, p| {
         job.check()?;
         let _span = trace::span("read photos");
-        *photo = unsafe { jpeg::find(&file(*i)[*at..], size) };
+        let file = file(p.file);
+        p.photo = unsafe { jpeg::find(&file[p.at..], size) };
+        p.repeats = judges.take().repeats(&file[p.range()]);
         Ok(())
     })?;
+    leave_to_search(&mut places, &file, &judges, job)?;
     let mut out: Vec<Photo> = Vec::new();
-    for (i, at, photo) in places {
+    for Place { file: i, at, photo, .. } in places {
         let Some(photo) = photo else { continue };
         let (head, scans) = (Arc::new(photo.head), photo.scans.map(Arc::new));
         let begin = files[i].offset + at as u64;
@@ -156,6 +170,160 @@ pub fn find(raw: RawBytes, files: &[FilePart], job: &Job) -> Res<Vec<Photo>> {
         apart
     });
     Ok(out)
+}
+
+/// Something in a file that may be a picture.
+struct Place {
+    file: usize,
+    at: usize,
+    photo: Option<jpeg::Photo>,
+    /// What the quick codec leaves of it, if it repeats itself.
+    repeats: Option<usize>,
+}
+impl Place {
+    /// All that is coded of it.
+    fn range(&self) -> Range<usize> {
+        let parts = self.photo.as_ref().map_or(&[][..], |x| &x.parts);
+        match (parts.first(), parts.last()) {
+            (Some(first), Some(last)) => self.at + first.0.start..self.at + last.0.end,
+            _ => self.at..self.at,
+        }
+    }
+}
+
+/// What it takes to compare what models and the search for repeats make of a picture.
+#[derive(Default)]
+struct Judge {
+    quick: quick::Workspace,
+    models: jpeg::Workspace,
+    out: Buffer<u8>,
+}
+impl Judge {
+    /// How many bytes the quick codec leaves. For pictures the full search is hardly ever more than 3 % ahead of that.
+    fn quick(&mut self, bytes: &[u8]) -> usize {
+        self.out.resize(quick::bound(quick::MAX_BLOCK));
+        let one = |part: &[u8]| {
+            let size = unsafe { quick::encode(part.as_ptr(), part.len(), self.out.mut_ptr(), &mut self.quick) };
+            if size == 0 { part.len() } else { size }
+        };
+        bytes.chunks(quick::MAX_BLOCK).map(one).sum()
+    }
+    /// The same if a picture repeats itself, or None: a sample is enough to see that for nearly all of them.
+    fn repeats(&mut self, bytes: &[u8]) -> Option<usize> {
+        const PLACES: usize = 16;
+        const SIZE: usize = 1 << 10;
+        if bytes.len() < LEAST_FOR_SEARCH {
+            return None;
+        }
+        if bytes.len() > 2 * PLACES * SIZE {
+            let mut sample = Buffer::<u8>::with_size(PLACES * SIZE);
+            for (k, to) in sample.chunks_exact_mut(SIZE).enumerate() {
+                let at = (bytes.len() - SIZE) * k / (PLACES - 1);
+                to.copy_from_slice(&bytes[at..at + SIZE]);
+            }
+            sample.clear_slack();
+            if self.quick(&sample) * 100 >= sample.len() * AT_LEAST {
+                return None;
+            }
+        }
+        let size = self.quick(bytes);
+        (size * 100 < bytes.len() * AT_LEAST).then_some(size)
+    }
+    /// About how many bytes models leave: small parts from all over the picture tell that.
+    fn models(&mut self, file: &[u8], place: &Place) -> usize {
+        const PART: usize = 8 << 10;
+        let all = place.range().len();
+        let Some(small) = (unsafe { jpeg::find(&file[place.at..], PART) }) else { return all };
+        let of = small.parts.len();
+        let n = of.min(8 + all / (128 << 10)).min(32);
+        let some = (0..n).map(|k| &small.parts[(2 * k + 1) * of / (2 * n)]);
+        let pieces: Vec<jpeg::Piece> = heap::gather(some.map(|(bytes, part)| jpeg::Piece {
+            head: &small.head,
+            part: *part,
+            scans: small.scans.as_ref(),
+            bytes: &file[place.at + bytes.start..place.at + bytes.end],
+        }));
+        let bytes: usize = pieces.iter().map(|x| x.bytes.len()).sum();
+        let coded = unsafe { jpeg::encode(&pieces, &mut self.models) }.map_or(bytes, |x| x.len());
+        // in the end they know a little more than after so little
+        (all as u64 * coded as u64 * 97 / (bytes.max(1) as u64 * 100)) as usize
+    }
+}
+
+/// Leaves out those that the search for repeats makes less of. In pictures of a screen, areas of one colour or pattern come out as the same bytes again and again, and one copy takes less than all that models have to
+/// say about such an area. What several pictures in one file have in common counts as well, as models see nothing of that.
+fn leave_to_search<'a>(
+    places: &mut [Place], file: &(impl Fn(usize) -> &'a [u8] + Sync), judges: &Stock<Judge>, job: &Job,
+) -> Res {
+    /// Neighbours in one file, as many as one block of the search can see.
+    struct Party {
+        all: Vec<usize>,
+        size: usize,
+        /// What the quick codec leaves of all together.
+        left: usize,
+    }
+    let mut parties: Vec<Party> = Vec::new();
+    for (i, p) in places.iter().enumerate() {
+        let Some(left) = p.repeats else { continue };
+        let size = p.range().len();
+        match parties.last_mut() {
+            Some(x) if places[x.all[0]].file == p.file && x.size + size <= lz::MAX_BLOCK => {
+                x.all.add(i);
+                x.size += size;
+            }
+            _ => parties.add(Party { all: heap::gather([i]), size, left }),
+        }
+    }
+    if parties.is_empty() {
+        return Ok(());
+    }
+    let _span = trace::span("(judge photos)");
+    let bytes = |p: &Place| &file(p.file)[p.range()];
+    judges.expect(parties.iter().filter(|x| x.all.len() > 1).count());
+    job.pool.each_of(&mut parties, Priority::Urgent, |_, x| {
+        job.check()?;
+        if x.all.len() > 1 {
+            let _span = trace::span("judge photos");
+            let mut together = Buffer::<u8>::with_size(x.size);
+            let mut at = 0;
+            for one in x.all.iter().map(|&i| bytes(&places[i])) {
+                together[at..at + one.len()].copy_from_slice(one);
+                at += one.len();
+            }
+            together.clear_slack();
+            x.left = judges.take().quick(&together);
+        }
+        Ok(())
+    })?;
+    // models take long, so they are only asked where the search has a chance
+    let is_open = |left: usize, size: usize| left * 100 < size * OPEN;
+    let mut models = heap::filled(None::<usize>, places.len());
+    for x in &parties {
+        let all = is_open(x.left, x.size);
+        for &i in &x.all {
+            if all || is_open(places[i].repeats.unwrap(), places[i].range().len()) {
+                models[i] = Some(0);
+            }
+        }
+    }
+    judges.expect(models.iter().flatten().count());
+    job.pool.each_of(&mut models, Priority::Urgent, |i, x| {
+        if let Some(x) = x {
+            job.check()?;
+            let _span = trace::span("judge photos");
+            *x = judges.take().models(file(places[i].file), &places[i]);
+        }
+        Ok(())
+    })?;
+    for x in &parties {
+        let together = x.all.iter().map(|&i| models[i]).sum::<Option<usize>>().is_some_and(|with| x.left < with);
+        for &i in &x.all {
+            if together || models[i].is_some_and(|with| places[i].repeats.unwrap() < with) {
+                places[i].photo = None;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Leaves the photos to copies that have much in common with something before them, like another version of the same picture: copies save more there

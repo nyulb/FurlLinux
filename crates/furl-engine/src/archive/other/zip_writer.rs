@@ -7,7 +7,7 @@ use super::pack::{Method, ParallelPacker, pack_part};
 use super::zip::*;
 use crate::archive::attributes::{self, mode_of};
 use crate::archive::classify::{Look, look_at};
-use crate::archive::io::{File, Found, name_for_others};
+use crate::archive::io::{self, File, Found, name_for_others};
 use crate::archive::progress::Status;
 use crate::base::heap::{self, Roomy};
 use crate::base::pool::{Pool, Priority, lock, wait};
@@ -43,6 +43,48 @@ fn fill(v: u64, large: &mut Bytes) -> u32 {
         large.u64(v);
     }
     v.min(FULL.into()) as u32
+}
+/// The record of an entry in the directory if its local header lies in another place.
+fn moved(entry: &ZipEntry, record: Record, place: u64) -> Res<Bytes> {
+    let mut b = Bytes::default();
+    b.put(&record.0[..CENTRAL_SIZE]).put(record.name());
+    let begin = b.0.len();
+    for (id, content) in extra_fields(record.extra()).filter(|f| f.0 != LARGE) {
+        b.field(id, content);
+    }
+    let mut large = Bytes::default();
+    for (at, v) in [(24, entry.size), (20, entry.packed), (42, place)] {
+        let v = fill(v, &mut large);
+        b.0[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    if !large.0.is_empty() {
+        b.field(LARGE, &large.0);
+    }
+    let extra = u16::try_from(b.0.len() - begin).map_err(|_| Fault::Damaged)?;
+    b.0[30..32].copy_from_slice(&extra.to_le_bytes());
+    b.put(record.comment());
+    Ok(b)
+}
+/// What stands behind the directory, which begins at `begin` and has `count` records in `size` bytes.
+fn end_of(count: u64, begin: u64, size: u64, comment: &[u8]) -> Bytes {
+    let mut b = Bytes::default();
+    if count >= 0xffff || size >= FULL.into() || begin >= FULL.into() {
+        b.u32(END_64).u64(END_64_SIZE as u64 - 12).u16(45).u16(45).u32(0).u32(0);
+        b.u64(count).u64(count).u64(size).u64(begin);
+        b.u32(LOCATOR).u32(0).u64(begin + size).u32(1);
+    }
+    let few = count.min(0xffff) as u16;
+    b.u32(END_32).u16(0).u16(0).u16(few).u16(few);
+    b.u32(size.min(FULL.into()) as u32).u32(begin.min(FULL.into()) as u32);
+    b.u16(comment.len() as u16).put(comment);
+    b
+}
+/// What has to stand behind the bytes of an entry to make a ZIP file of them that has nothing else in it.
+pub fn behind_one(entry: &ZipEntry, record: Record) -> Res<Vec<u8>> {
+    let mut b = moved(entry, record, 0)?;
+    let size = b.0.len() as u64;
+    b.put(&end_of(1, entry.end - entry.at, size, b"").0);
+    Ok(b.0)
 }
 
 struct DosTime {
@@ -178,32 +220,14 @@ impl<'a> ZipWriter<'a> {
                 return Err(Fault::Cancelled);
             }
             let n = (entry.end - at).min(buffer.len() as u64) as usize;
-            if from.read_at(at, &mut buffer[..n])? != n {
+            if from.read_at(at, &mut buffer[..n]).map_err(io::nothing_was_changed)? != n {
                 return Err(Fault::Damaged);
             }
             self.file.write_at(p.at, &buffer[..n])?;
             at += n as u64;
             p.at += n as u64;
         }
-        // the same record, but for the position
-        let mut b = Bytes::default();
-        b.put(&record.0[..CENTRAL_SIZE]).put(record.name());
-        let begin = b.0.len();
-        for (id, content) in extra_fields(record.extra()).filter(|f| f.0 != LARGE) {
-            b.field(id, content);
-        }
-        let mut large = Bytes::default();
-        for (place, v) in [(24, entry.size), (20, entry.packed), (42, place)] {
-            let v = fill(v, &mut large);
-            b.0[place..place + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        if !large.0.is_empty() {
-            b.field(LARGE, &large.0);
-        }
-        let extra = u16::try_from(b.0.len() - begin).map_err(|_| Fault::Damaged)?;
-        b.0[30..32].copy_from_slice(&extra.to_le_bytes());
-        b.put(record.comment());
-        p.directory.add_all(&b.0);
+        p.directory.add_all(&moved(entry, record, place)?.0);
         p.count += 1;
         if counts {
             self.status.bytes_done.fetch_add(entry.size, Ordering::Relaxed);
@@ -334,7 +358,7 @@ impl<'a> ZipWriter<'a> {
             packer.finish(&mut |data| put(job, data))?;
         }
         if !job.large && (job.size >= FULL.into() || job.packed >= FULL.into()) {
-            let detail = "The file has become much larger while it was being packed.";
+            let detail = "The file grew too large during compression.";
             return leave_out(job, Error::new(Errc::Io, detail, &found.source));
         }
         Ok(())
@@ -453,16 +477,7 @@ impl<'a> ZipWriter<'a> {
         let (begin, size) = (at, directory.len() as u64);
         self.file.write_at(at, &directory)?;
         let end = at + size;
-        let mut b = Bytes::default();
-        if count >= 0xffff || size >= FULL.into() || begin >= FULL.into() {
-            b.u32(END_64).u64(END_64_SIZE as u64 - 12).u16(45).u16(45).u32(0).u32(0);
-            b.u64(count).u64(count).u64(size).u64(begin);
-            b.u32(LOCATOR).u32(0).u64(end).u32(1);
-        }
-        let few = count.min(0xffff) as u16;
-        b.u32(END_32).u16(0).u16(0).u16(few).u16(few);
-        b.u32(size.min(FULL.into()) as u32).u32(begin.min(FULL.into()) as u32);
-        b.u16(comment.len() as u16).put(comment);
+        let b = end_of(count, begin, size, comment);
         self.file.write_at(end, &b.0)?;
         let total = end + b.0.len() as u64;
         self.file.set_size(total)?;

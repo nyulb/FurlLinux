@@ -50,10 +50,11 @@ pub fn load_nothing_from_current_folder() {
 pub fn libarchive() -> Option<Library> {
     Library::of_system("archiveint.dll")
 }
-pub const NO_LIBARCHIVE: &str = "This version of Windows has no support for archives of this kind.";
+pub const NO_LIBARCHIVE: &str = "This version of Windows doesn't support this archive format.";
 // What to say about kinds that it can only open. That of Windows 10 packs with nothing but DEFLATE.
-pub const NEEDS_7ZIP: &str = "This version of Windows cannot make archives of this kind by itself. Furl needs its own file 7z.dll for that, and it is missing.";
-pub const NEEDS_ZSTD: &str = "This version of Windows cannot make TAR.ZST archives. That takes Windows 11.";
+pub const NEEDS_7ZIP: &str =
+    "Furl needs 7z.dll to create this archive format on this version of Windows. The library is missing.";
+pub const NEEDS_ZSTD: &str = "Creating TAR.ZST archives requires Windows 11.";
 /// The library of 7-Zip: the one beside this program, or where 7-Zip is installed, according to the part of the registry that only
 /// administrators can write to.
 pub fn library_of_7zip() -> Option<Library> {

@@ -19,11 +19,11 @@ use super::names::bare_name;
 use super::scan::name_of;
 use super::settings::{Recent, Settings, ThemeChoice};
 use super::worker::{LatestWorker, or_error};
+use crate::base::format;
 use crate::base::geom::*;
 #[cfg(target_os = "linux")]
 use crate::base::linux::last_written;
 use crate::base::words::{self, Language};
-use crate::base::{SYSTEM, format};
 use crate::gfx::canvas::Canvas;
 use crate::gfx::density;
 use crate::gfx::icons::Icon;
@@ -40,6 +40,7 @@ use crate::ui::ui::{Overlay, OverlayKind, OverlayState, Ui};
 use crate::ui::widget::*;
 use crate::update::{Stage, UpdateStatus, Updates, Version};
 use crate::views::archive_view::ArchiveView;
+use crate::views::changes_sheet::{Changes, changes_sheet};
 use crate::views::create_view::CreateView;
 use crate::views::dialogs::{confirm, conflict_dialog, error_dialog, links_dialog, password_dialog};
 use crate::views::home_view::{HomeView, RecentList};
@@ -223,6 +224,7 @@ pub struct App {
     /// All that is selected there, as soon as it has said so.
     selected: RefCell<Option<Selection>>,
     asker: LatestWorker,
+    comparer: LatestWorker,
     /// That was all of them; whoever comes now is on their own.
     pub on_gathered: Handler,
     job: RefCell<Option<Current>>,
@@ -286,6 +288,7 @@ impl App {
             gathered: RefCell::default(),
             selected: RefCell::default(),
             asker: LatestWorker::default(),
+            comparer: LatestWorker::default(),
             on_gathered: Handler::default(),
             job: RefCell::default(),
             #[cfg(feature = "dev")]
@@ -530,6 +533,40 @@ impl App {
     pub fn extract_version(&self, version: Option<u32>) {
         self.load_version(version, Then::ExtractAsk);
     }
+    /// The sheet with all versions of the archive on the screen.
+    pub fn show_versions(&self) {
+        if let Some(view) = self.view_as::<ArchiveView>() {
+            view.show_versions();
+        }
+    }
+    /// What is different in one version from another one. `sheet` stays until that is known.
+    pub fn show_changes(&self, first: u32, second: u32, sheet: Weak<Dialog>) {
+        let Some(s) = self.session.borrow().clone().filter(|_| !self.working()) else { return };
+        let (file, secret) = (s.path.clone(), s.password.borrow().clone());
+        let work = move |stop: &StopToken| {
+            Some(or_error(|| {
+                let open = |number| engine::open(&file, &secret, Some(number), stop);
+                Changes::between(&*open(first)?, &*open(second)?, stop)
+            }))
+        };
+        let me = self.me.clone();
+        let done = move |changes: std::result::Result<Changes, Error>| {
+            let (Some(app), Some(sheet)) = (me.upgrade(), sheet.upgrade()) else { return };
+            // whoever has closed it in the meantime does not want to know any more
+            if sheet.try_ui().is_none() {
+                return;
+            }
+            sheet.close();
+            match changes {
+                Ok(changes) => {
+                    app.ui.open(changes_sheet(&me, changes));
+                }
+                Err(e) if e.code == Errc::Cancelled => {}
+                Err(e) => app.show_error(&e, ""),
+            }
+        };
+        self.comparer.run(&*self.host(), work, done);
+    }
     fn load_version(&self, version: Option<u32>, then: Then) {
         let session = self.session.borrow().clone();
         if let Some(s) = session.filter(|_| !self.working()) {
@@ -597,8 +634,12 @@ impl App {
     fn load(&self, path: &Path, password: &str, version: Option<u32>, then: Then, toast: &str) {
         type Opened = std::result::Result<Arc<ArchiveModel>, Error>;
         let (file, secret) = (path.to_path_buf(), password.to_string());
+        // what will be on the screen: after a change that is the folder that people are in
+        let folder = self.session.borrow().as_ref().filter(|s| s.path == path).map(|s| s.folder.borrow().clone());
+        let (folder, sort) = (folder.unwrap_or_default(), self.settings.borrow().sort());
         let work = move |stop: &StopToken| -> Option<Opened> {
-            or_error(|| Ok(ArchiveModel::build(engine::open(&file, &secret, version, stop)?, stop))).transpose()
+            let build = || Ok(ArchiveModel::build(engine::open(&file, &secret, version, stop)?, &folder, sort, stop));
+            or_error(build).transpose()
         };
         let (me, file, secret, toast) = (self.me.clone(), path.to_path_buf(), password.to_string(), toast.to_string());
         let done = move |opened: Opened| {
@@ -916,8 +957,8 @@ impl App {
             }
             let next = self.draft.borrow().as_ref().is_some_and(|d| d.borrow().next_of.is_some());
             let text = match kind.creates() {
-                true if next => t!("Cancelled. The archive is as it was."),
-                true => t!("Cancelled. No archive was left behind."),
+                true if next => t!("Cancelled. The archive is unchanged."),
+                true => t!("Cancelled. No archive was created."),
                 false => t!("Cancelled"),
             };
             return self.ui.toast(text, Icon::None);
@@ -1056,14 +1097,16 @@ impl App {
                 which,
                 destination,
                 strip_prefix,
-                options: self.with_threads(),
+                options: self.options(),
                 ..Default::default()
             },
             ..Default::default()
         });
     }
-    fn with_threads(&self) -> CreateOptions {
-        CreateOptions { threads: self.settings.borrow().threads, ..Default::default() }
+    /// What the settings say about every job.
+    pub fn options(&self) -> CreateOptions {
+        let settings = self.settings.borrow();
+        CreateOptions { threads: settings.threads, prove: settings.prove, ..Default::default() }
     }
     pub fn test_archive(&self) {
         let Some((archive, model)) = self.open_model() else { return };
@@ -1074,7 +1117,7 @@ impl App {
                 kind: JobKind::Test,
                 archive,
                 source: Some(model),
-                options: self.with_threads(),
+                options: self.options(),
                 ..Default::default()
             },
             ..Default::default()
@@ -1104,11 +1147,8 @@ impl App {
         if self.working() || !(model.info().can_change || work.kind == JobKind::Forget) {
             return;
         }
-        let options = CreateOptions {
-            level: model.info().level,
-            password: session.password.borrow().clone(),
-            ..self.with_threads()
-        };
+        let options =
+            CreateOptions { level: model.info().level, password: session.password.borrow().clone(), ..self.options() };
         let (stripes, subject) = (model.stripes().to_vec(), name_of(&archive));
         drop(model);
         let work = Work { wait_for: self.let_go(&archive), archive, options, ..work };
@@ -1197,7 +1237,7 @@ impl App {
         } else {
             t!("Replace {}?", format::plural(replaced as u64, "item", "items"))
         };
-        let note = t!("The archive already has something with that name in this folder.");
+        let note = t!("This folder in the archive already contains an item with that name.");
         let go = when(&self.me, move |app: &Self| app.change_archive(work.clone(), toast.clone()));
         confirm(&self.ui, &title, note, (t!("Replace"), Look::Accent), t!("Cancel"), go);
     }
@@ -1239,7 +1279,7 @@ impl App {
         let n = model.node(id);
         let Some(entry) = n.entry else { return };
         let Some(destination) = self.temporary_folder() else {
-            return self.ui.toast(t!("There is no room for temporary files."), Icon::Warning);
+            return self.ui.toast(t!("Not enough disk space for temporary files."), Icon::Warning);
         };
         const FAILURE: &str = "The file could not be opened";
         let name = model.name(id).to_string();
@@ -1253,7 +1293,7 @@ impl App {
             // Files from an archive that came from the internet are treated as from the internet themselves.
             set_web_mark(&file, &web_mark(&from));
             if !app.host().open_file(&file) {
-                app.ui.toast(t!("{} has nothing to open {} with.", SYSTEM, name_of(&file)), Icon::Warning);
+                app.ui.toast(t!("No app is set up to open {}.", name_of(&file)), Icon::Warning);
             }
         };
         self.start(JobPlan {
@@ -1268,7 +1308,7 @@ impl App {
                 which: vec![entry],
                 strip_prefix: model.path(id)[..(n.name_at as usize).saturating_sub(1)].into(),
                 destination,
-                options: self.with_threads(),
+                options: self.options(),
                 source: Some(model.clone()),
                 ..Default::default()
             },
@@ -1318,7 +1358,7 @@ impl App {
                     which: model.entries_of(&nodes),
                     strip_prefix: prefix.clone(),
                     destination: folder.clone(),
-                    options: app.with_threads(),
+                    options: app.options(),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1418,7 +1458,7 @@ impl App {
         let s = self.update_status();
         match s.stage {
             _ if !trouble.is_empty() => trouble,
-            Stage::Failed if s.message.is_empty() => t!("That did not work. Try again later.").into(),
+            Stage::Failed if s.message.is_empty() => t!("The update failed. Try again later.").into(),
             Stage::Failed | Stage::Ready => words::of_any(&s.message),
             _ => String::new(),
         }
@@ -1621,7 +1661,7 @@ impl App {
                     let items = app.gathered.take().into_iter().map(item).collect();
                     let mut draft = Draft { items, ..Draft::new(&settings) };
                     draft.suggest(&settings);
-                    draft.plan(&free_name(&draft.target()), settings.threads)
+                    draft.plan(&free_name(&draft.target()), app.options())
                 };
                 app.start(plan);
             }),
@@ -1667,8 +1707,8 @@ impl App {
             };
             let note = match c.kind {
                 JobKind::Create => t!("The unfinished archive will be removed."),
-                JobKind::Extract => t!("Files that are already extracted stay where they are."),
-                _ => t!("The archive stays as it was."),
+                JobKind::Extract => t!("Files already extracted will stay in the destination folder."),
+                _ => t!("The archive will stay unchanged."),
             };
             (title, note)
         };

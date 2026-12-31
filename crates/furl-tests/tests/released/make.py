@@ -1,11 +1,11 @@
 """Makes the archives in this folder with the programs of released versions of Furl. Every later version has to open them: `released_archives`
 in ../archives.rs. They only need to be made again if something is to be added.
 
-    python make.py FOLDER [VERSION...]     FOLDER/<version>/furl.exe are the programs, as in dist/Furl-<version>, always with that of 1.4.1;
-                                           with versions, only theirs are made and all others stay. Photographs need Pillow.
+    python make.py FOLDER [WHICH...]     FOLDER/<version>/furl.exe are the programs, as in dist/Furl-<version>, always with that of 1.4.1. WHICH: a version, or the
+                                         name of a file as it is here. Only these are made then, and all others stay. Photographs need Pillow.
 
-Two were made by hand: 1.5.0-2-linux.furl by the version for Linux, from a folder with links, rights and names that Windows does not take, and 1.5.0-2-image.furl
-by `furl m` from a volume in ../images. And one is an archive that 1.5.0 itself could not open: 1.5.0-3-overlap.furl, of five made-up pictures, two of them twice.
+Some were made by hand: 1.5.0-2-linux.furl by the version for Linux, from a folder with links, rights and names that Windows does not take, and 1.5.0-2-image.furl
+by `furl m` from a volume in ../images. So were 1.6.1-2-added-to.furl and 1.6.1-2-taken-over.furl, folders with two and three versions: `what_an_older_furl_has_missed` in ../versions.rs says how. And one is an archive that 1.5.0 itself could not open: 1.5.0-3-overlap.furl, of five made-up pictures, two of them twice.
 
 What is in there comes from this repository or is made up, so that nobody else has rights in it. It takes every codec and transform there
 was: prose, source code, UTF-16, tables, machine code, sounds and pictures of all shapes, dense and random data, streams of DEFLATE,
@@ -161,6 +161,125 @@ def newest(program):
     }
 
 
+def drawing(w, h, channels, wide=False):
+    """Smooth dots without noise, so that a large picture takes little room. wide: values of 16 bits, the upper byte first."""
+    value = lambda x, y, c: 128 + 70 * math.sin(x * 0.011 + c) + 50 * math.cos(y * 0.017 + x * 0.003)
+    if wide:
+        return b"".join(struct.pack(">H", int(value(x, y, c) * 256)) for y in range(h) for x in range(w) for c in range(channels))
+    return bytes(int(value(x, y, c)) for y in range(h) for x in range(w) for c in range(channels))
+
+
+def png_with(w, h, line, step, bits, colours, dots, cut):
+    """A PNG picture whose lines go through all five filters in turns. cut: bytes in each IDAT."""
+    rows, above = bytearray(), bytes(line)
+    for y in range(h):
+        own = dots[y * line:(y + 1) * line]
+        left, corner = bytes(step) + own[:line - step], bytes(step) + above[:line - step]
+
+        def closest(a, b, c):
+            p = a + b - c
+            return min((abs(p - a), 0, a), (abs(p - b), 1, b), (abs(p - c), 2, c))[2]
+        guess = (bytes(line), left, above, bytes((a + b) // 2 for a, b in zip(left, above)), bytes(map(closest, left, above, corner)) if y % 5 == 4 else b"")[y % 5]
+        rows.append(y % 5)
+        rows += bytes((x - g) & 255 for x, g in zip(own, guess))
+        above = own
+    chunk = lambda kind, b: struct.pack(">I", len(b)) + kind + b + struct.pack(">I", zlib.crc32(kind + b))
+    packed = zlib.compress(bytes(rows), 6)
+    parts = [packed[i:i + cut] for i in range(0, len(packed), cut)]
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, bits, colours, 0, 0, 0)) + b"".join(chunk(b"IDAT", p) for p in parts) + chunk(b"IEND", b"")
+
+
+def gif_with(w, h, dots, depth, tables=(), block=255, clears=True, ends=True, behind=b""):
+    """A GIF file whose packer has habits of its own: after how many codes it begins a new table, how large its blocks are, and what it leaves out."""
+    clear, bits, there, out, tables = 1 << depth, 0, 0, bytearray(), list(tables)
+
+    def add(code, width):
+        nonlocal bits, there
+        bits |= code << there
+        there += width
+        while there >= 8:
+            out.append(bits & 255)
+            bits, there = bits >> 8, there - 8
+    known, following, width, count = {}, clear + 2, depth + 1, 0
+    if clears:
+        add(clear, width)
+    string = dots[0]
+    for dot in dots[1:]:
+        if (string, dot) in known:
+            string = known[string, dot]
+            continue
+        add(string, width)
+        if following < 4096:
+            known[string, dot] = following
+            following += 1
+            width += following > 1 << width and width < 12
+        count += 1
+        if tables and count == tables[0]:
+            add(clear, width)
+            known, following, width, count = {}, clear + 2, depth + 1, 0
+            tables.pop(0)
+        string = dot
+    add(string, width)
+    if ends:
+        width += following == 1 << width and width < 12
+        add(clear + 1, width)
+    if there:
+        out.append(bits)
+    out += behind
+    blocks = b"".join(bytes([len(out[i:i + block])]) + out[i:i + block] for i in range(0, len(out), block)) + b"\0"
+    colours = b"".join(bytes([i * 255 // (clear - 1)] * 3) for i in range(clear))
+    return b"GIF89a" + struct.pack("<HHBBB", w, h, 0xF0 | depth - 1, 0, 0) + colours + b"," + struct.pack("<HHHHBB", 0, 0, w, h, 0, depth) + blocks + b";"
+
+
+def in_lines(text, width, between, first=None):
+    first = first or width
+    return between.join([text[:first]] + [text[i:i + width] for i in range(first, len(text), width)])
+
+
+def relocations(pages):
+    """The table that a program for Windows has at its end: which addresses in it change with the place that it is loaded to."""
+    out, page = bytearray(), 0x21000
+    for _ in range(pages):
+        places = sorted(R.sample(range(0, 4096, 8), 2 * R.randrange(8, 30)))
+        out += struct.pack("<II", page, 8 + 2 * len(places)) + b"".join(struct.pack("<H", 0xA000 | x) for x in places)
+        page += 0x1000 * R.randrange(1, 4)
+    return bytes(out)
+
+
+def ways():
+    """Rarer forms of what Furl has packed in ways of its own since 1.6.0: pictures with dots of all sizes and all filters, in one part and in several, packers of GIF files with habits of their own, letters in lines of all kinds with streams inside,
+    and a program for ARM64 with a table at its end."""
+    from PIL import Image
+
+    grey = lambda w, h, most: bytes(int((1 + math.sin(x * 0.07) * math.cos(y * 0.05)) / 2 * most + R.random()) for y in range(h) for x in range(w))
+    frames = [Image.frombytes("L", (120, 90), bytes(v & 0xFC for v in drawing(120, 90, 1)[i:] + bytes(i))) for i in (0, 7, 300)]
+    moves = io.BytesIO()
+    frames[0].save(moves, "GIF", save_all=True, append_images=frames[1:], duration=50)
+    noise = R.randbytes
+    b64 = base64.b64encode
+    z = io.BytesIO()
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as f:
+        for i in range(3):
+            f.writestr(zipfile.ZipInfo(f"{i}.txt", (2026, 1, 1, 0, 0, 0)), b"".join(b"%d: %d of them\n" % (k, R.randrange(500)) for k in range(400 * (i + 1))), zipfile.ZIP_DEFLATED, (1, 6, 9)[i])
+    rows = b"".join(b"%07d; a line like all the others; %d\n" % (i, i * i % 97) for i in range(60_000))
+    small = png_with(90, 70, 90 * 4, 4, 8, 6, drawing(90, 70, 4), 1 << 20)
+    return {
+        "arm64.dll": arm(12_000) + relocations(60) + arm(4_000),
+        "gif/four bits.gif": gif_with(200, 150, grey(200, 150, 15), 4, (900, 1700, 77), 254), "gif/two bits.gif": gif_with(90, 200, grey(90, 200, 3), 2, (), 100, False, False, b"behind"),
+        "gif/moves.gif": moves.getvalue(),
+        "letters/page.html": b'<p><img src="data:image/png;base64,' + b64(small) + b'"> and text</p>\n',
+        "letters/key.pem": b"-----BEGIN DATA-----\n" + in_lines(b64(noise(1300)), 64, b"\n") + b"\n-----END DATA-----\n",
+        "letters/drawing.svg": b'<svg>\n    <image href="data:;base64,' + in_lines(b64(noise(2000) + b"\0"), 76, b"\n    ", 44) + b'"/>\n</svg>\n',
+        "letters/capital.txt": in_lines(noise(1500).hex().upper().encode(), 64, b"\r\n"), "letters/escaped.json": b'{"file": "' + in_lines(b64(noise(3001)), 76, b"\\n") + b'"}',
+        "letters/parts.eml": in_lines(b64(z.getvalue()), 76, b"\r\n"), "letters/long.eml": in_lines(b64(gzip.compress(rows, 6, mtime=0)), 76, b"\r\n"),
+        "letters/moves.eml": in_lines(b64(moves.getvalue()), 60, b"\n"),
+        "png/grey.png": png_with(300, 90, 300, 1, 8, 0, drawing(300, 90, 1), 1 << 20), "png/two.png": png_with(150, 90, 300, 2, 8, 4, drawing(150, 90, 2), 2000),
+        "png/four.png": png_with(120, 90, 480, 4, 8, 6, drawing(120, 90, 4), 1 << 20), "png/six.png": png_with(80, 60, 480, 6, 16, 2, drawing(80, 60, 3, True), 1 << 20),
+        "png/eight.png": png_with(70, 60, 560, 8, 16, 6, drawing(70, 60, 4, True), 1 << 20), "png/one bit.png": png_with(400, 100, 50, 1, 1, 0, bytes(b & 0xF7 for b in drawing(50, 100, 1)), 1 << 20),
+        "png/large.png": png_with(1000, 1000, 3000, 3, 8, 2, bytes(b & 0xF0 for b in drawing(1000, 1000, 3)), 5_000),
+    }
+
+
 def write(folder, files):
     for name, b in files.items():
         path = os.path.join(folder, name)
@@ -180,6 +299,17 @@ def versions(furl, archive, desk, level, more):
         write(desk, files)
         subprocess.run([furl, "s", "-" + level, "-q", *more, archive, "."], check=True, cwd=desk)
     subprocess.run([furl, "f", "-q", *more, archive, "3"], check=True, cwd=desk)
+
+
+def long_versions(furl, archive, desk, level):
+    """The same with a file that is long enough for fingerprints, by which later versions find in it what they have in common."""
+    rows = lambda first, n: b"".join(b"%07d; %d; a line like all the others\n" % (i, i * i % 97) for i in range(first, first + n))
+    log = [rows(100_000 * i, 9000) for i in range(3)]
+    for number in range(1, 6):
+        log.insert(number % 3, b"version %d\n" % number + rows(1_000_000 * number, 300))
+        write(desk, {"log.txt": b"".join(log), f"{number}.txt": rows(5_000_000 * number, 200)})
+        subprocess.run([furl, "s", "-" + level, "-q", archive, "."], check=True, cwd=desk)
+    subprocess.run([furl, "f", "-q", archive, "3"], check=True, cwd=desk)
 
 
 def notes(furl, archive, desk, level):
@@ -217,7 +347,8 @@ def mixed_up(furl, archive, desk, level):
 
 
 def main():
-    programs, wanted = sys.argv[1], sys.argv[2:]
+    programs, names = sys.argv[1], sys.argv[2:]
+    wanted = lambda name: not names or name in names or name.split("-")[0] in names
     with tempfile.TemporaryDirectory(prefix="furl-released-") as work:
         with open(os.path.join(programs, "1.4.1", "furl.exe"), "rb") as f:
             program = f.read()[400_000:480_000]
@@ -232,29 +363,36 @@ def main():
             for i in range(270):
                 f.write(bytes([i % 7]) * (1 << 20))
         for old in os.listdir(HERE):
-            if (old.endswith(".furl") or old.endswith(".exe")) and (not wanted or old.split("-")[0] in wanted) and "linux" not in old and "image" not in old:
+            if (old.endswith(".furl") or old.endswith(".exe")) and wanted(old) and "linux" not in old and "image" not in old:
                 os.remove(os.path.join(HERE, old))
         new = os.path.join(work, "new")
-        if not wanted or "1.5.0" in wanted:
+        if wanted("1.5.0"):
             write(new, newer())
         latest = os.path.join(work, "newest")
-        if not wanted or "1.6.0" in wanted:
+        if wanted("1.6.0"):
             write(latest, newest(program))
+        rare, now = os.path.join(work, "ways"), R.getstate()
+        R.seed(6)
+        write(rare, ways())
+        R.setstate(now)
         for version, levels, folder, more in (
             ("1.0.0", "13", small, []), ("1.3.1", "23", large, []), ("1.4.1", "123", small, []), ("1.4.1", "2", large, []),
             ("1.0.0", "3", os.path.join(small, "table"), []), ("1.4.1", "0", os.path.join(small, "packed"), []), ("1.4.1", "3", os.path.join(small, "source"), ["-p", "secret"]),
             ("1.5.0", "123", small, []), ("1.5.0", "123", new, []), ("1.5.0", "2", large, []), ("1.5.0", "2", "versions", []), ("1.5.0", "3", "versions", ["-p", "secret"]),
             ("1.5.2", "2", "notes", []), ("1.5.6", "2", "mixed-up", []),
             ("1.6.0", "1234", latest, []), ("1.6.0", "24", latest, ["-p", "secret"]), ("1.6.0", "2", "versions", []), ("1.6.0", "4", "versions", ["-p", "secret"]),
+            ("1.6.0", "234", rare, []), ("1.6.0", "24", "long-versions", []),
         ):
-            if wanted and version not in wanted:
-                continue
             for level in levels:
                 name = f"{version}-{level}{'-' + os.path.basename(folder) if folder != small else ''}{'-secret' if more else ''}.furl"
+                if not wanted(name):
+                    continue
                 to = os.path.join(work, name)
                 furl = os.path.join(programs, version, "furl.exe")
                 if folder == "versions":
                     versions(furl, to, os.path.join(work, "desk"), level, more)
+                elif folder == "long-versions":
+                    long_versions(furl, to, os.path.join(work, "log"), level)
                 elif folder == "notes":
                     notes(furl, to, os.path.join(work, "desk"), level)
                 elif folder == "mixed-up":

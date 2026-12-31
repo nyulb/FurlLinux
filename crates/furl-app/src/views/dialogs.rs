@@ -79,7 +79,7 @@ impl Widget for PasswordBody {
     fn paint(&self, c: &Canvas) {
         self.paint_children(c);
         if self.wrong.get() {
-            c.text(self.note.get(), t!("That password does not open this archive."), Type::Caption, c[Tok::Bad]);
+            c.text(self.note.get(), t!("That password didn't work. Try again."), Type::Caption, c[Tok::Bad]);
         }
     }
 }
@@ -117,7 +117,7 @@ impl ConflictBody {
         let body = Rc::new_cyclic(|me: &Weak<Self>| Self {
             base: Base::new(me),
             question,
-            rest: Checkbox::new(t!("Do the same for the rest")),
+            rest: Checkbox::new(t!("Do this for all remaining files")),
             cards: Cell::default(),
         });
         body.add(body.rest.clone()).set_tag("rest");
@@ -157,7 +157,7 @@ impl Widget for ConflictBody {
     fn paint(&self, c: &Canvas) {
         let ([there, new], q) = (self.cards.get(), &self.question);
         let (old, other) = (q.existing_modified, q.incoming_modified);
-        self.card(c, there, t!("Already there"), q.existing_size, old, old > other);
+        self.card(c, there, t!("Existing file"), q.existing_size, old, old > other);
         self.card(c, new, t!("In the archive"), q.incoming_size, other, other > old);
         self.paint_children(c);
     }
@@ -191,7 +191,7 @@ impl LinksBody {
     const AROUND: f32 = 4.0;
 
     fn new(links: &[LinkOutside]) -> Rc<Self> {
-        let leads_to = |x: &LinkOutside| (name_of(&x.path), t!("leads to {}", x.to.display()));
+        let leads_to = |x: &LinkOutside| (name_of(&x.path), t!("points to {}", x.to.display()));
         let list = FileList::new(t!("Links"), true, links.iter().map(leads_to).collect());
         let body = Rc::new_cyclic(|me: &Weak<Self>| Self { base: Base::new(me), list });
         body.add(body.list.clone()).set_tag("links");
@@ -220,17 +220,17 @@ pub fn links_dialog(links: &[LinkOutside], more: bool, answer: impl Fn(AboutLink
     let (title, text) = match more {
         false => {
             let title = match n {
-                1 => t!("1 link leads out of what you chose").into(),
-                _ => t!("{} links lead out of what you chose", format::count(n)),
+                1 => t!("1 link points outside your selection").into(),
+                _ => t!("{} links point outside your selection", format::count(n)),
             };
-            (title, t!("Should what is there go into the archive as well?"))
+            (title, t!("Include the files and folders these links point to?"))
         }
         true => {
             let title = match n {
-                1 => t!("1 more link leads elsewhere").into(),
-                _ => t!("{} more links lead elsewhere", format::count(n)),
+                1 => t!("1 more link points outside your selection").into(),
+                _ => t!("{} more links point outside your selection", format::count(n)),
             };
-            (title, t!("Found in what you have just included. Should what is there go into the archive as well?"))
+            (title, t!("Furl found more links in the folders you included. Add the files and folders they point to?"))
         }
     };
     let dialog = Dialog::new(title, text, 460.0);
@@ -251,7 +251,7 @@ pub fn links_dialog(links: &[LinkOutside], more: bool, answer: impl Fn(AboutLink
 // ---- what is known about an archive
 
 const NAME_WIDTH: f32 = 96.0;
-const HOW_PACKED: &str = "How it was packed";
+const HOW_PACKED: &str = "Compression methods";
 struct InfoBody {
     base: Base,
     facts: Vec<(&'static str, String)>,
@@ -279,7 +279,7 @@ impl InfoBody {
             let shown = info.version;
             facts.push((
                 t!("Versions"),
-                t!("{}, since {}. This is number {}", count, format::date(first.created), shown),
+                t!("{} since {}. Viewing version {}", count, format::date(first.created), shown),
             ));
         }
         if info.bytes_deduplicated != 0 {
@@ -287,18 +287,18 @@ impl InfoBody {
         }
         // Other programs do not write down how they packed.
         if own {
-            let level = [t!("None, only packaged"), t!("Fast"), t!("Balanced"), t!("Maximum"), t!("Ultra")]
-                [info.level as usize];
+            let level =
+                [t!("No compression"), t!("Fast"), t!("Balanced"), t!("Maximum"), t!("Ultra")][info.level as usize];
             facts.push((t!("Level"), level.into()));
         }
         let opens = engine::settings_of(path).open;
         if !opens.is_empty() {
-            facts.push((t!("Opens then"), visible_name(&opens)));
+            facts.push((t!("Opens after extraction"), visible_name(&opens)));
         }
         let protection = match info.format {
             _ if !info.encrypted => t!("None"),
-            Format::Furl | Format::SelfExtracting => t!("Password, file names included"),
-            Format::Zip => t!("Password, but not for file names"),
+            Format::Furl | Format::SelfExtracting => t!("Files and names encrypted"),
+            Format::Zip => t!("Files encrypted, names visible"),
             _ => t!("Password"),
         };
         facts.push((t!("Protection"), protection.into()));
@@ -311,7 +311,7 @@ impl InfoBody {
                     t!("{}, version {}, {}", name, info.format_version, blocks)
                 }
                 false if info.can_change => name.clone(),
-                false => t!("{}, can only be read", name),
+                false => t!("{} (read-only)", name),
             },
         ));
         if !info.comment.is_empty() {
@@ -414,7 +414,7 @@ pub fn error_details(e: &Error) -> String {
     if !e.path.as_os_str().is_empty() {
         out += &format!("{}\n", e.path.display());
     }
-    out += &t!("Kind: {}", kind);
+    out += &t!("Type: {}", kind);
     if e.os_code != 0 {
         let words = std::io::Error::from_raw_os_error(e.os_code as i32).to_string();
         let words = words.split(" (os error").next().unwrap_or("").trim_end();

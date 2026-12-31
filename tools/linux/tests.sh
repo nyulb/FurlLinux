@@ -32,6 +32,7 @@ here=$(there "$root")
 python tools/benchlock.py --limit 900 -- "$(cygpath -w "$SYSTEMROOT/System32/wsl.exe")" "${system[@]}" -- ${libraries:+env "LIBRARIES=$libraries"} ${CPUS:+taskset -c "$CPUS"} bash "$here/target/$target/tests.sh" "$here" "$root" "$@"
 exit
 # ---- on Linux: tests.sh SOURCES PATH-ON-WINDOWS [NAME...]
+exec 2>&1 # wsl.exe writes both kinds of output from the same place on if they go to one file, so errors would stand where the results have been
 here=$1 windows=${2//\//\\}; shift 2 # wsl.exe takes backslashes away
 all=(furl_engine furl cli archives codecs formats windows10 images inside versions)
 [ $# = 0 ] || all=("$@")
@@ -40,7 +41,7 @@ export room=$(mktemp -d /tmp/furl-tests-XXXXXX)
 mount -t tmpfs -o size=16g tmpfs "$room" 2>/dev/null || true
 trap 'cd /; umount "$room" 2>/dev/null; rm -rf "$room"' EXIT
 mkdir "$room/bin" "$room/t"
-cp -r "$here"/{crates,docs,CHANGELOG.md,README.md} "$room/"
+cp -r "$here"/{crates,docs,third_party,CHANGELOG.md,README.md} "$room/"
 for c in furl-engine furl-cli; do
     mkdir -p "$room/crates/$c/$windows\\crates\\$c"
     ln -s ../furl-tests "$room/crates/$c/furl-tests"

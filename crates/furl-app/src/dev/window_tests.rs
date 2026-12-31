@@ -30,7 +30,7 @@ use super::selftest::{Report, photograph};
 use crate::base::format;
 use crate::base::geom::*;
 use crate::core::app::App;
-use crate::core::archive_model::{ArchiveModel, Column, Node, Sort};
+use crate::core::archive_model::{ArchiveModel, Column, Node, NodeId, ROOT, Sort};
 use crate::core::job::wait_for_all;
 use crate::core::names::{Query, compare_names};
 use crate::core::settings::ThemeChoice;
@@ -1320,12 +1320,28 @@ impl<'a> Test<'a> {
             let stop = StopToken::new();
             let Ok(archive) = crate::engine::open(huge, "", None, &stop) else { return };
             let start = Instant::now();
-            let model = ArchiveModel::build(archive, &stop).unwrap();
+            let model = ArchiveModel::build(archive, "", Sort::default(), &stop).unwrap();
             let entries = format::count(model.len() as u64);
-            r.note(format!("tree, totals and name order of {entries} entries take {:.2} s", since(start)));
+            r.note(format!("tree and totals of {entries} entries take {:.2} s", since(start)));
             let start = Instant::now();
             _ = model.detached();
             r.note(format!("a copy without the archive takes {:.2} s", since(start)));
+            // a small folder is sorted without the order of all names, which a search for much makes
+            let small = (0..model.len() as NodeId).find(|&id| (100..5000).contains(&model.children(id).len()));
+            let small = small.unwrap_or(ROOT);
+            let all = |model: &ArchiveModel| {
+                let ways =
+                    Column::ALL.iter().flat_map(|&column| [false, true].map(|descending| Sort { column, descending }));
+                ways.map(|sort| model.list(small, sort, &stop)).collect::<Vec<_>>()
+            };
+            let before = all(&model);
+            let start = Instant::now();
+            let found = model.search(&Query::new("e"), Sort::default(), &stop).len();
+            r.note(format!("the first search takes {:.2} s, {} found", since(start), format::count(found as u64)));
+            r.check(
+                before.len() == 12 && before[0].len() >= 100 && before == all(&model),
+                format!("a folder with {} files has the same order before and after that", before[0].len()),
+            );
         }
         self.longest.set((0.0, 0));
         let start = Instant::now();
@@ -1579,8 +1595,8 @@ impl<'a> Test<'a> {
         self.pause(0.2);
         let kinds = self.everything();
         r.check(
-            has(&kinds, "ZIP, Opens everywhere", item)
-                && has(&kinds, "TAR.GZ, Usual on Linux", item)
+            has(&kinds, "ZIP, Works with most", item)
+                && has(&kinds, "TAR.GZ, Common on Linux", item)
                 && kinds.iter().filter(|s| s.kind == item).count() == furl_engine::CREATABLE_FORMATS.len()
                 && kinds.iter().any(|s| s.focused && s.kind == item),
             "with a menu that explains each of them and has the focus",
@@ -1590,12 +1606,13 @@ impl<'a> Test<'a> {
         self.pause(0.2);
         let tar = self.everything();
         r.check(
-            has(&tar, "Format: TAR.GZ", button) && disabled(&tar, "Protect with a password. Not with TAR.GZ"),
+            has(&tar, "Format: TAR.GZ", button)
+                && disabled(&tar, "Protect with a password. TAR.GZ doesn't support passwords"),
             "and what a kind cannot do is said together with the reason",
         );
         if self.open("D:\\Backups\\Harbour.rar").is_some() {
             let rar = self.everything();
-            let refused = |name: &str| disabled(&rar, name) && explained(&rar, name, "RAR 5 archives can only be read");
+            let refused = |name: &str| disabled(&rar, name) && explained(&rar, name, "RAR 5 archives are read-only");
             r.check(refused("Add") && refused("Delete"), "buttons that are off for a reason tell it");
             let extract = self.find("extract").rect();
             self.click_at(point(extract.right() - 12.0, extract.centre().y));
@@ -1603,7 +1620,7 @@ impl<'a> Test<'a> {
             let menu = self.everything();
             r.check(
                 explained(&rar, "Unfurl", "Extract to a folder  (Ctrl+E)")
-                    && explained(&menu, "Unfurl here", "Extract to the folder of the archive"),
+                    && explained(&menu, "Unfurl here", "Extract to the same folder as the archive"),
                 "and so are Unfurl and what is in its menu",
             );
             self.key(key::ESCAPE);
@@ -1612,7 +1629,7 @@ impl<'a> Test<'a> {
             self.pause(0.3);
             let info = self.everything();
             r.check(
-                info.iter().any(|s| s.name.contains("Format: RAR 5, can only be read")),
+                info.iter().any(|s| s.name.contains("Format: RAR 5 (read-only)")),
                 "the info dialog can be read out",
             );
             self.key(key::ESCAPE);
@@ -1628,7 +1645,7 @@ impl<'a> Test<'a> {
         let sheet = self.everything();
         r.check(
             has(&sheet, "Settings", UIA_WindowControlTypeId)
-                && has(&sheet, "Processor cores to use", UIA_SliderControlTypeId)
+                && has(&sheet, "Number of CPU threads to use", UIA_SliderControlTypeId)
                 && !has(&sheet, "Files in the archive", UIA_ListControlTypeId),
             "an open sheet hides what is behind it",
         );
@@ -1655,9 +1672,9 @@ impl<'a> Test<'a> {
         let text = UIA_TextControlTypeId;
         r.check(
             has(&news, &there, UIA_WindowControlTypeId)
-                && has(&news, "What is new", UIA_ListControlTypeId)
+                && has(&news, "What's new", UIA_ListControlTypeId)
                 && has(&news, "Files can be renamed inside an archive.", text)
-                && has(&news, "Windows asks for permission. Then Furl closes", text)
+                && has(&news, "Windows will ask for permission. Furl will restart", text)
                 && focused(&news, "Update now"),
             "what is new can be read out, and what will happen",
         );
@@ -1931,7 +1948,7 @@ impl<'a> Test<'a> {
             );
             done();
             app.test_archive();
-            let good = if kind == Format::Tar { "Everything could be read" } else { "No problems found" };
+            let good = if kind == Format::Tar { "Furl could read all the files" } else { "No problems found" };
             r.check(self.finished(30.0) == good, name("passes its test"));
             done();
             self.pause(0.3);
@@ -1953,7 +1970,7 @@ impl<'a> Test<'a> {
             let warned = self.finished(30.0) == "Not everything was extracted";
             let label = self.view::<JobView>().map_or(String::new(), |v| v.label());
             r.check(
-                warned && label.contains("What could be read is in rest"),
+                warned && label.contains("Furl saved the files it could recover in rest"),
                 "the result says that something may be missing",
             );
             r.check(

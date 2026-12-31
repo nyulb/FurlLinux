@@ -554,19 +554,24 @@ impl TrialSpace {
         self.sample[size..].fill(0);
         size
     }
-    /// What the first n bytes of the sample take, sorted. `weighs`: also with the coder for those who have the time.
-    fn sort(&self, n: usize, weighs: bool) -> u64 {
+    /// What the first n bytes of the sample take, sorted.
+    fn sort(&self, n: usize) -> u64 {
+        self.sort_and(n, false)[0]
+    }
+    /// The same, and with `weighs` also what the coder for those who have the time makes of it, if that is less.
+    fn sort_and(&self, n: usize, weighs: bool) -> [u64; 2] {
         let _stage = unsafe { stage() };
         let mut sorted = Buffer::<u8>::with_size(n + SLACK);
         let mut start = [0];
         unsafe { bwt::forward(self.sample.ptr(), n, sorted.mut_ptr(), &mut start, &mut bwt::Workspace::default()) };
         let mut out = Buffer::<u8>::with_size(runs::bound(n) + SLACK);
         let quick = or(unsafe { runs::encode(sorted.ptr(), n, out.mut_ptr(), &mut runs::Workspace::default()) }, n);
-        if !weighs {
-            return quick as u64;
+        let mut best = quick;
+        if weighs {
+            let space = &mut weighed::Workspace::default();
+            best = or(unsafe { weighed::encode(sorted.ptr(), n, out.mut_ptr(), space) }, n).min(quick);
         }
-        let space = &mut weighed::Workspace::default();
-        or(unsafe { weighed::encode(sorted.ptr(), n, out.mut_ptr(), space) }, n).min(quick) as u64
+        [quick as u64, best as u64]
     }
     /// The same with a search for matches; 0: it does not shrink.
     fn find_matches(&self, n: usize, of: lz::Contents, effort: lz::Effort) -> u64 {
@@ -598,7 +603,7 @@ const fn or(coded: usize, size: usize) -> usize {
 /// Sorted.
 pub fn try_sorting(data: &[u8], ws: &mut TrialSpace) -> u64 {
     ws.take_sample(data);
-    ws.sort(data.len(), false)
+    ws.sort(data.len())
 }
 /// How the numbers lie that something could consist of.
 #[derive(Clone, Copy)]
@@ -646,7 +651,8 @@ impl Neighbours {
 pub fn is_table_in_more(
     before: &Trial, data: &[u8], (layout, at): (&columns::Layout, usize), effort: lz::Effort, ws: &mut TrialSpace,
 ) -> bool {
-    let n = data.len().min(CLOSE_TRIAL);
+    // half of that is enough where time counts
+    let n = data.len().min(if effort == lz::Effort::Normal { CLOSE_TRIAL / 2 } else { CLOSE_TRIAL });
     let from = (data.len() - n) / 2;
     let some = &data[from..][..n];
     let predicted = code_table(some, layout, at + from);
@@ -663,9 +669,11 @@ pub fn is_table_in_more(
     };
     predicted * 100 < goes_on(sorted, before.sorted).min(goes_on(matched, before.matched)) * 97
 }
-/// As numbers.
-pub fn try_numbers(data: &[u8], numbers: Numbers) -> u64 {
+/// As numbers. `whole`: tries all of it.
+pub fn try_numbers(data: &[u8], numbers: Numbers, whole: bool) -> u64 {
     let shape = match numbers {
+        Numbers::Samples(shape) if whole => return code_numbers(data, shape),
+        Numbers::Table(layout, at) if whole => return code_table(data, layout, at),
         Numbers::Samples(shape) => shape,
         Numbers::Table(layout, at) => {
             let most = data.len().min(TRIAL);
@@ -816,60 +824,67 @@ fn numbers_as_with(effort: lz::Effort, coded: u64, size: u64) -> u64 {
     most + (coded - most) * (2 * coded).saturating_sub(size) / size.max(1)
 }
 /// Tries text sorted, with LZ and, if somebody has the time (`mixes`), foretold by many contexts: `size` bytes of it, from as many places as there are
-/// `parts`, because a piece can hold files that have little in common. Returns what is left of a byte in each way.
+/// `parts`, because a piece can hold files that have little in common. Returns what is left of a byte in each way, and sorted without taking the time to weigh.
 pub fn try_text(
     data: &[u8], size: usize, parts: usize, effort: lz::Effort, mixes: bool, ws: &mut TrialSpace,
-) -> [f32; 3] {
+) -> [f32; 4] {
     let n = ws.take_samples(data, size, parts);
-    let (sorted, coded) = (ws.sort(n, mixes), ws.find_matches(n, lz::Contents::Text, lz::Effort::Fast));
+    let [quick, sorted] = ws.sort_and(n, mixes);
+    let coded = ws.find_matches(n, lz::Contents::Text, lz::Effort::Fast);
     let matched = if coded != 0 { as_with(effort, coded, n as u64, lz::Contents::Text) } else { n as u64 };
     let mixed = if mixes { ws.mix(n) } else { n as u64 };
-    [sorted, matched, mixed].map(|x| x as f32 / n.max(1) as f32)
+    [sorted, matched, mixed, quick].map(|x| x as f32 / n.max(1) as f32)
 }
 
-/// Tries `most` bytes from the middle of `data`. `numbers` is none unless it looks like some. `effort`: with which LZ
+/// Tries `most` bytes of `data`, or all of it. `numbers` is none unless it looks like some. `effort`: with which LZ
 /// will work if it is chosen. `alone`: all that is decided about comes from the same file.
 pub fn try_middle(
     data: &[u8], most: usize, numbers: Option<Numbers>, effort: lz::Effort, alone: bool, ws: &mut TrialSpace,
 ) -> Trial {
-    let size = data.len().min(most);
-    let middle = &data[(data.len() - size) / 2..][..size];
+    // The normal search tries small parts of a file, whose middle may be unlike the rest. The best one tries more anyway.
+    let (whole, is_part) = (most == usize::MAX, data.len() / 2 >= most);
+    let places = if effort == lz::Effort::Normal && numbers.is_none() && is_part { 4 } else { 1 };
+    let size = ws.take_samples(data, most, places);
     let n = size as u64;
-    let mut t = Trial {
-        raw: n,
-        sorted: try_sorting(middle, ws),
-        matched: n,
-        predicted: n,
-        hopeless: false,
-        needs_strong: false,
-    };
+    let mut t = Trial { raw: n, sorted: ws.sort(size), matched: n, predicted: n, hopeless: false, needs_strong: false };
     let mut coded = ws.find_matches(size, lz::Contents::Other, lz::Effort::Fast);
     // Sorting gains more from more data than a search for matches does. Where it is not far behind in so little, some more from all over the piece shows who is ahead
     // in the end: tables of a database went the wrong way without that, which cost 15 %. Where files follow each other, or the search finds clearly more in more
     // data, it is going to find still more in all there is, and no sample says how much.
     let of = lz::Contents::Other;
     let is_close = coded != 0 && t.sorted * 100 < as_with(effort, coded, n, of) * 112;
-    if effort == lz::Effort::Thorough && alone && numbers.is_none() && is_close && data.len() >= 2 * most {
-        let more = ws.take_samples(data, CLOSE_TRIAL, CLOSE_PARTS);
+    if alone && numbers.is_none() && is_close && is_part {
+        let most = if effort == lz::Effort::Thorough { CLOSE_TRIAL } else { CLOSE_TRIAL / 2 };
+        let more = ws.take_samples(data, most, CLOSE_PARTS);
         let of_size = |coded: u64| if coded == 0 { n } else { coded * n / more as u64 };
-        let (sorted, matched) = (ws.sort(more, false), ws.find_matches(more, lz::Contents::Other, lz::Effort::Fast));
+        let (sorted, matched) = (ws.sort(more), ws.find_matches(more, lz::Contents::Other, lz::Effort::Fast));
         let (sorted, matched) = (of_size(sorted), of_size(matched));
         if sorted * 100 < as_with(effort, matched, n, of) * 95 && matched * 100 > coded * 90 {
             (t.sorted, coded) = (sorted, matched);
         }
     }
     if coded != 0 {
-        t.matched = if matches!(numbers, Some(Numbers::Samples(_))) {
+        t.matched = if whole || matches!(numbers, Some(Numbers::Samples(_))) {
             numbers_as_with(effort, coded.min(n), n)
         } else {
             as_with(effort, coded, n, of).min(n)
         };
     }
     if let Some(numbers) = numbers {
-        t.predicted = try_numbers(data, numbers) * n / data.len() as u64;
+        t.predicted = try_numbers(data, numbers, whole) * n / data.len() as u64;
     }
     t.hopeless = t.sorted.min(if coded != 0 { coded } else { n }).min(t.predicted) * 100 > n * 98;
     t
+}
+
+/// Tries the whole piece, for sound that seems to compress better another way: the middle says little about the rest.
+pub fn try_sound(data: &[u8], shape: &samples::Shape, effort: lz::Effort, ws: &mut TrialSpace) -> Trial {
+    let n = data.len();
+    ws.take_sample(data);
+    let coded = or(ws.find_matches(n, lz::Contents::Other, lz::Effort::Fast) as usize, n) as u64;
+    let (raw, matched, predicted) = (n as u64, numbers_as_with(effort, coded, n as u64), code_numbers(data, shape));
+    let hopeless = coded.min(predicted) * 100 > raw * 98;
+    Trial { raw, sorted: raw, matched, predicted, hopeless, needs_strong: false }
 }
 
 #[cfg(test)]

@@ -3,14 +3,14 @@
 //! A short look at samples tells everything that one block has to know of the others. Then every block is a single task,
 //! from the file or the group's memory to the finished payload. What a task works on stays in its cache, no thread waits
 //! for another one, and the longest tasks come first, so that all threads run out of work at about the same time.
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::classify::{Look, Survey, TRIAL};
 use super::group::{Owner, PATIENCE, RawBytes, RawGroup, Read};
 use super::index::{Codec, Lane, NARROW, Piece, REPEATS, REVERSED, WORDS};
 use super::pieces::*;
-use super::thorough::{encode_little_text, encode_scattered};
+use super::thorough::{Coder, encode_little_text, encode_scattered, for_large_blocks};
 use crate::Level;
 use crate::base::aside::Aside;
 use crate::base::bytes::ByteWriter;
@@ -32,13 +32,19 @@ struct Manner {
     // Bytes of text and of tables that are sorted together. 0: that is left to the quick codec.
     text: u64,
     table: u64,
+    /// The same for text that is mostly prose: four times as much makes it 6 % smaller, and source code 1 %. No more, or it takes longer to unpack.
+    prose: u64,
     /// Programs get the LZ codec, with the search of the quick one.
     strong: bool,
 }
-const QUICKEST: Manner = Manner { text: 0, table: 0, strong: false };
+const QUICKEST: Manner = Manner { text: 0, table: 0, prose: 0, strong: false };
 /// For the quickest level if files are small: there is time for the better coder.
-const SMALL_FILES: Manner = Manner { text: 0, table: 0, strong: true };
-const STANDARD: Manner = Manner { text: 2 * M, table: 2 * M, strong: true };
+const SMALL_FILES: Manner = Manner { text: 0, table: 0, prose: 0, strong: true };
+const STANDARD: Manner = Manner { text: 2 * M, table: 2 * M, prose: 8 * M, strong: true };
+/// Larger sorted blocks than this have steps that threads share: there are fewer of them than threads.
+const FOR_ONE: u64 = STANDARD.text;
+/// No more of them at a time, as each needs 40 MB to work in. Whoever has no block then helps with one.
+const LARGE_AT_ONCE: usize = 12;
 
 /// Symbols coded in one go.
 const SORTED_PART: usize = (M * 3 / 4) as usize;
@@ -75,6 +81,13 @@ impl Task {
         let way = self.way as usize;
         self.size * READ[way] + self.left * WRITTEN[way] + self.code * FILTER
     }
+    fn is_large(&self) -> bool {
+        self.way == Way::Sorted && self.size > FOR_ONE
+    }
+    /// How many more blocks for one thread that would have been.
+    fn more(&self) -> i64 {
+        if self.is_large() { self.size.div_ceil(FOR_ONE) as i64 - 1 } else { 0 }
+    }
     /// The same, but only one in ten takes longer.
     fn cost_at_most(&self) -> u64 {
         const PERCENT: [u64; 5] = [140, 135, 135, 125, 100];
@@ -108,6 +121,29 @@ impl Plan {
             t.code += size * code / size.min(TRIAL as u64).max(1);
         }
     }
+    /// The same for all pieces, which are text to be sorted: up to `prose` bytes where most of it is that.
+    fn add_text(&mut self, most: u64, prose: u64) {
+        let mut first = 0;
+        while first < self.works.len() {
+            // so many pieces have room in a block of this size, with how much of that is prose, and how much is not
+            let reach = |most: u64| {
+                let (mut n, mut of) = (0, [0; 2]);
+                for w in &self.works[first..] {
+                    let size = u64::from(w.piece.size);
+                    if n != 0 && of[0] + of[1] + size > most {
+                        break;
+                    }
+                    n += 1;
+                    of[usize::from(w.look != Look::Prose)] += size;
+                }
+                (n, of)
+            };
+            let (n, of) = reach(prose);
+            let (n, most) = if of[0] > of[1] { (n, prose) } else { (reach(most).0, most) };
+            self.add_blocks(Way::Sorted, Lane::Text, first, first + n, most);
+            first += n;
+        }
+    }
     /// The longest tasks come first. In the archive the blocks lie as they will probably be ready, so that few of them have
     /// to wait for others in memory. That is worked out for a certain number of threads, whatever there are: the archive
     /// must not depend on it.
@@ -135,6 +171,15 @@ impl Plan {
 /// Blocks and checksums that nobody has begun yet: how many there are is only known after a while.
 const UNKNOWN: i64 = 1 << 40;
 
+/// What it takes to make a piece of text ready to be sorted.
+#[derive(Default)]
+struct Room {
+    raw: Buffer<u8>,
+    narrow: Buffer<u8>,
+    tokens: Buffer<u8>,
+    repeats: lzp::Workspace,
+}
+
 struct Direct<'a> {
     p: &'a Pieces<'a>,
     /// Where the bytes come from if they are not in memory.
@@ -144,8 +189,12 @@ struct Direct<'a> {
     nearly_done: Option<&'a (dyn Fn() + Sync)>,
     manner: Manner,
     arenas: &'a Stock<Arena>,
+    /// For the pieces of blocks that threads share.
+    rooms: Stock<Room>,
     words: OnceLock<Dictionary>,
     to_begin: AtomicI64,
+    /// What large blocks count beyond that when it comes to how much of the group is left.
+    more: AtomicI64,
     told: AtomicBool,
 }
 
@@ -162,8 +211,10 @@ impl<'a> Direct<'a> {
             nearly_done: None,
             manner,
             arenas,
+            rooms: Stock::new(),
             words: OnceLock::new(),
             to_begin: AtomicI64::new(UNKNOWN),
+            more: AtomicI64::new(0),
             told: AtomicBool::new(false),
         }
     }
@@ -217,12 +268,12 @@ impl<'a> Direct<'a> {
             self.cut(e, M.min(block / 2), &mut plan.works);
         }
         self.p.look_closer(&mut plan.works, survey);
-        let way = match (sorted, self.manner.strong) {
-            (true, _) => Way::Sorted,
-            (false, true) => Way::Strong,
-            _ => Way::Quick,
-        };
-        plan.add_blocks(way, Lane::Text, 0, plan.works.len(), block);
+        if sorted {
+            plan.add_text(block, self.manner.prose);
+        } else {
+            let way = if self.manner.strong { Way::Strong } else { Way::Quick };
+            plan.add_blocks(way, Lane::Text, 0, plan.works.len(), block);
+        }
         plan
     }
 
@@ -356,7 +407,7 @@ impl<'a> Direct<'a> {
             |w, most, room| unsafe { sample(p, w, most, room) },
             TRIAL,
             least,
-            (lz::Effort::Quick, 4 << 20),
+            Asking { effort: lz::Effort::Quick, together: 4 << 20, try_all: false },
             self.arenas,
             Some(&mut hand_over),
         )?;
@@ -425,13 +476,14 @@ impl<'a> Direct<'a> {
 
     /// To be called by every task, with 1. Tells whoever is waiting for it that the group is nearly done.
     fn begin(&self, tasks: i64) {
-        let left = self.to_begin.fetch_sub(tasks, Ordering::AcqRel) - tasks;
+        let left = self.to_begin.fetch_sub(tasks, Ordering::AcqRel) - tasks + self.more.load(Ordering::Acquire);
         let Some(nearly_done) = self.nearly_done else { return };
         if left <= 2 * self.p.job.pool.size() as i64 && !self.told.swap(true, Ordering::AcqRel) {
             nearly_done();
         }
     }
-    fn make(&self, t: &Task, place: usize, own: Own, slot: Slot) -> Res {
+    fn make(&self, t: &Task, place: usize, own: Own, slot: Slot, coder: &Coder) -> Res {
+        self.more.fetch_sub(t.more(), Ordering::AcqRel);
         self.begin(1);
         self.p.job.check()?;
         let mut lane = t.lane;
@@ -439,6 +491,7 @@ impl<'a> Direct<'a> {
             let arena = self.arenas.take();
             let _use = unsafe { arena.enter() };
             match t.way {
+                Way::Sorted if t.is_large() => (Payload::Own(self.sort_together(t, own, coder)?), Codec::Sorted),
                 Way::Sorted => (Payload::Own(self.sort(t, own)?), Codec::Sorted),
                 Way::Strong => (Payload::Own(self.matches(t, own)), Codec::Lz),
                 Way::Quick => (Payload::Own(self.matches(t, own)), Codec::Quick),
@@ -464,7 +517,7 @@ impl<'a> Direct<'a> {
     fn sort(&self, t: &Task, own: Own) -> Res<Buffer<u8>> {
         let room: usize = own.iter().map(|w| lzp::bound(w.piece.size as usize)).sum();
         let mut plain = Buffer::<u8>::with_size(room + SLACK);
-        let n = self.prepare_to_sort(t, own, &mut plain);
+        let n = self.prepare_to_sort(t, own, &mut plain, &mut Room::default());
         plain[n..n + SLACK].fill(0);
         let mut sorted = Buffer::<u8>::with_size(n + SLACK);
         let mut starts = [0; bwt::MAX_LANES];
@@ -495,14 +548,42 @@ impl<'a> Direct<'a> {
         }
         Ok(sorted_payload(&sorted[..n], starts, &coded))
     }
+    /// The same for a large block of text, with all threads that have nothing else to do.
+    fn sort_together(&self, t: &Task, own: Own, coder: &Coder) -> Res<Buffer<u8>> {
+        const HELPERS: usize = 4;
+        // where each piece begins, as long as nobody knows what becomes of those before it
+        let mut room = 0;
+        let begins: Vec<usize> = heap::gather(own.iter().map(|w| {
+            let begin = room;
+            room += lzp::bound(w.piece.size as usize) + SLACK;
+            begin
+        }));
+        let mut text = Buffer::<u8>::with_size(room);
+        let (pieces, places) = (Apart::new(&mut *own), Apart::new(&mut text[..]));
+        self.p.job.pool.each(pieces.len(), Priority::Normal, |i| {
+            self.p.job.check()?;
+            // the room goes on to others, so it is not from the arena of whoever waits here
+            let _lasting = outside();
+            let end = begins.get(i + 1).copied().unwrap_or(room);
+            let (piece, to) = unsafe { (pieces.part(i, 1), places.part(begins[i], end - begins[i])) };
+            self.prepare_to_sort(t, piece, to, &mut self.rooms.take());
+            Ok(())
+        })?;
+        let mut n = 0;
+        for (w, begin) in own.iter().zip(&begins) {
+            let size = w.piece.coded as usize;
+            text.copy_within(*begin..*begin + size, n);
+            n += size;
+        }
+        text[n..n + SLACK].fill(0);
+        Ok(coder.sort_text(&text[..n + SLACK], t.lane, SORTED_PART, HELPERS)?.1)
+    }
     /// Puts the pieces one behind the other, with words replaced and repeats taken out. Returns the size.
-    fn prepare_to_sort(&self, t: &Task, own: Own, to: &mut [u8]) -> usize {
-        let (mut raw, mut tokens) = (Buffer::new(), Buffer::<u8>::new());
-        let mut repeats = lzp::Workspace::default();
+    fn prepare_to_sort(&self, t: &Task, own: Own, to: &mut [u8], room: &mut Room) -> usize {
+        let Room { raw, narrow, tokens, repeats } = room;
         let mut done = 0;
         for w in &mut *own {
-            let mut now = self.open(w, &mut raw);
-            let mut narrow = Buffer::new();
+            let mut now = self.open(w, raw);
             if t.lane == Lane::Table {
                 // what precedes a value says more about it than what follows
                 tokens.resize(now.len());
@@ -510,10 +591,10 @@ impl<'a> Direct<'a> {
                     *to = *from;
                 }
                 tokens.clear_slack();
-                now = &tokens;
+                now = tokens;
                 w.piece.transform |= REVERSED;
             } else {
-                now = Self::narrowed(w, now, &mut narrow);
+                now = Self::narrowed(w, now, narrow);
                 if let Some(words) = self.words() {
                     let _span = trace::span("words");
                     tokens.resize(Dictionary::bound(now.len()) + SLACK);
@@ -525,8 +606,8 @@ impl<'a> Direct<'a> {
                 }
             }
             let _span = trace::span("repeats");
-            let (at, space) = (to[done..].as_mut_ptr(), &mut repeats);
-            let mut size = unsafe { lzp::encode(now.as_ptr(), now.len(), lzp::LZP_SHORTEST, at, space, true) };
+            let at = to[done..].as_mut_ptr();
+            let mut size = unsafe { lzp::encode(now.as_ptr(), now.len(), lzp::LZP_SHORTEST, at, repeats, true) };
             if size + size / 256 < now.len() {
                 w.piece.transform |= REPEATS;
             } else {
@@ -656,7 +737,8 @@ impl<'a> Direct<'a> {
             let _span = trace::span("columns");
             let mut best =
                 table_payload(bytes, &table.0, &mut columns::Workspace::default()).map(|x| (x, Codec::Columns));
-            if w.is_open || best.is_none() {
+            let is_kept = |x: &(Buffer<u8>, Codec)| !is_no_promise_kept(x.0.len(), w.piece.size, w.percent);
+            if w.is_open || !best.as_ref().is_some_and(is_kept) {
                 let other = self.match_alone(bytes);
                 // LZ is much quicker to unpack
                 best = best.filter(|x| x.0.len() * 100 < other.0.len() * 97).or(Some(other));
@@ -680,8 +762,20 @@ impl<'a> Direct<'a> {
         if capture::wanted() {
             record_samples(bytes, &[shape], payload.as_ref().map_or(0, |p| p.len()));
         }
+        let mut best = (payload?, Codec::Samples);
+        // sounds are not tried beforehand at these levels
+        let is_kept = match w.is_sound {
+            true => best.0.len() * 100 <= bytes.len() * 97,
+            false => !is_no_promise_kept(best.0.len(), w.piece.size, w.percent),
+        };
+        if !is_kept {
+            let other = self.match_alone(bytes);
+            if other.0.len() < best.0.len() {
+                best = other;
+            }
+        }
         w.owner = None;
-        Ok((payload?, Codec::Samples))
+        Ok(best)
     }
 
     fn store_as_it_is(&self, t: &Task, own: Own) -> Payload {
@@ -765,17 +859,37 @@ impl<'a> Direct<'a> {
             w.owner = Some(owner.clone());
         }
         drop(owner);
+        self.more.fetch_add(plan.tasks.iter().map(Task::more).sum(), Ordering::AcqRel);
         let works = Apart::new(&mut plan.works);
-        self.p.job.pool.each_apart(blocks + leaves.len(), priority, |i| {
+        let coder = for_large_blocks(self.p);
+        let make = |i: usize| {
+            let t = &plan.tasks[i];
+            // every piece belongs to one block
+            let own = unsafe { works.part(t.first, t.last - t.first) };
+            self.make(t, plan.places[i], own, slot, &coder)
+        };
+        // these take longest, so they come first
+        let large = plan.tasks.iter().take_while(|t| t.is_large());
+        let pieces = plan.tasks.iter().filter(|t| t.is_large()).map(|t| t.last - t.first).sum();
+        let (large, next) = (large.count(), AtomicUsize::new(0));
+        let at_once = large.min(LARGE_AT_ONCE);
+        self.rooms.expect(pieces);
+        self.p.job.pool.each_apart(leaves.len() + at_once + blocks - large, priority, |i| {
             if let Some(&leaf) = leaves.get(i) {
                 self.hash(leaf);
                 return Ok(());
             }
             let i = i - leaves.len();
-            let t = &plan.tasks[i];
-            // every piece belongs to one block
-            let own = unsafe { works.part(t.first, t.last - t.first) };
-            self.make(t, plan.places[i], own, slot)
+            if i >= at_once {
+                return make(large + i - at_once);
+            }
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= large {
+                    return Ok(());
+                }
+                make(i)?;
+            }
         })
     }
 

@@ -86,7 +86,7 @@ impl Part {
         }
         for dc in &mut p.dc[..components] {
             let v = r.number_signed();
-            if v.abs() > MOST_DC.into() {
+            if !(-i64::from(MOST_DC)..=i64::from(MOST_DC)).contains(&v) {
                 return None;
             }
             *dc = v as i16;
@@ -788,4 +788,34 @@ pub unsafe fn find(file: &[u8], size: usize) -> Option<Photo> {
         first = row as usize;
     }
     Some(photo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::bytes::ByteWriter;
+
+    /// Where a part begins, one of its numbers can be anything in a made-up archive, also the one that has no other sign.
+    #[test]
+    fn numbers_that_a_part_begins_with() {
+        let most = i64::from(MOST_DC);
+        for (v, is_right) in [
+            (0, true),
+            (most, true),
+            (-most, true),
+            (most + 1, false),
+            (-most - 1, false),
+            (i64::MAX, false),
+            (i64::MIN, false),
+        ] {
+            let mut w = ByteWriter::new();
+            w.byte(0);
+            w.number(0);
+            w.number(1);
+            w.number_signed(v);
+            let data = w.into_data();
+            let part = Part::read(1, &mut ByteReader::new(&data));
+            assert_eq!(part.map(|p| i64::from(p.dc[0])), is_right.then_some(v), "{v}");
+        }
+    }
 }

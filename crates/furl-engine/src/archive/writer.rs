@@ -76,7 +76,7 @@ impl Source {
         if excused || self.read.load(Ordering::Relaxed) == until {
             return Ok(());
         }
-        let what = "Furl has made a mistake: a part of this file was left out.";
+        let what = crate::PART_SKIPPED;
         Err(Error::new(Errc::Io, what, &self.found.source).into())
     }
 }
@@ -508,7 +508,7 @@ impl<'a> Writer<'a> {
             self.works.out.put_early(self.position + at, &buffer)?;
             at += buffer.len() as u64;
         }
-        self.index.groups.add(Group { at: self.position - self.works.out.start, ..g.clone() });
+        self.index.groups.add(Group { at: self.position - self.works.out.start, ..g.copy() });
         self.position += size;
         self.stream = self.stream.max(g.end());
         self.held = self.held.max(g.held_end());
@@ -566,7 +566,8 @@ impl<'a> Writer<'a> {
         let small = no_larger_than(&PATIENCE.file);
         let much =
             level == Level::Balanced && !small && bytes > most_in_one(bytes, false) && no_larger_than(&PATIENCE.folder);
-        let thorough = level >= Level::Maximum || much || (level == Level::Balanced && small);
+        let few = bytes <= PATIENCE.few.load(Ordering::Relaxed);
+        let thorough = level >= Level::Maximum || much || (level == Level::Balanced && (small || few));
 
         let mut order: Vec<(Vec<u16>, usize)> =
             heap::gather(sources.iter().enumerate().map(|(i, s)| (sort_key(&s.found), i)));
@@ -762,7 +763,7 @@ impl<'a> Writer<'a> {
     }
 
     /// `items`: that part of the index, packed. `there`: what is to become of an archive that has the name. Returns the size of the archive and where it is.
-    pub fn finish(self, items: Vec<u8>, there: There) -> Res<(u64, PathBuf)> {
+    pub fn finish(self, items: Vec<u8>, there: There, options: &CreateOptions) -> Res<(u64, PathBuf)> {
         let _span = trace::span("finish");
         let Self { works, mut header, updates, index, position, .. } = self;
         let Works { status, stop, out, cipher, pool, .. } = works;
@@ -796,6 +797,12 @@ impl<'a> Writer<'a> {
             return Err(Fault::Cancelled);
         }
         can_be_opened(&new, out_start, cipher.as_deref(), stop)?;
+        #[cfg(test)]
+        super::tests::perhaps_spoil(new.file(), stop);
+        if options.prove {
+            pool.trim_memory();
+            super::prove(&new, options, status, stop)?;
+        }
         let _span = trace::span("(close and rename)");
         // the old content comes from where it came from
         let mark = if updates { io::web_mark(new.target()) } else { Vec::new() };
@@ -818,7 +825,7 @@ fn can_be_opened(new: &NewFile, start: u64, cipher: Option<&Cipher>, stop: &Stop
     };
     match read() {
         Err(Fault::Error(e)) if matches!(e.code, Errc::Corrupt | Errc::NotAnArchive | Errc::WrongPassword) => {
-            let detail = "Furl has made a mistake: nobody could have opened this archive again, so it was not kept. Another level may work.";
+            let detail = crate::NOT_VERIFIED;
             Err(Error::new(Errc::Io, detail, new.target()).into())
         }
         r => r.map(|_| ()),
@@ -2007,7 +2014,7 @@ mod tests {
             let before = fs::read(&archive).unwrap();
             WRONG.set(true);
             for e in [make(&folder.join("b.furl")).unwrap_err(), add().unwrap_err()] {
-                assert!(e.code == Errc::Io && e.to_string().contains("Furl has made a mistake"), "{e}");
+                assert!(e.code == Errc::Io && e.is_internal(), "{e}");
             }
             WRONG.set(false);
             assert!(fs::read(&archive).unwrap() == before, "the old one is not what it was");

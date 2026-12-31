@@ -138,8 +138,11 @@ pub fn take(bytes: usize) -> *mut u8 {
     #[cfg(feature = "testing")]
     if guard::is_on() {
         // nothing is used twice
-        let p = if refused(bytes) { null_mut() } else { guard::get(small(bytes)) };
-        return if p.is_null() { no_memory() } else { p };
+        let p = if refused(bytes) { no_memory() } else { guard::get(small(bytes)) };
+        if !p.is_null() {
+            return p;
+        }
+        // its address space is used up after a terabyte: from then on blocks come from the usual place
     }
     let arena = ARENA.get();
     if !arena.is_null() {

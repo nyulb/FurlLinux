@@ -1,5 +1,6 @@
 //! ZIP files. The system's library can write them as well, but only with one thread, and it cannot change them.
 use super::library::{FOLDER, KIND_MASK, LINK};
+use super::lz4::skipped_in_front;
 use super::reader::from_utf8;
 use super::seven_zip::kind_of;
 use crate::StopToken;
@@ -155,9 +156,11 @@ pub enum Without {
 }
 /// Whether something begins here that is an archive itself, so that a ZIP file further on can only be a part of it.
 fn begins_archive(file: &impl Readable, from: u64) -> bool {
+    let read = |at: u64, to: &mut [u8]| Ok(file.read_at(from.saturating_add(at), to).unwrap_or(0));
+    let from = from.saturating_add(skipped_in_front(read).unwrap_or(0));
     let mut head = [0; 512];
     let there = file.read_at(from, &mut head).unwrap_or(0);
-    let known = [&b"0707"[..], b"!<arch>\n", b"\x04\x22\x4d\x18", b"LZIP"];
+    let known = [&b"0707"[..], b"!<arch>\n", b"\x04\x22\x4d\x18", b"\x02\x21\x4c\x18", b"LZIP"];
     kind_of(file, from).is_some() || tar::begins(&head[..there]) || known.iter().any(|x| head.starts_with(x))
 }
 /// What the directory says of an entry: 46 bytes, then name, extra fields and comment.

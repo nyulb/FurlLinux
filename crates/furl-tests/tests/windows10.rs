@@ -59,7 +59,7 @@ fn what_cannot_be_made() {
     same_files(&files_in(&to), &files_in(&s.join("in")), "extract");
     drop(a);
     let u = UpdateRequest { add: vec![s.join("in/a.txt").into()], ..Default::default() };
-    refused(change(&archive, &u, &CreateOptions::default()), "can only be read", "an old one");
+    refused(change(&archive, &u, &CreateOptions::default()), "is read-only", "an old one");
     assert!(load(&archive) == bytes, "it is not the same any more");
     // one of which nothing can be made
     save(s.join("bad.tar.zst"), &bytes[..7]);
@@ -95,6 +95,14 @@ fn zip_files_with_other_methods() {
         good(a.check(), &format!("method {method}"));
         assert_eq!(good(a.whole(0), "read"), text.as_bytes(), "method {method}");
     }
+}
+
+/// Nobody may hear that such a file is no archive, or that it is damaged.
+#[test]
+fn files_packed_in_a_way_that_is_unknown_here() {
+    let s = Scratch::new("unknown-way");
+    save(s.join("a.txt.lz"), b"LZIP\x01\x0c and what follows");
+    fails(open_with(s.join("a.txt.lz"), ""), Errc::Unsupported, "LZIP");
 }
 
 /// Runs in a process of its own, as nothing can bring 7z.dll back.

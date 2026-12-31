@@ -30,8 +30,9 @@ impl Known {
 /// Shorter ones are not worth a block of their own.
 pub const LEAST: usize = 32 << 10;
 
-/// Of which kind the samples are that begin and end here. `b` begins with the head and goes on to the end of what the file has here.
-fn of(b: &[u8]) -> Option<(Shape, Range<usize>)> {
+/// Reads a WAV or AIFF header: the sample format, where the samples are, and whether the file has as many as the header says. `b` starts with the header and ends
+/// with the file.
+fn of(b: &[u8]) -> Option<(Shape, Range<usize>, bool)> {
     let kind = b.get(8..12)?;
     let big = b[0] == b'F';
     let is_one = match &b[..4] {
@@ -58,6 +59,7 @@ fn of(b: &[u8]) -> Option<(Shape, Range<usize>)> {
         let Some(size) = number(at + 4, 4) else { break };
         let own = at + 8;
         let end = own.saturating_add(size as usize).min(b.len());
+        let is_whole = size as usize <= b.len().saturating_sub(own);
         match &b[at..at + 4] {
             b"fmt " => {
                 let mut tag = number(own, 2)?;
@@ -91,15 +93,15 @@ fn of(b: &[u8]) -> Option<(Shape, Range<usize>)> {
                     return None;
                 }
             }
-            b"data" => data = Some(own..end),
-            b"SSND" => data = Some(own.checked_add(8 + number(own, 4)? as usize)?.min(end)..end),
+            b"data" => data = Some((own..end, is_whole)),
+            b"SSND" => data = Some((own.checked_add(8 + number(own, 4)? as usize)?.min(end)..end, is_whole)),
             _ => {}
         }
         at = own.saturating_add(size as usize).saturating_add(size as usize & 1);
     }
-    let (shape, data) = (shape?, data?);
+    let (shape, (data, is_whole)) = (shape?, data?);
     let good = shape.channels >= 1 && usize::from(shape.channels) <= MAX_CHANNELS && shape.valid();
-    (good && data.len() >= LEAST).then_some((shape, data))
+    (good && data.len() >= LEAST).then_some((shape, data, is_whole))
 }
 
 /// Adds what is left of some samples when copies have been taken out of them.
@@ -184,7 +186,12 @@ pub fn find(
     let mut out: Vec<Known> = Vec::new();
     let mut done = 0;
     for (i, at) in places {
-        let Some((shape, data)) = of(&file(&files[i])[at..]) else { continue };
+        let Some((shape, data, is_whole)) = of(&file(&files[i])[at..]) else { continue };
+        // Programs that record sound contain a header with an unlimited length. Without this check the rest of the program would be packed as sound, at 3x the size.
+        let begins = files[i].offset + at as u64;
+        if !is_whole && at != 0 && members.binary_search_by_key(&begins, |m| m.start).is_err() {
+            continue;
+        }
         let raw = files[i].offset + (at + data.start) as u64;
         let end = files[i].offset + (at + data.end) as u64;
         // what a sound has inside is no sound
@@ -199,6 +206,8 @@ pub fn find(
 
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::AtomicU64;
+
     use super::super::index::Repeat;
     use super::super::tar;
     use super::*;
@@ -231,11 +240,11 @@ mod tests {
     }
     #[test]
     fn heads() {
-        let (shape, data) = of(&wav(1, 2, 16, b"", 40_000)).unwrap();
+        let (shape, data, _) = of(&wav(1, 2, 16, b"", 40_000)).unwrap();
         assert_eq!((shape.width, shape.channels, shape.big, shape.negative, data), (2, 2, false, true, 44..40_044));
-        let (shape, data) = of(&wav(0xfffe, 1, 32, &[22, 0, 32, 0, 0, 0, 0, 0, 3, 0], 40_001)).unwrap();
+        let (shape, data, _) = of(&wav(0xfffe, 1, 32, &[22, 0, 32, 0, 0, 0, 0, 0, 3, 0], 40_001)).unwrap();
         assert_eq!((shape.width, shape.float, data), (4, true, 54..40_055));
-        let (shape, _) = of(&wav(1, 1, 8, b"", 40_000)).unwrap();
+        let (shape, ..) = of(&wav(1, 1, 8, b"", 40_000)).unwrap();
         assert_eq!((shape.width, shape.negative), (1, false));
         // cut off, short, packed, too many channels, a frame that does not fit
         assert_eq!(of(&wav(1, 2, 24, b"", 40_000)[..35_000]).unwrap().1, 44..35_000);
@@ -255,8 +264,36 @@ mod tests {
         let comm = [&[0, 2, 0, 0, 0, 9, 0, 24][..], &[0; 10], b"NONE"].concat();
         let ssnd = [&[0, 0, 0, 4, 0, 0, 0, 0][..], &[1; 35_004]].concat();
         let own = [b"AIFC".to_vec(), chunk(b"SSND", &ssnd, true), chunk(b"COMM", &comm, true)].concat();
-        let (shape, data) = of(&chunk(b"FORM", &own, true)).unwrap();
+        let (shape, data, is_whole) = of(&chunk(b"FORM", &own, true)).unwrap();
+        assert!(is_whole);
         assert_eq!((shape.width, shape.channels, shape.big, shape.negative, data), (3, 2, true, true, 32..35_032));
+    }
+
+    /// Headers with an unlimited length are fine at the start of a recording, but not in the middle of a program.
+    #[test]
+    fn unlimited_lengths() {
+        let sound = |claimed: u32| {
+            let mut all = wav(1, 2, 16, b"", 40_000);
+            all[40..44].copy_from_slice(&claimed.to_le_bytes());
+            all
+        };
+        for (claimed, is_endless) in [(u32::MAX, true), (0x7fff_ffff, true), (40_001, true), (40_000, false)] {
+            let whole = sound(claimed);
+            // a WAV file, one inside a TAR file, and one in the middle of other data
+            let files = [whole.clone(), tar::member("a.wav", b'0', &whole), [&[9; 5000][..], &whole].concat()];
+            for (i, mut all) in files.into_iter().enumerate() {
+                let size = all.len() as u64;
+                let members = tar::large_members(&all, LEAST).into_iter();
+                let members: Vec<_> = members.map(|m| m.start as u64..m.end as u64).collect();
+                all.resize(all.len() + crate::base::SLACK, 0);
+                let files = [FilePart { offset: 0, size, file_offset: 0 }];
+                let raw = RawBytes::new(all.as_ptr(), size as usize);
+                let (pool, stop, done) = (Pool::new(2).unwrap(), Default::default(), AtomicU64::new(0));
+                let job = Job { pool: &pool, stop: &stop, bytes_done: &done };
+                let found = find(raw, &files, &members, &LiveMap::new(&[], size), true, &job).unwrap();
+                assert_eq!(found.len(), usize::from(i != 2 || !is_endless), "{claimed}, {i}: {found:?}");
+            }
+        }
     }
 
     #[test]
@@ -276,7 +313,7 @@ mod tests {
         let members: Vec<_> = members.map(|m| m.start as u64..m.end as u64).collect();
         let raw = RawBytes::new(all.as_ptr(), size as usize);
         let pool = Pool::new(3).unwrap();
-        let (stop, done) = (Default::default(), Default::default());
+        let (stop, done) = (Default::default(), AtomicU64::new(0));
         let job = Job { pool: &pool, stop: &stop, bytes_done: &done };
         // what has been taken out: a piece of the first sound that is not made of whole samples
         let copies = [Repeat { to: 512 + 44 + 40_001, from: 0, size: 20_000 }];

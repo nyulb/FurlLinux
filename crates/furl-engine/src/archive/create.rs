@@ -263,8 +263,9 @@ pub fn leave_out_itself(found: &mut Vec<Found>, target: &Path, stays: bool) {
 fn is_own(path: &Path) -> Res<bool> {
     let mut head = [0; SIGNATURE.len()];
     let file = File::open(path)?;
-    let n = file.read_at(0, &mut head)?;
-    Ok(head[..n] == SIGNATURE || program::archive_behind(&file)?.is_some_and(|b| b.own))
+    let n = file.read_at(0, &mut head).map_err(io::nothing_was_changed)?;
+    let behind = || program::archive_behind(&file).map_err(io::nothing_was_changed);
+    Ok(head[..n] == SIGNATURE || behind()?.is_some_and(|b| b.own))
 }
 
 /// An archive has one password for all that is in it, or none. Nobody must believe that something is locked which is not, so whoever wants that for what is `added` to one without is told.
@@ -272,7 +273,7 @@ pub fn refuse_password(old: &Container, options: &CreateOptions, added: bool) ->
     if !added || options.password.is_empty() || old.header.encrypted {
         return Ok(());
     }
-    let detail = "This archive has no password, and what is added to it cannot have one either. Nothing was changed. Make a new archive with the password, or add it without one.";
+    let detail = "This archive isn't encrypted. Furl didn't add any files. Create a new archive with a password or add the files without encryption.";
     Err(Error::new(Errc::InvalidArgument, detail, old.file.path()).into())
 }
 
@@ -304,7 +305,7 @@ impl Work<'_> {
         let Self { target, options, status, stop, request } = *self;
         let kind = if request.is_some() { Format::Furl } else { kind_of_new(target, options) };
         if find_format(kind).is_none() {
-            let detail = "Archives of this kind can be opened, but not made.";
+            let detail = "Furl can open this format but can't create it.";
             return Err(Error::new(Errc::Unsupported, detail, target).into());
         }
         // whoever chooses a name is told that it does not work ...
@@ -341,6 +342,10 @@ impl Work<'_> {
             None => None,
         };
         if let Some(old) = &old {
+            // A moment ago it did not say so, or nobody could read it. Only the latest version would be left.
+            if old.book.is_some() {
+                return Err(io::changed_meanwhile(target).into());
+            }
             refuse_password(old, options, !inputs.is_empty())?;
         }
         // names, and files whose old version is to go
@@ -415,8 +420,9 @@ impl Work<'_> {
             stats.folders += u32::from(i.folder);
             stats.bytes_in += i.size;
         }
-        (stats.bytes_packed, stats.archive) = w.finish(items, there)?;
+        (stats.bytes_packed, stats.archive) = w.finish(items, there, options)?;
         stats.seconds = status.seconds();
+        stats.memory_fails = status.memory_fails.load(Ordering::Relaxed);
         Ok(stats)
     }
 
@@ -430,10 +436,10 @@ impl Work<'_> {
         let (mut names, mut used) = (HashSet::new(), HashSet::new());
         let mut asked: Vec<Item> = Vec::new();
         if let Some(request) = request {
-            let old = other::open(target, &options.password, stop)?;
+            let old = other::open_to_change(target, &options.password, stop)?;
             let (list, info) = (&old.list, &old.list.info);
             if !info.can_change {
-                let detail = format!("{} archives like this one can only be read.", info.format_name);
+                let detail = format!("This type of {} archive is read-only.", info.format_name);
                 return Err(Error::new(Errc::Unsupported, detail, target).into());
             }
             format = info.format;
@@ -484,6 +490,7 @@ impl Work<'_> {
             bytes_in: w.bytes_in,
             bytes_packed: w.size,
             seconds: status.seconds(),
+            memory_fails: status.memory_fails.load(Ordering::Relaxed),
             skipped: w.skipped,
             links_outside: stats.links_outside,
             archive: w.archive,

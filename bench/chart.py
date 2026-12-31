@@ -67,7 +67,7 @@ def both_sides(theme, title, below, rows, series, left=196, heads=("Furl is smal
     low, much = min(min(values), 0), max(max(values), 0)
     column = (WIDTH - left - (len(series) - 1) * GAP) / len(series)
     scale = (column - 2 * room) / (much - low)
-    signed = lambda v: "same" if abs(v) < .0005 else (f"{v:+.0%}" if abs(v) >= .0095 else f"{v:+.1%}").replace("-", "\u2212").replace("%", " %")
+    signed = lambda v: "same" if abs(v) < .0005 else (f"{v:+.0%}" if abs(v) >= .0095 else f"{v:+.1%}").replace("-", "\u2212")
     out = begin(title, below)
     if len(series) > 1:
         out.append(words(WIDTH, 18, f"\u2190 {heads[0]}, {heads[1][0].lower() if heads[1][1:2].islower() else heads[1][0]}{heads[1][1:]} \u2192", end=True))

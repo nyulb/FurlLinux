@@ -25,4 +25,4 @@ What an archive can try, and what stops it, stands in [docs/SAFETY.md](docs/SAFE
 - A password that protects less than `docs/FORMAT.md` says.
 - An update that is accepted without the right signature.
 
-An archive that Furl refuses, or a crash that does nothing else, is an ordinary mistake: an issue is right for that. Some things look like a hole and are none; they stand in [CONTRIBUTING.md](CONTRIBUTING.md#what-looks-like-a-mistake-here-and-is-none).
+An archive that Furl refuses, or a crash that does nothing else, is an ordinary mistake: an issue is right for that. Some things look like a hole and are none; they stand in [CONTRIBUTING.md](CONTRIBUTING.md#intentional-behavior-and-compatibility-constraints).

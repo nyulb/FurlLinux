@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use super::Receiver;
 use super::library::{KIND_MASK, LINK, wide_at};
-use super::volumes::Volumes;
+use super::volumes::{Known, Volumes};
 use crate::archive::attributes::{A_FILE, A_FOLDER, A_LINK, HAS_MODE, REPARSE_POINT, is_device};
 use crate::archive::io::{File, HAS_LINKS, HAS_MODES, Readable};
 use crate::base::heap::{self, Roomy};
@@ -178,6 +178,7 @@ const ENCRYPTED: u32 = 15;
 const CHECKSUM: u32 = 19;
 const REMOVES: u32 = 21;
 const METHOD: u32 = 22;
+const BLOCK: u32 = 27;
 const COMMENT: u32 = 28;
 const UNIX_MODE: u32 = 53;
 const LINK_TO: u32 = 54;
@@ -312,8 +313,29 @@ struct Trouble {
     stop: Mutex<StopToken>,
     /// Files that it has asked for besides the first one.
     volumes: Mutex<Vec<PathBuf>>,
+    known: Arc<Known>,
+    /// What the disk refuses is ...
+    refused_is: Mutex<Meaning>,
+    /// It has refused something that the current file may need, and nobody else would notice.
+    is_doubtful: AtomicBool,
+}
+/// Of a place that the disk refuses, by kinds.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Meaning {
+    /// The library finds out by its checksums what that costs.
+    #[default]
+    Damage,
+    /// It is packed as a whole, and what comes behind makes no sense.
+    End,
+    /// There are no checksums, so the file that is being read is lost.
+    Loss,
+    /// The same, but the library may have something in memory for the next files as well.
+    LossOfTheRest,
 }
 impl Trouble {
+    fn about(known: &Arc<Known>, stop: &StopToken) -> Arc<Self> {
+        Arc::new(Self { stop: Mutex::new(stop.clone()), known: known.clone(), ..Default::default() })
+    }
     fn guard(&self, f: impl FnOnce() -> Res<Status>) -> Status {
         let stopped = lock(&self.stop).stopped();
         attempt(|| if stopped { Err(Fault::Cancelled) } else { f() }).unwrap_or_else(|fault| {
@@ -357,7 +379,15 @@ impl FileStream {
             if size == 0 {
                 return Ok(S_OK);
             }
-            let n = o.file.read_at(o.at, core::slice::from_raw_parts_mut(data, size as usize))?;
+            let stop = lock(&o.trouble.stop).clone();
+            let mut n = o.file.read(o.at, core::slice::from_raw_parts_mut(data, size as usize), &stop)?;
+            if let Some(refused) = o.file.first_refused(o.at..o.at + n as u64) {
+                match *lock(&o.trouble.refused_is) {
+                    Meaning::Damage => {}
+                    Meaning::End => n = (refused - o.at) as usize,
+                    Meaning::Loss | Meaning::LossOfTheRest => o.trouble.is_doubtful.store(true, Ordering::Relaxed),
+                }
+            }
             o.at += n as u64;
             o.trouble.position.store(o.at, Ordering::Relaxed);
             if !done.is_null() {
@@ -508,7 +538,7 @@ impl Opening {
             if File::open(&path).is_err() {
                 return Ok(S_FALSE); // there is none
             }
-            let stream = FileStream::make(Volumes::single(&path)?, &o.trouble);
+            let stream = FileStream::make(Volumes::single(&path, &o.trouble.known)?, &o.trouble);
             lock(&o.trouble.volumes).push(path);
             *out = core::mem::ManuallyDrop::new(stream).0;
             Ok(S_OK)
@@ -566,6 +596,9 @@ impl Extraction {
             }
             (*o.receiver).begin(index)?;
             o.current = Some(index);
+            if *lock(&o.trouble.refused_is) != Meaning::LossOfTheRest {
+                o.trouble.is_doubtful.store(false, Ordering::Relaxed);
+            }
             // 1 is said when the result is going to be bad, so that no file comes into being
             if mode == 0 {
                 let sink = Ref::new(Sink {
@@ -590,6 +623,7 @@ impl Extraction {
         trouble.guard(|| {
             let Some(item) = o.current.take() else { return Ok(S_OK) };
             let why = match result {
+                DONE if o.trouble.is_doubtful.load(Ordering::Relaxed) => Some(Errc::Corrupt.into()),
                 DONE => None,
                 UNSUPPORTED | UNAVAILABLE => {
                     let mut method = Value::new();
@@ -891,6 +925,8 @@ pub struct Item {
     pub packed: u64,
     /// Zero as well if it has none.
     pub checksum: u32,
+    /// Those with the same number are packed together, one behind the other.
+    pub block: Option<u64>,
     pub modified: u64,
     /// See `Originals`.
     pub attributes: u32,
@@ -899,6 +935,8 @@ pub struct Item {
 /// An archive that the library has opened.
 pub struct Opened {
     pub items: Vec<Item>,
+    /// The names are encrypted as well, so nobody could have opened it with a wrong password.
+    pub proves_password: bool,
     pub format_name: &'static str,
     pub comment: String,
     /// For the contents of items.
@@ -1034,7 +1072,7 @@ impl SevenZip {
             }
         }
         let mut packed = Collect(heap::list(data.len() / 3 + 100));
-        let trouble = Arc::new(Trouble { stop: Mutex::new(stop.clone()), ..Default::default() });
+        let trouble = Trouble::about(&Arc::default(), stop);
         // the lifetime goes; nobody has the objects when this returns
         let receiver: *mut dyn Receiver = &mut packed;
         let from = Ref::new(Given { table: Given::TABLE, count: AtomicU32::new(1), data, trouble: trouble.clone() });
@@ -1075,12 +1113,12 @@ impl SevenZip {
         }
     }
 
-    pub fn open(&self, path: &Path, password: &str, stop: &StopToken) -> Res<Opened> {
+    pub fn open(&self, path: &Path, password: &str, known: &Arc<Known>, stop: &StopToken) -> Res<Opened> {
         let error = |code| Error::new(code, "", path);
-        let trouble = Arc::new(Trouble { stop: Mutex::new(stop.clone()), ..Default::default() });
+        let trouble = Trouble::about(known, stop);
         let mut head = vec![0; HEAD];
-        let file = Volumes::open(path)?.without_program()?;
-        file.read_at(0, &mut head)?;
+        let file = Volumes::open(path, known)?.without_program()?;
+        file.read(0, &mut head, stop)?;
         let in_program = file.has_program();
         drop(file);
         let extension = Volumes::name(path).extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
@@ -1099,7 +1137,13 @@ impl SevenZip {
                 continue;
             }
             let archive = Ref(a);
-            let stream = FileStream::make(Volumes::open(path)?.without_program()?, &trouble);
+            let stream = FileStream::make(Volumes::open(path, known)?.without_program()?, &trouble);
+            *lock(&trouble.refused_is) = match kind.name {
+                "XZ" | "ZSTD" | "GZIP" | "BZIP2" => Meaning::End,
+                "SQUASHFS" | "CHM" => Meaning::LossOfTheRest,
+                _ if kind.checksums => Meaning::Damage,
+                _ => Meaning::Loss,
+            };
             let password = Password { text: password.into(), asked: asked.clone() };
             let opening = Opening::make(path, password, &trouble);
             if kind.name == "7z" {
@@ -1124,6 +1168,7 @@ impl SevenZip {
         };
         let mut opened = Opened {
             items: Vec::new(),
+            proves_password: asked.load(Ordering::Relaxed),
             format_name: kind.name,
             comment: String::new(),
             has_checksums: kind.checksums,
@@ -1169,6 +1214,7 @@ impl SevenZip {
                 size,
                 packed: property(i, PACKED).number().unwrap_or(0),
                 checksum: property(i, CHECKSUM).number().unwrap_or(0) as u32,
+                block: property(i, BLOCK).number(),
                 modified: property(i, MODIFIED).number().unwrap_or(0),
                 // some only tell the mode
                 attributes: if HAS_MODES && mode != 0 {

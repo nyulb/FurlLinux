@@ -87,7 +87,7 @@ fn it_is_worth_it() {
     let n = 300_000;
     for (kind, most) in [(Kind::Zeros, 200), (Kind::Repeats, n / 10), (Kind::Text, n / 2), (Kind::Code, n / 5)] {
         let size = round_trip(&content.make(kind, n), &format!("{kind:?}"), &mut space).len();
-        assert!(size != 0 && size < most, "{kind:?} became {size}");
+        assert!(size != 0 && size < most, "{kind:?} before compression, {size} in the archive");
     }
 }
 

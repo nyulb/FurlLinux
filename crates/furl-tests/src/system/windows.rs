@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{ERROR_NETNAME_DELETED, FILETIME, HANDLE, SetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType,
-    GetFinalPathNameByHandleW, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, SetFileAttributesW, WIN32_FIND_DATAW,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+    FILE_WRITE_ATTRIBUTES, FileBasicInfo, GetFileType, GetFinalPathNameByHandleW, LOCKFILE_FAIL_IMMEDIATELY,
+    LockFileEx, SetFileAttributesW, SetFileInformationByHandle, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::IMAGE_NT_HEADERS64;
 use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
@@ -116,6 +117,15 @@ pub fn link_to(there: &Path, link: &Path) -> bool {
     if there.is_dir() { symlink_dir(there, link).is_ok() } else { symlink_file(there, link).is_ok() }
 }
 
+/// Makes a file look as if nothing about it had changed since then, whatever its date says.
+pub fn unchanged_since(path: &Path, time: u64) -> bool {
+    let file = File::options().access_mode(FILE_WRITE_ATTRIBUTES).open(path).unwrap();
+    let (about, size) =
+        (FILE_BASIC_INFO { ChangeTime: time as i64, ..Default::default() }, size_of::<FILE_BASIC_INFO>());
+    unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FileBasicInfo, (&raw const about).cast(), size as u32) != 0
+    }
+}
 /// Marks the link itself, not what it leads to, as Windows does with those for old programs.
 pub fn hide_link(link: &Path) {
     let name: Vec<u16> = link.as_os_str().encode_wide().chain([0]).collect();

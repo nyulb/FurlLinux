@@ -94,6 +94,21 @@ impl Zip {
         join(&[&self.front, &out, &self.behind])
     }
 }
+/// The files of a ZIP archive without its directory, each as some programs write it: how large it is stands in front of it, and not behind.
+pub fn with_sizes_in_front(zip: &[u8]) -> Vec<Vec<u8>> {
+    let read = |at: usize, bytes: usize| (0..bytes).fold(0, |n, i| n | usize::from(zip[at + i]) << (8 * i));
+    let end = zip.len() - 22;
+    let mut record = read(end + 16, 4);
+    let one = |_| {
+        let (sizes, packed, at) = (&zip[record + 16..record + 28], read(record + 20, 4), read(record + 42, 4));
+        record += 46 + read(record + 28, 2) + read(record + 30, 2) + read(record + 32, 2);
+        let data = at + 30 + read(at + 26, 2) + read(at + 28, 2);
+        let flags = number(read(at + 6, 2) as u64 & !8, 2);
+        [&zip[at..at + 6], &flags, &zip[at + 8..at + 14], sizes, &zip[at + 26..data], &zip[data..data + packed]]
+            .concat()
+    };
+    (0..read(end + 10, 2)).map(one).collect()
+}
 pub fn zip(members: &[Member]) -> Vec<u8> {
     Zip::default().make(members)
 }
@@ -255,6 +270,109 @@ pub fn gzip(data: impl AsRef<[u8]>) -> Vec<u8> {
     gzip_with(data.as_ref(), 0)
 }
 
+/// How a file for LZ4 is made: the bits of its header that say which checksums and sizes there are, and how large its blocks are (4 to 7).
+#[derive(Clone, Copy)]
+pub struct Lz4 {
+    pub flags: u8,
+    pub blocks: u8,
+}
+/// One block. `from`: where it begins in the data. `back`: how much of what is in front of it may be copied.
+fn lz4_block(data: &[u8], from: usize, end: usize, back: usize) -> Vec<u8> {
+    let (mut out, mut known) = (Vec::new(), std::collections::HashMap::new());
+    let begin = from.saturating_sub(back);
+    let long = |out: &mut Vec<u8>, n: usize| {
+        if n >= 15 {
+            out.resize(out.len() + (n - 15) / 255, 255);
+            out.push(((n - 15) % 255) as u8);
+        }
+    };
+    let (mut at, mut last) = (begin, from);
+    // the last five are never copied, and no copy begins in the last twelve
+    while at + 12 < end {
+        let before = known.insert(&data[at..at + 4], at);
+        let same = before.filter(|&b| at >= from && at - b < 65_536);
+        let Some(there) = same else {
+            at += 1;
+            continue;
+        };
+        let n = (4..end - 5 - at).find(|&n| data[there + n] != data[at + n]).unwrap_or(end - 5 - at);
+        out.push(((at - last).min(15) << 4 | (n - 4).min(15)) as u8);
+        long(&mut out, at - last);
+        out.extend(&data[last..at]);
+        out.extend(((at - there) as u16).to_le_bytes());
+        long(&mut out, n - 4);
+        at += n;
+        last = at;
+    }
+    out.push(((end - last).min(15) << 4) as u8);
+    long(&mut out, end - last);
+    out.extend(&data[last..end]);
+    out
+}
+/// A frame of a file for LZ4, with everything that the header says.
+pub fn lz4(data: &[u8], how: Lz4) -> Vec<u8> {
+    let has = |bit: u8| how.flags & bit != 0;
+    let mut head = vec![0x40 | how.flags, how.blocks << 4];
+    if has(8) {
+        head.extend((data.len() as u64).to_le_bytes());
+    }
+    let check = (xxh32(&head) >> 8) as u8;
+    let mut out = join(&[&LZ4.to_le_bytes(), &head, &[check]]);
+    let size = 1 << (2 * how.blocks + 8);
+    for from in (0..data.len()).step_by(size) {
+        let end = data.len().min(from + size);
+        let packed = lz4_block(data, from, end, if has(0x20) { 0 } else { 65_536 });
+        let (stored, mark) = if packed.len() < end - from { (&packed[..], 0) } else { (&data[from..end], 1 << 31) };
+        out.extend((stored.len() as u32 | mark).to_le_bytes());
+        out.extend(stored);
+        if has(0x10) {
+            out.extend(xxh32(stored).to_le_bytes());
+        }
+    }
+    out.extend([0; 4]);
+    if has(4) {
+        out.extend(xxh32(data).to_le_bytes());
+    }
+    out
+}
+pub const LZ4: u32 = 0x184d_2204;
+/// The kind from before there were frames.
+pub fn old_lz4(data: &[u8]) -> Vec<u8> {
+    let mut out = 0x184c_2102u32.to_le_bytes().to_vec();
+    for from in (0..data.len()).step_by(8 << 20) {
+        let packed = lz4_block(data, from, data.len().min(from + (8 << 20)), 0);
+        out.extend((packed.len() as u32).to_le_bytes());
+        out.extend(packed);
+    }
+    out
+}
+/// The checksum of LZ4, as its description has it.
+pub fn xxh32(data: &[u8]) -> u32 {
+    const P: [u32; 5] = [0x9e37_79b1, 0x85eb_ca77, 0xc2b2_ae3d, 0x27d4_eb2f, 0x1656_67b1];
+    let word = |x: &[u8]| u32::from_le_bytes(x[..4].try_into().unwrap());
+    let (stripes, mut rest) = data.split_at(data.len() / 16 * 16);
+    let mut h = P[4];
+    if !stripes.is_empty() {
+        let mut lanes = [P[0].wrapping_add(P[1]), P[1], 0, 0u32.wrapping_sub(P[0])];
+        for (i, x) in stripes.chunks(4).enumerate() {
+            let sum = lanes[i % 4].wrapping_add(word(x).wrapping_mul(P[1]));
+            lanes[i % 4] = sum.rotate_left(13).wrapping_mul(P[0]);
+        }
+        h = (0..4).fold(0, |h: u32, i| h.wrapping_add(lanes[i].rotate_left([1, 7, 12, 18][i])));
+    }
+    h = h.wrapping_add(data.len() as u32);
+    while rest.len() >= 4 {
+        h = h.wrapping_add(word(rest).wrapping_mul(P[2])).rotate_left(17).wrapping_mul(P[3]);
+        rest = &rest[4..];
+    }
+    for &b in rest {
+        h = h.wrapping_add(u32::from(b).wrapping_mul(P[4])).rotate_left(11).wrapping_mul(P[0]);
+    }
+    h = (h ^ h >> 15).wrapping_mul(P[1]);
+    h = (h ^ h >> 13).wrapping_mul(P[2]);
+    h ^ h >> 16
+}
+
 /// RAR 5 with files that are just stored. More than that only WinRAR may make.
 pub fn rar(files: &[(&str, &[u8])]) -> Vec<u8> {
     let put = |mut v: usize| {
@@ -281,6 +399,73 @@ pub fn rar(files: &[(&str, &[u8])]) -> Vec<u8> {
     }
     out.extend(header(vec![5, 0, 0]));
     out
+}
+
+/// An image of a CD with some files and no folders, in the oldest manner.
+pub fn iso(files: &[(&str, &[u8])]) -> Vec<u8> {
+    const SECTOR: usize = 2048;
+    let both = |v: usize| [(v as u32).to_le_bytes(), (v as u32).to_be_bytes()].concat();
+    let both_short = |v: u16| [v.to_le_bytes(), v.to_be_bytes()].concat();
+    let full = |mut x: Vec<u8>| {
+        x.resize(x.len().next_multiple_of(SECTOR), 0);
+        x
+    };
+    let record = |name: &[u8], at: usize, size: usize, kind: u8| {
+        let mut r = [&[0, 0][..], &both(at), &both(size), &[126, 1, 1, 0, 0, 0, 0, kind, 0, 0]].concat();
+        r.extend([&both_short(1)[..], &[name.len() as u8], name].concat());
+        r.resize(r.len().next_multiple_of(2), 0);
+        r[0] = r.len() as u8;
+        r
+    };
+    const ROOT: usize = 20;
+    let (mut root, mut contents) =
+        ([record(&[0], ROOT, SECTOR, 2), record(&[1], ROOT, SECTOR, 2)].concat(), Vec::new());
+    for (name, data) in files {
+        let at = ROOT + 1 + contents.len() / SECTOR;
+        root.extend(record(format!("{name};1").as_bytes(), at, data.len(), 0));
+        contents.extend(full(data.to_vec()));
+    }
+    assert!(root.len() <= SECTOR);
+    let paths = |at: [u8; 4], above: [u8; 2]| full([&[1, 0][..], &at, &above, &[0, 0]].concat());
+    let all = ROOT + 1 + contents.len() / SECTOR;
+    let mut head = [&b"\x01CD001\x01\0"[..], &[b' '; 64], &[0; 8], &both(all), &[0; 32]].concat();
+    head.extend([both_short(1), both_short(1), both_short(SECTOR as u16), both(10)].concat());
+    head.extend([18u32.to_le_bytes(), [0; 4], 19u32.to_be_bytes(), [0; 4]].concat());
+    head.extend(record(&[0], ROOT, SECTOR, 2));
+    head.extend([b' '; 128 * 4 + 37 * 3]);
+    head.extend([&[b'0'; 16][..], &[0]].concat().repeat(4));
+    head.push(1);
+    let end = full(b"\xffCD001\x01".to_vec());
+    let lists = [paths(20u32.to_le_bytes(), 1u16.to_le_bytes()), paths(20u32.to_be_bytes(), 1u16.to_be_bytes())];
+    [vec![0; 16 * SECTOR], full(head), end, lists.concat(), full(root), contents].concat()
+}
+/// CPIO, as Linux begins with.
+pub fn cpio(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for (i, (name, data)) in files.iter().chain([&("TRAILER!!!", &b""[..])]).enumerate() {
+        let mode = if data.is_empty() { 0 } else { 0o100644 };
+        let numbers = [i + 1, mode, 0, 0, 1, 1_700_000_000, data.len(), 0, 0, 0, 0, name.len() + 1, 0];
+        out.extend(b"070701");
+        numbers.iter().for_each(|n| out.extend(format!("{n:08x}").bytes()));
+        out.extend(name.bytes());
+        out.push(0);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out.extend(*data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+/// The image of a disk for virtual PCs that has its whole size.
+pub fn vhd(data: &[u8]) -> Vec<u8> {
+    assert!(data.len().is_multiple_of(512));
+    let size = (data.len() as u64).to_be_bytes();
+    let mut end =
+        [&b"conectix\0\0\0\x02\0\x01\0\0"[..], &[0xff; 8], &[0; 4], b"win \0\x06\0\x01Wi2k", &size, &size].concat();
+    end.extend([0, 1, 4, 17, 0, 0, 0, 2]);
+    let sum = !end.iter().map(|&b| u32::from(b)).sum::<u32>();
+    end.extend(sum.to_be_bytes());
+    end.resize(512, 0);
+    [data, &end].concat()
 }
 
 /// Something that looks like a program for Windows of this size, with some text in it. Nobody could start it.

@@ -36,8 +36,8 @@ Tokens. Never use a raw colour in a widget.
 | `surface1` panels | `#161B21` | `#FFFFFF` |
 | `surface2` cards, hover | `#1F2730` | `#EFEBE6` |
 | `surface3` pressed, selected | `#2B3541` | `#E2DCD4` |
-| `line` | white 9 % | black 10 % |
-| `lineStrong` | white 20 % | black 24 % |
+| `line` | white 9% | black 10% |
+| `lineStrong` | white 20% | black 24% |
 | `text1` | `#F2F4F7` | `#1A1D21` |
 | `text2` | `#A9B4C0` | `#515963` |
 | `text3` (captions, disabled) | `#7E8A97` | `#747D88` |
@@ -121,22 +121,21 @@ Left: what goes in (icon, name, size, remove button), `Add files`, `Add folder`,
 composition bar. Accepts drops. Right: **Name**, **Save in** with Browse, **Level** as cards, password toggle
 that reveals two fields with show/hide and a strength bar ("File names are encrypted too"), and `Furl`.
 
-Level cards: `Fast` "Quickest", `Balanced` "Best for almost everything", `Maximum` "Smallest file". Each shows two
-small meters, "Speed" and "Saving"; more is better in both. No codec jargon.
-Whoever has switched on `Ultra level (experimental)` in the settings has a fourth card for `.furl`, `Ultra` "Smallest, but slow to unpack"; `Maximum` says "Small, and quick to unpack"
+Level cards: `Fast` "Quickest", `Balanced` "Best for almost everything", `Maximum` "Smaller archives". Each shows two
+small meters, "Speed" and "Space saved"; more is better in both. No codec jargon.
+Whoever has switched on `Ultra level (experimental)` in the settings has a fourth card for `.furl`, `Ultra` "Smallest, but slow to unpack"; `Maximum` says "Small and quick to unpack"
 then. Ultra is chosen for a single archive and never remembered: neither the default level nor the right-click menu has it. Other kinds of archives keep three cards. An archive that was
 made with Ultra goes on like that, whatever the settings say.
 
 At the end of the name, inside its field, sits a small button with the extension and an arrow: `.furl`. It opens a menu
-with every kind of archive that can be created, each with a few words on what it is good for ("ZIP: Opens everywhere
-without any program"), a check mark at the current one. A kind that cannot be made on this PC stays in there, switched off, and says why instead:
-"Only on Windows 11" (TAR.ZST on Windows 10), "Only with 7z.dll, which is missing". Choosing one changes the extension. The last choice is remembered, except for self-extracting: that is for one archive only.
+with every kind of archive that can be created, each with a few words on what it is good for ("ZIP: Works with most operating systems"), a check mark at the current one. A kind that cannot be made on this PC stays in there, switched off, and says why instead:
+"Only on Windows 11" (TAR.ZST on Windows 10), "Missing 7z.dll". Choosing one changes the extension. The last choice is remembered, except for self-extracting: that is for one archive only.
 An extension typed at the end of the name counts more, for as long as it stands there: "photos.tar.gz" becomes just
 that, and the button then shows the kind (`TAR.GZ`), because nothing will be added. Names that are only suggested never
 choose the kind.
 
 The rest of the form follows. What a kind cannot do is switched off and says why in a few words: "Not with TAR.GZ, only with
-Furl, ZIP and 7z" under the password, "TAR does not compress" beside the levels. The meters of the levels show what they
+Furl, ZIP and 7z" under the password, "TAR stores files without compression" beside the levels. The meters of the levels show what they
 are worth for that kind, on one scale for all of them. A password for a ZIP archive comes with "File names stay readable."
 What has been typed comes back when the kind is changed back.
 
@@ -144,14 +143,14 @@ The name is suggested from what goes in, the folder is where that lies. A missin
 existing archive to be kept, replaced or left alone; the number for a second one goes before all of the extension
 ("a (2).tar.gz").
 
-**Keep versions**, a switch above the password, is only for Furl archives ("Later ones only take what has changed"); for all other kinds it is off and says so. It is
+**Keep versions**, a switch above the password, is only for Furl archives ("Each new version stores only the changes"); for all other kinds it is off and says so. It is
 never on by itself. When there is an archive with that name already, the question has `Add version` as its first answer if that one keeps versions, or
 if this one is to: then "Replace" is not offered, because all versions would go with it.
 
 **New version** is the same page, reached from an open archive. What goes in is what went in the last time, if this copy of Furl has made that version, or else what lies beside
 the archive under the same names. Name, folder and kind are those of the archive and cannot be changed, and it does not ask for the password again.
 
-For `Self-extracting` (`.furl.exe`) there is one line more below the levels: **Open afterwards**, a file among those that go in, typed or found with
+For `Self-extracting` (`.furl.exe`) there is one line more below the levels: **Open after extraction**, a file among those that go in, typed or found with
 Browse. It is empty at first ("Nothing"). A file that does not go into the archive is not taken, and the reason is told.
 
 ### Archive
@@ -180,25 +179,28 @@ has been read again (for 7z and TAR that takes as long as reading all of it) the
 and the thin busy line runs under the table header.
 
 Some archives can only be read. `Add` and `Delete` are off then, in the toolbar and in the menus, and their tooltip says
-why: "RAR 5 archives can only be read", or "This TAR.GZ archive can only be read" when it is only this one. A short message
+why: "RAR 5 archives are read-only", or "This TAR.GZ archive is read-only" when it is only this one. A short message
 says the same when the Delete key is pressed or files are held over the window, which does not accept them.
 
 An archive that keeps versions shows the latest one, "4,498 files, 101 MB, 14 versions packed to 17.9 MB". An older one is on the same page, "Version 3 from 12/12/2025 9:41 AM: 4,412 files,
 99 MB". It can be browsed, searched and extracted, but "Only the latest version can be changed". Escape goes back to the latest one. Adding and deleting files makes another version, so
-the question before deleting ends with "Earlier versions keep what they have."
+the question before deleting ends with "Earlier versions won't change."
 
 Info shows the kind of archive and what is known about it. Level, creation date and duplicates are lines that only
-Furl's own archives have; "How it was packed" needs more than one method to be worth showing.
+Furl's own archives have; "Compression methods" needs more than one method to be worth showing.
 
 ### Versions (sheet)
 "Versions of Harbour.furl", "14 versions take 119 MB together." and a list with the latest one at the top: number, date, files and size, on the right what it has added to the archive and how much of the
 contents had changed. The one on screen says so. A comment and the number of files that could not be read stand behind the size. Several can be selected.
 
-Buttons: `Open` (Enter, double-click) shows what was in it, `Unfurl to...` extracts it, `Delete` (Del) asks first and gives back the space that no other version needs, and on the left `New version...`.
-"One version has to stay", so `Delete` is off when all are selected. An archive that keeps no versions explains what they are and has `New version...` as its main button: what is in
+Buttons: `Open` (Enter, double-click) shows what was in it, `Changes` which files are different from the version before it, or between two that are selected, `Unfurl to...` extracts it, `Delete` (Del) asks first and gives back the space that no other version needs, and on the left `New version...`.
+"Keep at least one version", so `Delete` is off when all are selected. An archive that keeps no versions explains what they are and has `New version...` as its main button: what is in
 it then becomes the first one.
 
 Images of drives are for the command line only so far (`furl m`). In the app such an archive has a single file per version, "C.vhdx". Extracted, Explorer opens it like a drive.
+
+### Changes (sheet)
+"Changes in version 7", "Since version 6 of 10/13/2025 9:41 AM: 12 new, 3 changed, 1 moved." and a list by name: a sign and a word for what has become of a file (green plus New, yellow pencil Changed, accent arrow Moved, red bin Gone), its path, on the right the size, and before that what it was: "34.1 KB before", "from docs/old.md". Colour never says it alone. A file has moved if the same contents have another name or lie elsewhere. Folders are only named if there is nothing in them. `Versions` leads back.
 
 ### Job
 Centre: the roll at work, with the percentage. Under it a small throughput graph (area, last 30 s), then four facts:
@@ -206,12 +208,15 @@ speed, elapsed, left, "212 MB to 43 MB", and two thin meters side by side: `CPU`
 `Background`, `Pause` and `Cancel`.
 Finished, same place: **Furled in 0.31 s** and "212 MB became 43 MB, 80% smaller", or **Unfurled in 0.31 s** and
 "1,284 files, 212 MB, extracted to Harbour", then `Open archive`, `Show in folder`, `Done`. For another version the line says "Version 15. 882 KB were new or had changed and take up 3.1 KB".
+Files that were there already with the same contents are not written again, and a line of its own says how many: "1,280 of them were there already".
 Between that line and the buttons there is everything else that is known, as a row of numbers with small names under them. It never repeats what the lines above say: files, folders, "202 MB"
-`unpacked`, "43 MB" `archive`, speed, `CPU on average`, `CPU at most`, `RAM at most`. What says nothing is left out: no folders, the speed of a further version, for which most files are not even
+`unpacked`, "43 MB" `archive`, speed, `Average CPU`, `Peak CPU`, `Peak RAM`. What says nothing is left out: no folders, the speed of a further version, for which most files are not even
 read, and the processors of a job that was over before they could be measured. The average is about the time that the headline names, so without pauses. Jobs that did not work have no numbers.
+Whoever has new archives tested sees one job, not two: packing goes up to 75%, the test from there to the end ("Testing the archive..." in place of the file), and the result says "Tested, no problems found".
+If something is wrong it is a job that did not work: the old archive is still there, and the message names memory and disk, as nothing else can be the reason.
 Skipped files and errors list below when there are any. Taskbar shows progress; the window flashes if it finished in the background after more
 than 5 s, and its title carries the percentage. Cancel says "Cancelling..." and is done a moment later: it brings back the view
-before, filled in as it was, with the message "Cancelled. No archive was left behind." Escape asks first once a job has run for
+before, filled in as it was, with the message "Cancelled. No archive was created." Escape asks first once a job has run for
 more than 5 s.
 
 `Background` lets everything else on the PC go first, as 7-Zip's button of that name does; the window stays where it is. Then it says `Full speed`, and nothing moves: a button that changes its words has room for both
@@ -225,24 +230,24 @@ The meters are about Furl alone, not about the PC, and count as the Task Manager
 Furl has for itself, against all that the PC has. The bars are grey, as only the roll and the graph have colour. During a pause the first one goes to 0%, for everybody to see.
 Their tooltips say what they mean ("What Furl uses of all 32 processor threads"). Screen readers find them as progress bars and are not told when they change.
 
-If links in a folder lead out of what somebody has chosen, the job asks before it writes anything: **3 links lead out of what you chose**, "Should what is there go into the archive as well?", and a list of them
+If links in a folder lead out of what somebody has chosen, the job asks before it writes anything: **3 links lead out of what you chose**, "Include the files and folders these links point to?", and a list of them
 with what they lead to, five at a time, long paths shortened in the middle. `Include` (Enter), `Leave out`, `Cancel` (Escape). The clock stands still meanwhile, and the taskbar shows its yellow bar. The same for another version and
 for what is added to an archive. Nobody is asked about links that lead to nothing or cannot be followed, nor about those that somebody has selected themselves. What has been included can hold links to other places again. Nobody has
-heard of these yet, so there is a second question, **2 more links lead elsewhere**, "Found in what you have just included. Should what is there go into the archive as well?", which `Leave out` answers for these alone. There
+heard of these yet, so there is a second question, **2 more links point outside your selection**, "Furl found more links in the folders you included. Add the files and folders they point to?", which `Leave out` answers for these alone. There
 is never a third one: it is about all that are left, however deep they lie. So nothing gets into an archive that was not on one of the lists.
 
 A new archive only replaces a file when somebody has said so. If another one with its name has appeared in the meantime, that one stays and the
 new archive gets a number; the result says which.
 
 From a damaged archive everything is extracted that can be read. The result is **Not everything was extracted**, with a warning, and a list of the files that are lost, each with the reason. If Furl cannot tell which files these are, as with some other
-kinds of archives, it says "What could be read is in Harbour, but something may be missing". Both have `Show in folder`. If the disk is full, it is "What there was room for is in Harbour, but the rest is missing". Files dragged out come as far as they
+kinds of archives, it says "Furl saved the files it could recover in Harbour. Some files may be missing or damaged." If files with the same names were there already, they stay, and it says "Furl didn't replace existing files, because recovered files may be damaged. To get them all, extract to an empty folder." Both have `Show in folder`. If nothing came out at all, it says "Furl couldn't recover any of the files. Existing files weren't changed.", without that button. If the disk is full, it is "Files already extracted are in Harbour. Free up space and try again." If the disk can't read parts of the archive, the last line says "The disk this archive is on is failing. Copy important files to another disk first.", also after a test. If a file only unpacked correctly on the second try, the job still counts as successful, and the last line says that the PC's memory may be faulty and how to test it. Files dragged out come as far as they
 could be read, with a short message about the rest. A single damaged file is not opened; a message says why. If the newest version of an archive is
-damaged, or the page with the newest state cannot be read, the state before comes out: the headline is **An older state was unfurled**, with a warning, the summary says why, and the small window stays. The page
-of the archive says "Its newest state cannot be read", the list of versions why, and a test ends with **The newest state cannot be read**.
+damaged, or the page with the newest state cannot be read, the state before comes out: the headline is **Unfurled an earlier version**, with a warning, the summary says why, and the small window stays. The page
+of the archive and the end of a test say "Couldn't read the latest changes", and the list of versions says why.
 
-A test ends with **No problems found**. TAR, ISO and a few others have no checksums; for them it is **Everything could be
-read**, and "This archive has no checksums, so damage inside a file would not show." A test that fails says **This archive
-is damaged** only when it is, "2,614 files in order", and lists the damaged ones. Anything else that keeps Furl from reading it is **This archive could not be tested**, with
+A test ends with **No problems found**. TAR, ISO and a few others have no checksums; for them it is **Furl could read all the files**,
+and "This archive has no checksums. Furl can't verify file contents." A test that fails says **This archive
+is damaged** only when it is, "Successfully checked: 2,614 files", and lists the damaged ones. If only some files couldn't be tested, for example because they have another password, it is **Some files could not be tested**. Anything else that keeps Furl from reading it is **This archive could not be tested**, with
 the reason.
 
 ### The small window
@@ -254,7 +259,7 @@ Running: the roll on the left, beside it what is being done ("Unfurling Harbour.
 bar, and under that the meters; below, "0:12 left", `Background`, `Pause`, and `Cancel`, which closes the window. Before that, while the archive is read or files are still
 coming in, "Looking inside..." or "Looking at the files...".
 
-Finished: the same headline and summary as in the job view, the other numbers in two small lines ("1,284 files, 96 folders, 430 MB/s", "CPU 71%, at most 87%. RAM at most 1.2 GB"),
+Finished: the same headline and summary as in the job view, the other numbers in two small lines ("1,284 files, 96 folders, 430 MB/s", "Average CPU usage 71%, peak 87%. Peak RAM: 1.2 GB"),
 `Show in folder` and `Done`. Screen readers read out the headline and the summary, and find the rest when they look at the page. Then the window closes by itself, after a
 second unless the settings say otherwise ("Small window closes after": 0 s, 1 s, 3 s, 5 s, Never; 0 is a quarter of a second, so that the
 end can be seen). A thin line along the lower edge shows how much time is left. Moving the pointer over the window stops
@@ -274,7 +279,7 @@ name, "2,615 files, 227 MB" and the comment, then **Unfurl to** with Browse, and
 archive lies, and in there one with the archive's name if several things come out. Where nobody can write, like on a DVD, it is
 the documents folder. Enter is enough.
 
-If whoever made it wants a file to be opened then, a tick says so: "Open setup.exe afterwards". It can be taken away. Only what has just been
+If whoever made it wants a file to be opened then, a tick says so: "Open setup.exe after extraction". It can be taken away. Only what has just been
 unpacked is opened, never something of that name that was there before and has been kept. After that the window goes.
 
 Running and finished it looks like any small window, without the meters and the small numbers, but it does not close by itself: the first question is where things are now, so `Show in folder`
@@ -287,7 +292,7 @@ written as for those of 7-Zip and WinRAR. It writes nothing to the registry, kee
 it lies in, where anybody may have put something.
 
 ### Settings (sheet)
-Theme (System, Light, Dark) and beside it a globe for the language and `Compact UI`, default level, `Ultra level (experimental)`, which is off, where new archives go (next to the files, or a folder), processor use
+Theme (System, Light, Dark) and beside it a globe for the language and `Compact UI`, default level, `Ultra level (experimental)` and beside it `Test new archives`, both off, where new archives go (next to the files, or a folder), processor use
 (slider up to all cores), Explorer: open `.furl` with Furl, right-click menu, both also for archives of other
 kinds, and when the small window closes. Changes apply at once. Theme and `Compact UI` are for all windows of Furl that are open, not only for this one; the language is for this one
 and all that are opened from then on. In its menu each language stands under its own name, so that whoever cannot read the others finds it.
@@ -312,7 +317,7 @@ In a copy that came with the installer the switches count for everybody who uses
 that is refused the switch goes back, with the message "Windows did not allow that change." In any other copy they count for this user only,
 and nobody is asked.
 
-The third Explorer switch, "Also for ZIP, 7z, RAR, TAR and others", is set in under the first two and adds to each of them
+The third Explorer switch, "Include ZIP, 7z, RAR, TAR and other formats", is set in under the first two and adds to each of them
 that is on: Furl among the programs under "Open with", and "Unfurl here" and "Unfurl to..." in the submenu. While the first two are off it is
 off too, but keeps its position. It never decides what opens those files. Windows lets only people do that, in its own settings; an
 installed copy has a quiet button "Default apps..." at the right end of the heading "Explorer", which opens these at Furl.
@@ -364,7 +369,7 @@ For all this the installer calls the app without a window: "--register" writes t
 there are, "--leave-old-copy" does what is said above, and "--clean-up" is for the uninstaller, which takes back everything that was written.
 
 ### Dialogs
-Password; file exists (Replace, Skip, Keep both, Cancel; "Do the same for the rest"); errors in one plain sentence
+Password; file exists (Replace, Skip, Keep both, Cancel; "Do this for all remaining files"); errors in one plain sentence
 with a `Details` expander; delete confirmation. Enter and Esc always work.
 
 ## 7. Words

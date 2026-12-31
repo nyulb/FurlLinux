@@ -28,7 +28,7 @@ pub struct FilePart {
 pub struct Job<'a> {
     pub pool: &'a Pool,
     pub stop: &'a StopToken,
-    pub bytes_done: &'a AtomicU64,
+    pub bytes_done: &'a dyn Count,
 }
 impl Job<'_> {
     /// Also tells the codecs that this thread calls afterwards when to stop.
@@ -37,8 +37,43 @@ impl Job<'_> {
         if self.stop.stopped() { Err(Fault::Cancelled) } else { Ok(()) }
     }
     pub fn done(&self, bytes: u64) {
-        self.bytes_done.fetch_add(bytes, Ordering::Relaxed);
+        self.bytes_done.add(bytes);
     }
+}
+/// Where a job says how far it is.
+pub trait Count: Sync {
+    fn add(&self, bytes: u64);
+}
+impl Count for AtomicU64 {
+    fn add(&self, bytes: u64) {
+        self.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+/// For whoever works on the same bytes several times: one of `of` bytes counts.
+pub struct OneOf<'a> {
+    to: &'a dyn Count,
+    of: u64,
+    done: AtomicU64,
+}
+impl<'a> OneOf<'a> {
+    pub const fn new(to: &'a dyn Count, of: u64) -> Self {
+        Self { to, of, done: AtomicU64::new(0) }
+    }
+}
+impl Count for OneOf<'_> {
+    fn add(&self, bytes: u64) {
+        let before = self.done.fetch_add(bytes, Ordering::Relaxed);
+        self.to.add((before + bytes) / self.of - before / self.of);
+    }
+}
+#[test]
+fn parts_of_what_is_done_add_up() {
+    let all = AtomicU64::new(0);
+    let parts = [2, 4, 4].map(|of| OneOf::new(&all, of));
+    for bytes in [1, 2, 3, 1000, 7] {
+        parts.iter().for_each(|part| part.add(bytes));
+    }
+    assert_eq!(all.into_inner(), 1013 / 2 + 1013 / 4 * 2);
 }
 
 /// Receives finished blocks: their number, position within the group's payload and content. Called from many threads, but
@@ -155,6 +190,8 @@ pub struct Patience {
     /// For everything, if files are no larger than this on average. To open them takes longer than all else then, as a
     /// virus scanner looks at each of them. Most of them are source code and the like, which gains the most.
     pub file: AtomicU64,
+    /// For everything, if all files together have no more than this. That usually takes 40 to 70 ms longer, with four threads or many.
+    pub few: AtomicU64,
     /// The same for what takes several groups, where the thorough way has to be quicker ...
     pub folder: AtomicU64,
     /// ... but not for a group if so many percent of it look as if they were packed already: they take the better search three times as long, for next
@@ -180,6 +217,7 @@ impl Patience {
 pub static PATIENCE: Patience = Patience {
     text: AtomicU64::new(64 << 20),
     file: AtomicU64::new(48 << 10),
+    few: AtomicU64::new(8 << 20),
     folder: AtomicU64::new(2 << 20),
     random: AtomicU64::new(15),
     packed: AtomicU64::new(64 << 20),

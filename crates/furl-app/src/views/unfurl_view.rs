@@ -104,7 +104,7 @@ impl UnfurlView {
             model,
             folder: TextField::new(t!("Unfurl to"), t!("Folder")),
             browse: Button::plain(t!("Browse")),
-            open: Checkbox::new(t!("Open {} afterwards", opened)),
+            open: Checkbox::new(t!("Open {} after extraction", opened)),
             go: Button::new(t!("Unfurl"), Icon::Extract, Look::Accent),
             cancel: Button::plain(t!("Cancel")),
             places: Cell::default(),
