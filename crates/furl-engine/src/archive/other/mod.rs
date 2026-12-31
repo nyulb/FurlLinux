@@ -23,7 +23,7 @@ mod zip;
 mod zip_archive;
 mod zip_writer;
 
-pub use library::pretend_old;
+pub use library::{library_version, pretend_old};
 pub use open::{Other, open, open_to_change};
 pub use pack::can_make;
 pub use seven_zip::SevenZip;

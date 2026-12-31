@@ -1774,7 +1774,7 @@ fn zip_files_with_two_passwords() {
         assert_eq!(why.reason.to_string(), DAMAGED_OR_LOCKED);
     }
     // The same if the end is missing, and with it the directory. Files behind the one with another password come out as well.
-    if !with_library() {
+    if !with_library() || library_is_old() {
         return;
     }
     let all = load(&p);
@@ -1807,10 +1807,14 @@ fn zip_files_with_two_passwords() {
     assert_eq!(r.skipped[0].reason.to_string(), DAMAGED_OR_LOCKED);
 }
 
+/// Such as 3.7.2, which Ubuntu 24.04 has. In a ZIP file without its directory it gives up at the first file that it cannot read, also at one with another password, and says so.
+fn library_is_old() -> bool {
+    furl_engine::archive::other::library_version() < 3_008_000
+}
 /// A ZIP file that has lost its end, and whose first file is damaged on top of that. The password is right for the others all the same.
 #[test]
 fn cut_zip_files_with_a_password() {
-    if !with_library() {
+    if !with_library() || library_is_old() {
         return;
     }
     let (s, mut c) = (Scratch::new("cut-with-password"), Content::new("cut-with-password"));
