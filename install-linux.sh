@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Builds Furl's app and command line tool for this Linux and installs them for the user, without administrator rights.
+# Installs Furl's app and command line tool for the user, without administrator rights. From the package with the finished programs it takes
+# those, from the sources it builds them first.
 #
-#   ./install-linux.sh               builds (minutes, because all code is optimised as one) and installs; run it again for a new version
+#   ./install-linux.sh               installs, or brings an older one up to date. To build takes minutes, because all code is optimised as one
 #   ./install-linux.sh --build-only  only builds: target/release/FurlApp and furl
 #   ./install-linux.sh --menus       also opens .furl files with Furl and puts it into the right-click menu of KDE's file manager. Both
 #                                    can be switched on and off in the settings of the app as well
 #   ./install-linux.sh --uninstall   takes all of that away; settings stay in ~/.local/share/furl
 #
-# Needs Rust (https://rustup.rs), gcc and libxkbcommon. The app needs a desktop with Wayland, and looks best with the font Noto Sans.
+# To build it needs Rust (https://rustup.rs), gcc and libxkbcommon. The app needs libxkbcommon and a desktop with Wayland, and looks best with the font Noto Sans.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 programs=${XDG_DATA_HOME:-$HOME/.local/share}/../lib/furl
@@ -32,16 +33,21 @@ for argument in "$@"; do
     esac
 done
 
-# Not together: cargo joins the features of all it builds at a time.
-cargo build --release -p furl-app
-cargo build --release -p furl-cli
+from=target/release
+if [[ -f FurlApp && -f furl && ! -e Cargo.toml ]]; then
+    from=.
+else
+    # Not together: cargo joins the features of all it builds at a time.
+    cargo build --release -p furl-app
+    cargo build --release -p furl-cli
+fi
 if ((build_only)); then exit; fi
 
 mkdir -p "$programs" "$commands"
 programs=$(readlink -f "$programs")
 for name in FurlApp furl; do
     # a copy that is running keeps its file
-    install -m 755 "target/release/$name" "$programs/$name.new"
+    install -m 755 "$from/$name" "$programs/$name.new"
     mv -f "$programs/$name.new" "$programs/$name"
     link=$commands/${name/FurlApp/furl-app}
     if [[ -e $link && ! -L $link ]]; then

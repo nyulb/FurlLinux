@@ -19,7 +19,24 @@ Both are based on **Furl 1.7.1**, and archives made on one system open on all th
 - Opens `.furl` files and adds **Furl** to the right-click menu of KDE's file manager, if you want that. Both can be switched on and off in the settings.
 - Opens ZIP, 7z, RAR, TAR and others with `libarchive.so.13`, which most systems have.
 
-**Install it** from the sources, for your user only and without administrator rights. You need [Rust](https://rustup.rs), `gcc`, `libxkbcommon` and a desktop with Wayland; the app looks best with the font Noto Sans.
+**[Download Furl for Linux](https://github.com/nyulb/FurlLinux/releases/latest)**, unpack it and run the script inside. It installs Furl for your user only, without administrator rights:
+
+```bash
+tar xzf furl-app-1.7.1-linux-x64.tar.gz
+cd furl-app-1.7.1-linux-x64
+./install-linux.sh
+```
+
+Then Furl is among your programs, `furl-app` starts it from a terminal, and `furl` is the command-line tool. It needs a processor with AVX2 (Intel since 2013, AMD since 2015), a desktop with Wayland, glibc 2.30 or newer and `libxkbcommon`, which nearly every desktop has. It looks best with the font Noto Sans.
+
+| Command | What it does |
+|---|---|
+| `./install-linux.sh --menus` | also opens `.furl` files with Furl and adds it to the right-click menu |
+| `./install-linux.sh --uninstall` | removes everything but your settings |
+
+To update, do the same with the new package.
+
+**Or build it yourself.** You need [Rust](https://rustup.rs), `gcc`, `pkg-config` and the development files of `libxkbcommon`. The same script then builds Furl, which takes a few minutes, and installs it:
 
 ```bash
 git clone https://github.com/nyulb/FurlLinux.git
@@ -27,15 +44,7 @@ cd FurlLinux
 ./install-linux.sh
 ```
 
-Building takes a few minutes. Then Furl is among your programs, `furl-app` starts it from a terminal, and `furl` is the command-line tool.
-
-| Command | What it does |
-|---|---|
-| `./install-linux.sh --menus` | also opens `.furl` files with Furl and adds it to the right-click menu |
-| `./install-linux.sh --build-only` | only builds `target/release/FurlApp` and `target/release/furl` |
-| `./install-linux.sh --uninstall` | removes everything but your settings |
-
-To update, run `git pull` and `./install-linux.sh` again. It was developed and tested on KDE Plasma; other desktops with Wayland should work, but have hardly been tried.
+Furl for Linux was developed and tested on KDE Plasma; other desktops with Wayland should work, but have hardly been tried.
 
 ## Furl on Android
 
@@ -47,7 +56,9 @@ To update, run `git pull` and `./install-linux.sh` again. It was developed and t
 - Works on in the background with a notification, takes files from **Share**, and shows pictures without unpacking them.
 - For Android 9 or later, in English and Hungarian.
 
-There is no finished package to download yet. To build one you need the Android SDK and NDK, Gradle and Rust with the target `aarch64-linux-android`:
+**[Download the APK](https://github.com/nyulb/FurlLinux/releases/tag/v1.7.1-android-1)** and open it on the phone; Android asks whether you want to allow installing from there. It is for phones and tablets with a 64-bit ARM processor, that is nearly all.
+
+**To build it yourself** you need the Android SDK and NDK, Gradle and Rust with the target `aarch64-linux-android`:
 
 ```bash
 git clone -b android https://github.com/nyulb/FurlLinux.git

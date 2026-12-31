@@ -4,6 +4,7 @@
 #
 #   ./build-linux.sh                  the package for x86-64
 #   ./build-linux.sh --arm64          that for ARM64, furl-<version>-linux-arm64.tar.gz
+#   ./build-linux.sh --app            furl-app-<version>-linux-x64.tar.gz: the app, the command line tool and what installs both. Needs glibc 2.30
 #   ... --program-only                only the program, target/x86_64-unknown-linux-gnu/release/furl or target/aarch64-unknown-linux-gnu/release/furl
 #
 # In the end the program packs and unpacks itself, on Windows with WSL if that is installed: LINUX=name says which of the systems there does it, or none.
@@ -14,15 +15,17 @@
 set -euo pipefail
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' # or Git Bash would turn paths of Linux into some of Windows
 cd "$(dirname "$0")"
-processor=x86_64 people=x64 only= loader=ld-linux-x86-64.so.2 folder=/lib64
+processor=x86_64 people=x64 only= app= loader=ld-linux-x86-64.so.2 folder=/lib64
 for option in "$@"; do
     case $option in
         --arm64) processor=aarch64 people=arm64 loader=ld-linux-aarch64.so.1 folder=/lib ;;
         --program-only) only=yes ;;
+        --app) app=yes ;;
         *) echo "build-linux.sh: unknown option $option" >&2; exit 2 ;;
     esac
 done
 target=$processor-unknown-linux-gnu
+[ -z "$app" ] || [ "$processor$only" = x86_64 ] || { echo "build-linux.sh: --app goes with no other option" >&2; exit 2; }
 fail() { echo "build-linux.sh: $*" >&2; exit 1; }
 # as programs of Windows want them
 native() { if command -v cygpath >/dev/null; then cygpath -m "$1"; else echo "$1"; fi; }
@@ -63,7 +66,7 @@ awk -v folder="$stubs" -v processor="$processor" -v loader="$loader" '
         printf ".globl \"%s\"\n.type \"%s\",@%s\n\"%s\": .quad 0\n.size \"%s\",8\n", name, name, kind, name, name > (folder "/" library ".s")
     }
     END { for (library in last) printf "} %s;\n", before[library] > (folder "/" library ".map") }
-' tools/linux/glibc-2.17.txt > "$stubs/list"
+' tools/linux/glibc-2.17.txt ${app:+tools/linux/app.txt} > "$stubs/list"
 while read -r library; do
     { echo '#![no_std] #![crate_type = "lib"] core::arch::global_asm!(r#".text'; cat "$stubs/$library.s"; echo '"#);'; } > "$stubs/$library.rs"
     compile "$stubs/$library.rs" "$stubs/$library.o"
@@ -84,12 +87,25 @@ flags=("${needs[@]}" -C linker=rust-lld -C linker-flavor=ld.lld
     "--remap-path-prefix=$(native "$HOME")=~" "--remap-path-prefix=$root=.")
 [ "$root" = "$PWD" ] || flags+=("--remap-path-prefix=$(cygpath -w "$HOME")=~" "--remap-path-prefix=$(cygpath -w "$PWD")=.")
 encoded=$(printf "%s$separator" "${flags[@]}")
-CARGO_ENCODED_RUSTFLAGS=${encoded%"$separator"} cargo build --release --locked --target "$target" -p furl-cli
+export CARGO_ENCODED_RUSTFLAGS=${encoded%"$separator"}
 program=target/$target/release/furl
-name=$(basename "$HOME")
-if grep -aqF "$(native "$HOME")" "$program" || grep -aqF "$root" "$program" || grep -aqF "/$name/" "$program"; then
-    fail "$program contains paths of this PC"
+programs=("$program")
+cargo build --release --locked --target "$target" -p furl-cli
+# not together: cargo joins the features of all it builds at a time
+if [ -n "$app" ]; then
+    # Else pkg-config names the folder of this PC's own libraries, and the linker looks there before it looks at the stand-ins.
+    printf 'Name: xkbcommon\nDescription: stand-in\nVersion: 0.5.0\nLibs: -L%s -lxkbcommon\n' "$root/$stubs" > "$stubs/xkbcommon.pc"
+    PKG_CONFIG_LIBDIR=$root/$stubs PKG_CONFIG_PATH='' cargo build --release --locked --target "$target" -p furl-app
+    programs+=("target/$target/release/FurlApp")
+    newest=$(grep -aoE 'GLIBC_2\.[0-9]+' "${programs[1]}" | sort -Vu | tail -1)
+    [ "$(printf '%s\n' "$newest" GLIBC_2.30 | sort -V | tail -1)" = GLIBC_2.30 ] || fail "FurlApp needs $newest"
 fi
+name=$(basename "$HOME")
+for one in "${programs[@]}"; do
+    if grep -aqF "$(native "$HOME")" "$one" || grep -aqF "$root" "$one" || grep -aqF "/$name/" "$one"; then
+        fail "$one contains paths of this PC"
+    fi
+done
 
 # ---- whether it works
 try=target/linux-try
@@ -108,19 +124,27 @@ rm -rf "$try"
 [ -z "$only" ] || { ls -l "$program"; exit 0; }
 
 # ---- what people get
-name=furl-$version-linux-$people
+name=furl${app:+-app}-$version-linux-$people
 rm -rf "dist/$name" "dist/$name.tar.gz" "dist/$name.tar.gz.sha256" && mkdir -p "dist/$name"
 cp "$program" "dist/$name/furl"
 cp LICENSE "dist/$name/LICENSE"
 cp THIRD-PARTY-NOTICES.md "dist/$name/THIRD-PARTY-NOTICES.md"
 [ $processor = x86_64 ] && needs="a processor with AVX2 (Intel since 2013, AMD since 2015)" || needs="an ARM64 processor (nearly all of them; ARMv8.0 only with CRC32)"
-sed "s/{version}/$version/g; s/{processor}/$needs/" tools/linux/README.txt > "dist/$name/README"
+readme=README.txt files=("$name/LICENSE" "$name/README" "$name/THIRD-PARTY-NOTICES.md")
+if [ -n "$app" ]; then
+    readme=README-app.txt
+    cp "target/$target/release/FurlApp" install-linux.sh "dist/$name/"
+    python3 tools/linux/licences.py > "dist/$name/LICENSES-APP.txt"
+    files+=("$name/LICENSES-APP.txt")
+    runs=("$name/FurlApp" "$name/install-linux.sh")
+fi
+sed "s/{version}/$version/g; s/{processor}/$needs/" "tools/linux/$readme" > "dist/$name/README"
 sed -i 's/\r$//' "dist/$name/"{LICENSE,THIRD-PARTY-NOTICES.md,README}
 # The same files give the same archive: no names of users, no times but that of the commit. Windows does not know which files are programs.
 when=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}
 pack=(tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$when" -C dist)
-"${pack[@]}" --mode=755 -cf "dist/$name.tar" --no-recursion "$name" "$name/furl"
-"${pack[@]}" --mode=644 -rf "dist/$name.tar" "$name/LICENSE" "$name/README" "$name/THIRD-PARTY-NOTICES.md"
+"${pack[@]}" --mode=755 -cf "dist/$name.tar" --no-recursion "$name" "$name/furl" ${runs[@]+"${runs[@]}"}
+"${pack[@]}" --mode=644 -rf "dist/$name.tar" "${files[@]}"
 gzip -9n "dist/$name.tar"
 (cd dist && sha256sum "$name.tar.gz" | sed 's/\*/ /' > "$name.tar.gz.sha256")
 ls -l "dist/$name.tar.gz" "dist/$name/furl"
