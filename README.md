@@ -1,16 +1,69 @@
-# Furl
+# Furl for Linux and Android
 
-**Small archives in seconds.** Furl packs files about as small as 7-Zip Ultra, or smaller, while being much faster. For Windows and Linux it is an app, an entry in the right-click menu and a command line tool.
-It opens ZIP, 7z, RAR, TAR and many other archives as well.
+**This is a fork of [Furl](https://github.com/rockenrooster/Furl)**, an archiver that packs files about as small as 7-Zip Ultra, or smaller, while being much faster. The original has an app for Windows and a command-line tool for Windows and Linux. This fork adds what was missing:
 
-In the app, **Furl** packs your files into an archive and **Unfurl** extracts them to a folder. You can also use both commands from the right-click menu of your file manager.
+- **Linux:** the whole app, native on Wayland. It looks and works like the one for Windows, down to the carpet that rolls up while it packs. No Wine needed.
+- **Android:** an app made for phones and tablets, with the same engine. It lives in the branch [`android`](https://github.com/nyulb/FurlLinux/tree/android).
 
-**[Download Furl](https://github.com/rockenrooster/Furl/releases/latest)**
+Both are based on **Furl 1.7.1**, and archives made on one system open on all the others. The engine, the format and nearly all of the documentation are the work of the original project. The ports are unofficial: please don't report their problems there.
 
-- **Windows** — Run `Furl-Setup.exe` to install Furl, or download the portable ZIP and run `FurlApp.exe` from the extracted folder.
-- **Linux** — Download the command-line tool for x86-64 or ARM64, or run `./install-linux.sh` to build the app from the sources and install it.
+![A .furl archive open in Furl on Linux](docs/images/linux/archive.png)
 
-![A .furl archive open in the Windows app](docs/images/archive.png)
+## Furl on Linux
+
+| Start page | Packing | What changed between two versions |
+|---|---|---|
+| ![The start page with recent archives](docs/images/linux/home.png) | ![A carpet rolls up while files are packed](docs/images/linux/furling.png) | ![A list of new, changed, moved and deleted files](docs/images/linux/changes.png) |
+
+- Drag and drop, a light, a dark and a high-contrast theme that follow your desktop, progress in a small window.
+- Opens `.furl` files and adds **Furl** to the right-click menu of KDE's file manager, if you want that. Both can be switched on and off in the settings.
+- Opens ZIP, 7z, RAR, TAR and others with `libarchive.so.13`, which most systems have.
+
+**Install it** from the sources, for your user only and without administrator rights. You need [Rust](https://rustup.rs), `gcc`, `libxkbcommon` and a desktop with Wayland; the app looks best with the font Noto Sans.
+
+```bash
+git clone https://github.com/nyulb/FurlLinux.git
+cd FurlLinux
+./install-linux.sh
+```
+
+Building takes a few minutes. Then Furl is among your programs, `furl-app` starts it from a terminal, and `furl` is the command-line tool.
+
+| Command | What it does |
+|---|---|
+| `./install-linux.sh --menus` | also opens `.furl` files with Furl and adds it to the right-click menu |
+| `./install-linux.sh --build-only` | only builds `target/release/FurlApp` and `target/release/furl` |
+| `./install-linux.sh --uninstall` | removes everything but your settings |
+
+To update, run `git pull` and `./install-linux.sh` again. It was developed and tested on KDE Plasma; other desktops with Wayland should work, but have hardly been tried.
+
+## Furl on Android
+
+| Start page | An archive | Packing | Settings |
+|---|---|---|---|
+| ![The start page](docs/images/android/home.png) | ![The contents of an archive](docs/images/android/archive.png) | ![A finished archive](docs/images/android/packed.png) | ![The settings](docs/images/android/settings.png) |
+
+- Packs, unpacks, searches, tests and changes `.furl` archives, with passwords and versions. Other formats, such as ZIP, don't work there yet.
+- Works on in the background with a notification, takes files from **Share**, and shows pictures without unpacking them.
+- For Android 9 or later, in English and Hungarian.
+
+There is no finished package to download yet. To build one you need the Android SDK and NDK, Gradle and Rust with the target `aarch64-linux-android`:
+
+```bash
+git clone -b android https://github.com/nyulb/FurlLinux.git
+cd FurlLinux/android
+ANDROID_HOME=~/Android/Sdk gradle :app:assembleRelease
+```
+
+The package is then `android/app/build/outputs/apk/release/app-release.apk`. The [development guide](https://github.com/nyulb/FurlLinux/blob/android/docs/DEVELOPMENT.md#android) says how the app is put together.
+
+## Furl on Windows
+
+Get it from the [original project](https://github.com/rockenrooster/Furl/releases/latest).
+
+---
+
+*From here on this is the README of the original project, slightly adapted.*
 
 ## How does Furl compare with 7-Zip and zstd?
 
@@ -68,7 +121,7 @@ Furl is made for PCs with many CPU cores. The fewer you have, the further zstd i
 
 ## Command line
 
-These examples use Windows paths. Run `furl` without arguments to see all commands and options.
+On Linux, write paths like `~/Photos` instead. Run `furl` without arguments to see all commands and options.
 
 | Task | Command |
 |---|---|
@@ -83,7 +136,7 @@ Use `-1` through `-4` to choose a compression level and `-p` to set a password.
 ## Requirements
 
 - **Windows 11, or Windows 10 version 1809 or later,** on an x86-64 processor with AVX2 and BMI2. Most Intel processors since 2013 and AMD processors since 2015 have both, but some Celeron, Pentium and Atom models don't.
-- **Linux** on an x86-64 processor with AVX2 and BMI2, or on an ARM64 processor with CRC32 instructions. The Linux packages require glibc 2.17 or later.
+- **Linux** on an x86-64 processor with AVX2 and BMI2, or on an ARM64 processor with CRC32 instructions. The app needs a desktop with Wayland.
 
 ## Learn more
 
@@ -91,6 +144,6 @@ Use `-1` through `-4` to choose a compression level and `-p` to set a password.
 - [Changelog](CHANGELOG.md) · [Roadmap](docs/ROADMAP.md)
 - [Development guide](docs/DEVELOPMENT.md) · [File format](docs/FORMAT.md) · [Contributing](CONTRIBUTING.md)
 
-Found a bug or a file that compresses poorly? [Open an issue](https://github.com/rockenrooster/Furl/issues) with your Furl version, the file type and what happened.
+Found a file that compresses poorly, or a bug that the original has as well? [Open an issue there](https://github.com/rockenrooster/Furl/issues) with your Furl version, the file type and what happened.
 
 Furl is free and open source under the [MIT License](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.md) for other components and their licenses.
